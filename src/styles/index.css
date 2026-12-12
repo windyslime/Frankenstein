@@ -1,0 +1,133 @@
+@import "tailwindcss";
+@import "./workspace.css";
+@import "./rig-studio.css";
+@import "./onboarding.css";
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-shell: #f6f6f7;
+  --bg-canvas: #fff;
+  --bg-panel: #f8f8f9;
+  --bg-surface: #fff;
+  --bg-elevated: #eeeef0;
+  --bg-hover: #e8e8eb;
+  --border-hairline: #e7e7e9;
+  --border-strong: #bdbdc2;
+  --text-primary: #1b1b1e;
+  --text-secondary: #45454a;
+  --text-muted: #626269;
+  --btn-primary-bg: #1c1c1f;
+  --btn-primary-fg: #fff;
+  --btn-primary-hover: #353539;
+  --accent-active: #252529;
+  --accent-active-soft: #ededf0;
+  --tone-ok-text: #45454a;
+  --tone-ok-bg: #eeeef0;
+  --tone-warn-text: #875019;
+  --tone-warn-bg: #faecd8;
+  --tone-danger-text: #a33630;
+  --tone-danger-bg: #f8e5e2;
+  --diff-add-bg: #e7f1e9;
+  --diff-add-text: #20563c;
+  --diff-del-bg: #f8e5e2;
+  --diff-del-text: #8c2a28;
+  --shadow-popover: 0 12px 28px #17171b22;
+  --rig-leader: #a1a1a8;
+  --rig-outline: #5a5a62;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-shell: #19191b;
+  --bg-canvas: #151517;
+  --bg-panel: #1f1f21;
+  --bg-surface: #242426;
+  --bg-elevated: #2d2d30;
+  --bg-hover: #36363a;
+  --border-hairline: #333337;
+  --border-strong: #535359;
+  --text-primary: #f1f1f2;
+  --text-secondary: #c4c4c9;
+  --text-muted: #a0a0a7;
+  --btn-primary-bg: #f0f0f2;
+  --btn-primary-fg: #19191b;
+  --btn-primary-hover: #fff;
+  --accent-active: #e3e3e7;
+  --accent-active-soft: #303034;
+  --tone-ok-text: #c5c5ca;
+  --tone-ok-bg: #303034;
+  --tone-warn-text: #edbe79;
+  --tone-warn-bg: #3d3327;
+  --tone-danger-text: #f39993;
+  --tone-danger-bg: #402b29;
+  --diff-add-bg: #24362d;
+  --diff-add-text: #aee6c6;
+  --diff-del-bg: #402b29;
+  --diff-del-text: #fcc1bd;
+  --shadow-popover: 0 12px 32px #0007;
+  --rig-leader: #64646b;
+  --rig-outline: #adadb5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-shell);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+select.select-clean {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  background-image: none !important;
+}
+
+select.select-clean::picker-icon {
+  display: none;
+}
+
+/* Restrained scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

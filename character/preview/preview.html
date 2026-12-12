@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>弗兰肯斯坦 · 分工角色预览</title>
+    <style>
+      :root {
+        --bg: #fff;
+        --ink: #1b1b1e;
+        --muted: #626269;
+        --hairline: #e7e7e9;
+        --btn: #1c1c1f;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        color: var(--ink);
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      }
+      #stage-wrap { position: relative; flex: 1; min-height: 0; }
+      #stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+      #hud {
+        position: absolute;
+        left: 20px;
+        top: 16px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        pointer-events: none;
+      }
+      #hud b { color: var(--ink); font-weight: 600; }
+      #bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 12px 20px;
+        border-top: 1px solid var(--hairline);
+      }
+      #bar button {
+        height: 30px;
+        padding: 0 12px;
+        border: 1px solid var(--hairline);
+        border-radius: 7px;
+        background: #fff;
+        color: var(--ink);
+        font: inherit;
+        cursor: pointer;
+      }
+      #bar button:hover { background: #f3f3f5; }
+      #bar button.primary {
+        border-color: var(--btn);
+        background: var(--btn);
+        color: #fff;
+      }
+      #bar button[aria-pressed="true"] { border-color: var(--ink); font-weight: 600; }
+      #bar .spacer { flex: 1; }
+      #bar label { color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+    </style>
+  </head>
+  <body>
+    <div id="stage-wrap">
+      <canvas id="stage"></canvas>
+      <div id="hud"></div>
+    </div>
+    <div id="bar">
+      <button class="primary" id="play">播放样片</button>
+      <a href="?model=male"><button type="button" id="btn-male">男版</button></a>
+      <a href="?model=female"><button type="button" id="btn-female">女版</button></a>
+      <span id="roles"></span>
+      <span class="spacer"></span>
+      <label>品牌色 <input type="color" id="brand" value="#e07a5f" /></label>
+      <label>窗口 <input type="range" id="width" min="420" max="1600" value="1200" /></label>
+    </div>
+    <script type="module" src="./dist/preview.js"></script>
+  </body>
+</html>

@@ -1,0 +1,230 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export interface WebpageInspectOptions {
+  workspacePath: string;
+  entryPath?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  waitMs?: number;
+  evalScript?: string;
+  screenshotAbsPath?: string;
+  timeoutMs?: number;
+  signal: AbortSignal;
+}
+
+export interface WebpageInspectResult {
+  ok: boolean;
+  mode: 'electron-webgl' | 'static-fallback';
+  entryPath: string;
+  consoleErrors: string[];
+  consoleWarnings: string[];
+  notFoundPaths: string[];
+  loadErrors: string[];
+  pageErrors: string[];
+  canvasInfo?: {
+    title?: string;
+    canvasCount?: number;
+    width?: number;
+    height?: number;
+    hasVideoExport?: boolean;
+    videoExportRuns?: unknown;
+    bodyTextLen?: number;
+  } | null;
+  visualCheck?: {
+    width: number;
+    height: number;
+    uniqueColorsSampled: number;
+    nonBlank: boolean;
+  } | null;
+  evalResult?: unknown;
+  evalError?: string | null;
+  screenshotSaved?: string | null;
+}
+
+const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
+  const entry = (opts.entryPath || 'index.html').replace(/^\/+/, '');
+  const full = path.resolve(opts.workspacePath, entry);
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    return {
+      ok: false,
+      mode: 'static-fallback',
+      entryPath: entry,
+      consoleErrors: [],
+      consoleWarnings: [],
+      notFoundPaths: [`/${entry}`],
+      loadErrors: [`入口文件不存在：${entry}`],
+      pageErrors: [],
+    };
+  }
+  const html = fs.readFileSync(full, 'utf8');
+  const notFoundPaths: string[] = [];
+  for (const m of html.matchAll(/(?:src|href)=["'](\.\/[^"'?#]+|[^"'/:?#]+\.[a-z0-9]+)["']/gi)) {
+    const ref = m[1];
+    if (!fs.existsSync(path.resolve(path.dirname(full), ref))) {
+      notFoundPaths.push(ref);
+    }
+  }
+  return {
+    ok: notFoundPaths.length === 0,
+    mode: 'static-fallback',
+    entryPath: entry,
+    consoleErrors: [],
+    consoleWarnings: [],
+    notFoundPaths,
+    loadErrors: [],
+    pageErrors: [],
+    canvasInfo: {
+      title: html.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? '',
+      canvasCount: (html.match(/<canvas/gi) ?? []).length,
+      hasVideoExport: html.includes('videoExport'),
+    },
+  };
+}
+
+export async function inspectWorkspaceWebpage(
+  opts: WebpageInspectOptions,
+): Promise<WebpageInspectResult> {
+  const electronBin = path.join(
+    HOST_ROOT,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'electron.cmd' : 'electron',
+  );
+  const probeScript = path.join(HOST_ROOT, 'server', 'electronPageProbe.cjs');
+
+  if (
+    (process.env.VITEST && process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE !== '1') ||
+    !fs.existsSync(electronBin) ||
+    !fs.existsSync(probeScript)
+  ) {
+    return runStaticFallback(opts);
+  }
+
+  const specFile = path.join(
+    os.tmpdir(),
+    `frankenstein-probe-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`,
+  );
+  fs.writeFileSync(
+    specFile,
+    JSON.stringify({
+      workspacePath: path.resolve(opts.workspacePath),
+      entryPath: opts.entryPath || 'index.html',
+      viewportWidth: opts.viewportWidth ?? 1280,
+      viewportHeight: opts.viewportHeight ?? 720,
+      waitMs: opts.waitMs ?? 1500,
+      evalScript: opts.evalScript,
+      screenshotAbsPath: opts.screenshotAbsPath,
+    }),
+    'utf8',
+  );
+
+  return new Promise<WebpageInspectResult>((resolve) => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+
+    const child = spawn(electronBin, [probeScript, '--', specFile], {
+      cwd: HOST_ROOT,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finish = (res: WebpageInspectResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal.removeEventListener('abort', onAbort);
+      try {
+        fs.unlinkSync(specFile);
+      } catch {
+        // Ignore cleanup failure
+      }
+      resolve(res);
+    };
+
+    const killChild = () => {
+      try {
+        if (child.pid) child.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish({
+        ok: false,
+        mode: 'electron-webgl',
+        entryPath: opts.entryPath || 'index.html',
+        consoleErrors: [],
+        consoleWarnings: [],
+        notFoundPaths: [],
+        loadErrors: ['探测已中止'],
+        pageErrors: [],
+      });
+    };
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+
+    const timeoutMs = Math.max(8000, Math.min(60000, opts.timeoutMs ?? 40000));
+    const timer = setTimeout(() => {
+      killChild();
+      finish({
+        ok: false,
+        mode: 'electron-webgl',
+        entryPath: opts.entryPath || 'index.html',
+        consoleErrors: [],
+        consoleWarnings: [],
+        notFoundPaths: [],
+        loadErrors: [`无头浏览器检查超时（${timeoutMs}ms）`],
+        pageErrors: [],
+      });
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('close', () => {
+      const marker = 'PROBE_RESULT_JSON:';
+      const idx = stdout.lastIndexOf(marker);
+      if (idx !== -1) {
+        const jsonLine = stdout.slice(idx + marker.length).trim().split('\n')[0];
+        try {
+          const parsed = JSON.parse(jsonLine) as Omit<WebpageInspectResult, 'mode'>;
+          finish({ ...parsed, mode: 'electron-webgl' });
+          return;
+        } catch {
+          // Fall through
+        }
+      }
+      finish({
+        ok: false,
+        mode: 'electron-webgl',
+        entryPath: opts.entryPath || 'index.html',
+        consoleErrors: [],
+        consoleWarnings: [],
+        notFoundPaths: [],
+        loadErrors: [
+          `无头浏览器未返回结构化结果：${stderr.trim().slice(0, 260) || 'unknown error'}`,
+        ],
+        pageErrors: [],
+      });
+    });
+
+    child.on('error', () => {
+      finish(runStaticFallback(opts));
+    });
+  });
+}

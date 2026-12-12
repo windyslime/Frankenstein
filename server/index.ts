@@ -1,0 +1,568 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type {
+  AnatomicalSlotId,
+  ModelConfig,
+  PermissionTierId,
+  PolicyRuleItem,
+  ProviderConfig,
+  RigSlotAssignment,
+  TaskRecord,
+  WorkMode,
+} from '../src/types/domain';
+import {
+  syncModelsFromProviderEndpoint,
+  testProviderConnection,
+  type ProviderTestResult,
+} from './adapters';
+import { FrankensteinDatabase } from './db';
+import { SecretVault } from './keychain';
+import { FrankensteinOrchestrator } from './orchestrator';
+import { inspectWorkspace } from './workspace';
+
+export interface CreateServerOptions {
+  dataDir?: string;
+  defaultWorkspace?: string;
+  port?: number;
+  serveDist?: boolean;
+}
+
+function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk: Buffer) => {
+      raw += chunk.toString('utf8');
+      if (raw.length > 2 * 1024 * 1024) {
+        reject(new Error('Payload too large'));
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve((raw ? JSON.parse(raw) : {}) as T);
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+const MIME_MAP: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+};
+
+export function createFrankensteinServer(options: CreateServerOptions = {}) {
+  const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace);
+  const vault = new SecretVault(db.dataDir);
+  const orchestrator = new FrankensteinOrchestrator(db, vault);
+  const sseClients = new Set<http.ServerResponse>();
+
+  orchestrator.events.on('sse', (evt: { type: string; payload: unknown }) => {
+    const frame = `event: ${evt.type}\ndata: ${JSON.stringify(evt.payload)}\n\n`;
+    for (const client of sseClients) {
+      client.write(frame);
+    }
+  });
+
+  const enrichProviders = (providers: ProviderConfig[]): ProviderConfig[] =>
+    providers.map((p) => {
+      const secretInfo = vault.getSecretStatus(p.apiKeyRef);
+      return {
+        ...p,
+        hasSecret: secretInfo.hasSecret,
+        secretPreview: secretInfo.secretPreview,
+      };
+    });
+
+  const sameEndpoint = (provider: ProviderConfig) => {
+    const current = db.getProviders().find(p => p.id === provider.id);
+    return current?.baseUrl === provider.baseUrl && current.apiKeyRef === provider.apiKeyRef &&
+      current.protocol === provider.protocol;
+  };
+
+  const recordProviderTest = (providerId: string, result: ProviderTestResult) => {
+    const providers = db.getProviders().map((provider) =>
+      provider.id === providerId
+        ? {
+            ...provider,
+            status: result.status,
+            lastLatencyMs: result.latencyMs,
+            lastError: result.ok ? null : result.detail,
+          }
+        : provider,
+    );
+    db.saveProviders(providers);
+    const updated = enrichProviders(providers.filter((provider) => provider.id === providerId))[0];
+    if (updated) orchestrator.events.emit('sse', { type: 'provider_updated', payload: updated });
+    return updated;
+  };
+
+  const distDir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'dist',
+  );
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+    const method = req.method ?? 'GET';
+
+    // Allow local dev origins cleanly
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('access-control-allow-headers', 'content-type');
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      if (method === 'GET' && pathname === '/api/health') {
+        const settings = db.getSettings();
+        sendJson(res, 200, {
+          ok: true,
+          engine: 'frankenstein-local-daemon',
+          dbPath: db.dbPath,
+          workspacePath: settings.workspacePath,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+        sseClients.add(res);
+        const hb = setInterval(() => {
+          res.write(': heartbeat\n\n');
+        }, 15000);
+        req.on('close', () => {
+          clearInterval(hb);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/bootstrap') {
+        const settings = db.getSettings();
+        let workspace = null;
+        try {
+          workspace = inspectWorkspace(settings.workspacePath);
+        } catch {
+          workspace = null;
+        }
+        sendJson(res, 200, {
+          settings,
+          workspace,
+          supportsModelEdits: true,
+          providers: enrichProviders(db.getProviders()),
+          models: db.getModels(),
+          rigSlots: db.getRigSlots(),
+          policyRules: db.getPolicyRules(),
+          benchmarks: db.getBenchmarks(),
+          tasks: db.getTasks(),
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/state/sync') {
+        const body = await readJsonBody<{
+          providers?: ProviderConfig[];
+          models?: ModelConfig[];
+          modelEdits?: ModelConfig[];
+          rigSlots?: Record<AnatomicalSlotId, RigSlotAssignment>;
+          policyRules?: PolicyRuleItem[];
+          tasks?: TaskRecord[];
+          mode?: WorkMode;
+          activePermissionTier?: PermissionTierId;
+          activePresetId?: string;
+          activeTaskId?: string;
+        }>(req);
+
+        if (body.providers) {
+          // Strip transient secret preview before saving to SQLite
+          db.saveProviders(
+            body.providers.map(({ hasSecret: _h, secretPreview: _s, ...rest }) => rest),
+          );
+        }
+        if (body.modelEdits) {
+          const providers = new Set(db.getProviders().map(p => p.id));
+          const models = new Map(db.getModels().map(model => [model.id, model]));
+          for (const edit of body.modelEdits) {
+            if (providers.has(edit.providerId)) models.set(edit.id, edit);
+          }
+          // Removing a provider also removes its models, without replacing other catalogs.
+          const updated = [...models.values()].filter(m => !body.providers || providers.has(m.providerId));
+          db.saveModels(updated);
+          orchestrator.events.emit('sse', { type: 'models_updated', payload: updated });
+        } else if (body.models) {
+          db.saveModels(body.models);
+        }
+        if (body.rigSlots && !orchestrator.hasRunningTasks()) {
+          db.saveRigSlots(body.rigSlots);
+        }
+        if (body.policyRules) db.savePolicyRules(body.policyRules);
+        if (body.tasks) {
+          for (const t of body.tasks) {
+            if (!orchestrator.isTaskRunning(t.id)) {
+              db.saveTask(t);
+            }
+          }
+        }
+        if (
+          body.mode ||
+          body.activePermissionTier ||
+          body.activePresetId ||
+          body.activeTaskId
+        ) {
+          db.saveSettings({
+            ...(body.mode ? { mode: body.mode } : {}),
+            ...(body.activePermissionTier
+              ? { activePermissionTier: body.activePermissionTier }
+              : {}),
+            ...(body.activePresetId ? { activePresetId: body.activePresetId } : {}),
+            ...(body.activeTaskId ? { activeTaskId: body.activeTaskId } : {}),
+          });
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      const secretMatch = pathname.match(/^\/api\/providers\/([^/]+)\/secret$/);
+      if (method === 'POST' && secretMatch) {
+        const providerId = decodeURIComponent(secretMatch[1]);
+        const providers = db.getProviders();
+        const provider = providers.find((p) => p.id === providerId);
+        if (!provider) {
+          sendJson(res, 404, { error: 'Provider not found' });
+          return;
+        }
+        const body = await readJsonBody<{ secret?: string; verify?: boolean }>(req);
+        const secret = body.secret?.trim() ?? '';
+        if (body.verify) {
+          if (!secret || provider.protocol === 'local-cli') {
+            sendJson(res, 400, { ok: false, storedInKeychain: false, detail: '请选择服务商并输入 API Key。' });
+            return;
+          }
+          const models = db.getModels().filter((model) => model.providerId === providerId);
+          const result = await testProviderConnection(provider, models, vault, secret);
+          if (!result.ok) {
+            sendJson(res, 422, { ok: false, storedInKeychain: false, detail: result.detail });
+            return;
+          }
+
+          if (!sameEndpoint(provider)) {
+            sendJson(res, 409, { ok: false, storedInKeychain: false, detail: '服务商配置已更改。请刷新后重试。' });
+            return;
+          }
+
+          const { storedInKeychain } = vault.setSecret(provider.apiKeyRef, secret);
+          const updated = recordProviderTest(providerId, result);
+          sendJson(res, 200, { ok: true, storedInKeychain, provider: updated });
+          return;
+        }
+
+        const { storedInKeychain } = vault.setSecret(provider.apiKeyRef, secret);
+        const [updated] = enrichProviders([provider]);
+        sendJson(res, 200, { ok: true, storedInKeychain, provider: updated });
+        return;
+      }
+
+      const testMatch = pathname.match(/^\/api\/providers\/([^/]+)\/test$/);
+      if (method === 'POST' && testMatch) {
+        const providerId = decodeURIComponent(testMatch[1]);
+        const providers = db.getProviders();
+        const provider = providers.find((p) => p.id === providerId);
+        if (!provider) {
+          sendJson(res, 404, { error: 'Provider not found' });
+          return;
+        }
+        const pModels = db.getModels().filter((m) => m.providerId === providerId);
+        const result = await testProviderConnection(provider, pModels, vault);
+        if (!sameEndpoint(provider)) {
+          sendJson(res, 409, { ok: false, detail: '服务商配置已更改。请刷新后重试。' });
+          return;
+        }
+        const updated = recordProviderTest(providerId, result);
+        sendJson(res, 200, { result, provider: updated });
+        return;
+      }
+
+      const syncModelsMatch = pathname.match(/^\/api\/providers\/([^/]+)\/sync-models$/);
+      if (method === 'POST' && syncModelsMatch) {
+        const providerId = decodeURIComponent(syncModelsMatch[1]);
+        const provider = db.getProviders().find((p) => p.id === providerId);
+        if (!provider) {
+          sendJson(res, 404, { error: 'Provider not found' });
+          return;
+        }
+        const result = await syncModelsFromProviderEndpoint(
+          provider,
+          () => db.getModels(),
+          vault,
+        );
+        if (!sameEndpoint(provider)) {
+          sendJson(res, 409, { ok: false, detail: '服务商配置已更改。请刷新后重试。' });
+          return;
+        }
+        if (result.ok) {
+          db.saveModels(result.models);
+          orchestrator.events.emit('sse', { type: 'models_updated', payload: result.models });
+        }
+        sendJson(res, result.ok ? 200 : 422, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/workspace/inspect') {
+        const body = await readJsonBody<{ path?: string; taskId?: string }>(req);
+        const target = body.path?.trim() || db.getSettings().workspacePath;
+        const inspection = inspectWorkspace(target);
+        db.saveSettings({ workspacePath: inspection.path });
+
+        if (body.taskId) {
+          const task = db.getTask(body.taskId);
+          if (task) {
+            task.workspacePath = inspection.path;
+            task.workspaceLabel = inspection.label;
+            task.branchOrCollection = inspection.branch;
+            task.worktreeCount = inspection.worktreeCount;
+            task.diffFiles = inspection.diffFiles;
+            db.saveTask(task);
+            orchestrator.events.emit('sse', {
+              type: 'task_updated',
+              payload: task,
+            });
+          }
+        }
+        sendJson(res, 200, { ok: true, workspace: inspection });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/workspace/create') {
+        const body = await readJsonBody<{
+          path?: string;
+          name?: string;
+          taskId?: string;
+        }>(req);
+        let targetPath = body.path?.trim() ?? '';
+        if (targetPath.startsWith('~/')) {
+          targetPath = path.join(os.homedir(), targetPath.slice(2));
+        } else if (!targetPath) {
+          const rawName = (body.name?.trim() || `project-${Date.now()}`)
+            .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+            .replace(/\s+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64);
+          const safeName = rawName || `project-${Date.now()}`;
+          targetPath = path.join(
+            os.homedir(),
+            'Documents',
+            'FrankensteinWorkspaces',
+            safeName,
+          );
+        }
+        const resolved = path.resolve(targetPath);
+        fs.mkdirSync(resolved, { recursive: true });
+        const inspection = inspectWorkspace(resolved);
+        db.saveSettings({ workspacePath: inspection.path });
+
+        if (body.taskId) {
+          const task = db.getTask(body.taskId);
+          if (task) {
+            task.workspacePath = inspection.path;
+            task.workspaceLabel = inspection.label;
+            task.branchOrCollection = inspection.branch;
+            task.worktreeCount = inspection.worktreeCount;
+            task.diffFiles = inspection.diffFiles;
+            db.saveTask(task);
+            orchestrator.events.emit('sse', {
+              type: 'task_updated',
+              payload: task,
+            });
+          }
+        }
+        sendJson(res, 200, { ok: true, workspace: inspection });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tasks') {
+        const body = await readJsonBody<{ task: TaskRecord }>(req);
+        const settings = db.getSettings();
+        const ws = inspectWorkspace(body.task.workspacePath || settings.workspacePath);
+        const saved: TaskRecord = {
+          ...body.task,
+          workspacePath: ws.path,
+          workspaceLabel: ws.label,
+          branchOrCollection: ws.branch,
+          worktreeCount: ws.worktreeCount,
+          diffFiles: ws.diffFiles,
+        };
+        db.saveTask(saved);
+        db.saveSettings({ activeTaskId: saved.id });
+        sendJson(res, 200, { ok: true, task: saved });
+        return;
+      }
+
+      const msgMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages$/);
+      if (method === 'POST' && msgMatch) {
+        const taskId = decodeURIComponent(msgMatch[1]);
+        const body = await readJsonBody<{ content?: string; wait?: boolean }>(req);
+        const content = body.content?.trim() ?? '';
+        if (!content) {
+          sendJson(res, 400, { error: 'Empty message' });
+          return;
+        }
+        const runPromise = orchestrator.runTaskTurn(taskId, content);
+        if (body.wait) {
+          const task = await runPromise;
+          sendJson(res, 200, { ok: true, task });
+        } else {
+          // Run asynchronously so SSE streams live updates immediately
+          void runPromise;
+          sendJson(res, 202, { ok: true, accepted: true });
+        }
+        return;
+      }
+
+      const abortMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/abort$/);
+      if (method === 'POST' && abortMatch) {
+        const taskId = decodeURIComponent(abortMatch[1]);
+        const aborted = orchestrator.abortTaskRun(taskId);
+        sendJson(res, 200, { ok: true, aborted });
+        return;
+      }
+
+      const compressMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/compress$/);
+      if (method === 'POST' && compressMatch) {
+        const taskId = decodeURIComponent(compressMatch[1]);
+        const task = orchestrator.compressTask(taskId);
+        sendJson(res, 200, { ok: Boolean(task), task });
+        return;
+      }
+
+      const permMatch = pathname.match(
+        /^\/api\/tasks\/([^/]+)\/permissions\/([^/]+)\/resolve$/,
+      );
+      if (method === 'POST' && permMatch) {
+        const taskId = decodeURIComponent(permMatch[1]);
+        const itemId = decodeURIComponent(permMatch[2]);
+        const body = await readJsonBody<{
+          decision: 'approved' | 'rejected';
+          scope: 'once' | 'task' | 'whitelist';
+        }>(req);
+        const task = orchestrator.resolvePendingPermission(
+          taskId,
+          itemId,
+          body.decision,
+          body.scope,
+        );
+        sendJson(res, 200, { ok: Boolean(task), task });
+        return;
+      }
+
+      const mergeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/merge$/);
+      if (method === 'POST' && mergeMatch) {
+        const taskId = decodeURIComponent(mergeMatch[1]);
+        const body = await readJsonBody<{ itemId: string }>(req);
+        const task = orchestrator.mergePatch(taskId, body.itemId);
+        sendJson(res, 200, { ok: Boolean(task), task });
+        return;
+      }
+
+      const memMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/memories$/);
+      if (method === 'DELETE' && memMatch) {
+        const taskId = decodeURIComponent(memMatch[1]);
+        const roleKey = url.searchParams.get('roleKey') || undefined;
+        const task = db.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' });
+          return;
+        }
+        if (roleKey && task.roleMemories) {
+          const nextMemories = { ...task.roleMemories };
+          delete nextMemories[roleKey];
+          task.roleMemories = nextMemories;
+        } else {
+          task.roleMemories = {};
+        }
+        if (task.workspacePath) {
+          db.clearProjectRoleMemory(task.workspacePath, roleKey);
+        }
+        db.saveTask(task);
+        orchestrator.events.emit('sse', { type: 'task_updated', payload: task });
+        sendJson(res, 200, { ok: true, task });
+        return;
+      }
+
+      // Optional static SPA hosting for packaged Electron production builds
+      if (options.serveDist && fs.existsSync(distDir)) {
+        const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+        let filePath = path.join(distDir, rel);
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          filePath = path.join(distDir, 'index.html');
+        }
+        const ext = path.extname(filePath);
+        res.writeHead(200, {
+          'content-type': MIME_MAP[ext] ?? 'application/octet-stream',
+        });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: msg });
+    }
+  });
+
+  const close = async () => {
+    for (const c of sseClients) c.end();
+    sseClients.clear();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  };
+
+  return { server, db, vault, orchestrator, close };
+}
+
+// Start standalone daemon when run directly
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  const port = Number(process.env.FRANKENSTEIN_PORT || 8787);
+  const { server, db } = createFrankensteinServer({
+    port,
+    serveDist: process.env.NODE_ENV === 'production',
+  });
+  server.listen(port, '127.0.0.1', () => {
+    console.log(
+      `[frankenstein-daemon] listening on http://127.0.0.1:${port} (db: ${db.dbPath})`,
+    );
+  });
+}

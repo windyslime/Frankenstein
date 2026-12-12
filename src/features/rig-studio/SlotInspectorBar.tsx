@@ -1,0 +1,94 @@
+import { ChevronDown, Lock, Unlock, X } from 'lucide-react';
+import { InfoTooltip } from '../../components/ui/InfoTooltip';
+import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
+import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
+import { useAppStore } from '../../store/useAppStore';
+
+export function SlotInspectorBar({ estimatedCost }: { estimatedCost: number }) {
+  const mode = useAppStore((s) => s.mode);
+  const models = useAppStore((s) => s.models);
+  const providers = useAppStore((s) => s.providers);
+  const rigSlots = useAppStore((s) => s.rigSlots);
+  const selectedSlotId = useAppStore((s) => s.selectedSlotId) ?? 'head';
+  const assignBackupModel = useAppStore((s) => s.assignBackupModel);
+  const toggleSlotLock = useAppStore((s) => s.toggleSlotLock);
+  const clearSlot = useAppStore((s) => s.clearSlot);
+
+  const slot = ANATOMICAL_SLOTS.find((item) => item.id === selectedSlotId) ?? ANATOMICAL_SLOTS[0];
+  const assignment = rigSlots[slot.id];
+  const model = models.find((item) => item.id === assignment.modelId);
+  const role = mode === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
+
+  const runtimeLabels = { running: '运行中', reviewing: '审查中', standby: '待命' };
+  const status = assignment.runtimeStatus;
+  const state = status === 'running' || status === 'reviewing' || status === 'standby'
+    ? runtimeLabels[status]
+    : model ? '就绪' : '未分配';
+
+  return (
+    <footer className="rig-inspector" aria-label="当前部位设置">
+      <div className="inspector-selection">
+        <span className="inspector-part">{slot.anatomyLabel}</span>
+        <strong>{role}</strong>
+        <InfoTooltip label={`${role}职责说明`} content={`输入：${slot.typicalInput}。产出：${slot.typicalOutput}`} align="left" />
+        <span className="toolbar-divider" aria-hidden="true" />
+        {model && (
+          <>
+            <ProviderBrandIcon providerId={model.providerId} modelId={model.modelId} name={model.name} className="size-3.5 shrink-0" />
+            <span className="inspector-model-name">{model.name}</span>
+            <span className="inspector-telemetry tabular-nums">
+              {Math.round(model.effectiveContextTokens / 1000)}K / {state}
+              {assignment.liveTokPerSec > 0 && ` / ${assignment.liveTokPerSec} tok/s / ${assignment.liveLatencyMs} ms`}
+            </span>
+          </>
+        )}
+        {!model && <span className="inspector-model-name">{state}</span>}
+      </div>
+
+      <div className="inspector-actions">
+        {model && (
+          <>
+            <label className="toolbar-select backup-select">
+              <span>备用</span>
+              <select
+                className="select-clean"
+                aria-label={`${role}备用模型`}
+                value={assignment.backupModelId ?? ''}
+                onChange={(event) => assignBackupModel(slot.id, event.target.value || null)}
+              >
+                <option value="">无</option>
+                {[...models]
+                  .filter((item) => item.id !== model.id)
+                  .sort((a, b) => {
+                    const aConn = providers.find((p) => p.id === a.providerId)?.hasSecret ? 1 : 0;
+                    const bConn = providers.find((p) => p.id === b.providerId)?.hasSecret ? 1 : 0;
+                    return bConn - aConn;
+                  })
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+              </select>
+              <ChevronDown size={13} aria-hidden="true" />
+            </label>
+            <button
+              type="button"
+              className="chrome-button icon-button"
+              aria-label={assignment.locked ? `解锁${role}` : `锁定${role}`}
+              aria-pressed={assignment.locked}
+              title={assignment.locked ? '已锁定模型' : '允许自动换模型'}
+              onClick={() => toggleSlotLock(slot.id)}
+            >
+              {assignment.locked ? <Lock size={14} /> : <Unlock size={14} />}
+            </button>
+            <button type="button" className="chrome-button icon-button remove-slot" aria-label={`移除${role}模型`} title="移除模型" onClick={() => clearSlot(slot.id)}>
+              <X size={15} aria-hidden="true" />
+            </button>
+          </>
+        )}
+        <span className="inspector-cost tabular-nums" title="按当前分工预估的单轮开销">约 ¥{estimatedCost.toFixed(2)}/轮</span>
+      </div>
+    </footer>
+  );
+}

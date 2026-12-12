@@ -1,0 +1,57 @@
+import { useEffect, useState } from 'react';
+import { ActivityRail } from './components/layout/ActivityRail';
+import { DesktopTitlebar } from './components/layout/DesktopTitlebar';
+import { BenchmarksPage } from './features/benchmarks/BenchmarksPage';
+import { OnboardingPage } from './features/onboarding/OnboardingPage';
+import { PermissionsPage } from './features/permissions/PermissionsPage';
+import { ProvidersPage } from './features/providers/ProvidersPage';
+import { RigStudioPage } from './features/rig-studio/RigStudioPage';
+import { WorkbenchPage } from './features/workbench/WorkbenchPage';
+import { useAppStore } from './store/useAppStore';
+import type { NavSection } from './types/domain';
+
+export function App() {
+  const activeNav = useAppStore((s) => s.activeNav);
+  const setActiveNav = useAppStore((s) => s.setActiveNav);
+  const onboardingCompleted = useAppStore((s) => s.onboardingCompleted);
+  const completeOnboarding = useAppStore((s) => s.completeOnboarding);
+  const [guideRequested, setGuideRequested] = useState(false);
+  const isOnboarding = !onboardingCompleted || guideRequested;
+  const theme = useAppStore((s) => s.theme);
+  const hydrateFromBackend = useAppStore((s) => s.hydrateFromBackend);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    void hydrateFromBackend();
+  }, [hydrateFromBackend]);
+
+  const finishOnboarding = (destination?: NavSection) => {
+    if (destination) setActiveNav(destination);
+    completeOnboarding();
+    setGuideRequested(false);
+  };
+
+  return (
+    <div className="app-shell">
+      <DesktopTitlebar isOnboarding={isOnboarding} onOpenGuide={() => setGuideRequested(true)} />
+      <div className="app-body">
+        {isOnboarding ? <OnboardingPage onFinish={finishOnboarding} /> : activeNav === 'workbench' ? <WorkbenchPage /> : (
+          <>
+            <ActivityRail />
+            <div className="app-content">
+              {activeNav === 'rig' && <RigStudioPage />}
+              {activeNav === 'providers' && <ProvidersPage />}
+              {activeNav === 'permissions' && <PermissionsPage />}
+              {activeNav === 'benchmarks' && <BenchmarksPage />}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default App;

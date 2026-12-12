@@ -1,0 +1,165 @@
+import { ArrowRight, Check, ChevronDown, LoaderCircle, MessageSquare, Network, Plug } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useAppStore } from '../../store/useAppStore';
+import type { NavSection } from '../../types/domain';
+
+interface OnboardingPageProps {
+  onFinish: (destination?: NavSection) => void;
+}
+
+export function OnboardingPage({ onFinish }: OnboardingPageProps) {
+  const providers = useAppStore((s) => s.providers);
+  const backendConnected = useAppStore((s) => s.backendConnected);
+  const hydrateFromBackend = useAppStore((s) => s.hydrateFromBackend);
+  const saveProviderSecret = useAppStore((s) => s.saveProviderSecret);
+
+  const [providerId, setProviderId] = useState('');
+  const [secret, setSecret] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [error, setError] = useState('');
+  const [connectedProvider, setConnectedProvider] = useState('');
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  const cloudProviders = providers.filter((provider) => provider.protocol !== 'local-cli');
+  const provider = cloudProviders.find((item) => item.id === providerId) ?? cloudProviders[0];
+
+  useEffect(() => {
+    heading.current?.focus({ preventScroll: true });
+  }, [connectedProvider]);
+
+  const connect = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!provider || !backendConnected || saving || !secret.trim()) return;
+    setSaving(true);
+    setError('');
+    try {
+      const result = await saveProviderSecret(provider.id, secret.trim(), true);
+      if (result.ok) {
+        setSecret('');
+        setConnectedProvider(provider.name);
+      } else {
+        setError(result.detail ?? '无法保存密钥。请检查本地引擎是否在线，再试一次。');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <main className="onboarding" aria-labelledby="onboarding-title">
+      <div className="onboarding-content">
+        <ol className="onboarding-steps" aria-label="新手引导进度">
+          <li aria-current={!connectedProvider ? 'step' : undefined}>
+            <span aria-hidden="true">{connectedProvider ? <Check size={13} /> : '1'}</span>
+            连接模型
+          </li>
+          <li aria-current={connectedProvider ? 'step' : undefined}>
+            <span aria-hidden="true">2</span>
+            开始使用
+          </li>
+        </ol>
+
+        {connectedProvider ? (
+          <>
+            <div className="onboarding-intro">
+              <h1 id="onboarding-title" ref={heading} tabIndex={-1}>模型已连接</h1>
+              <p>{connectedProvider} 连接测试通过，API Key 已保存。</p>
+            </div>
+            <div className="onboarding-destinations">
+              <button type="button" onClick={() => onFinish('rig')}>
+                <Network size={21} strokeWidth={1.65} aria-hidden="true" />
+                <span><strong>打开分工</strong><small>把已接入的模型分配给主控或其他角色。</small></span>
+                <ArrowRight size={16} aria-hidden="true" />
+              </button>
+              <button type="button" onClick={() => onFinish('workbench')}>
+                <MessageSquare size={20} strokeWidth={1.65} aria-hidden="true" />
+                <span><strong>打开会话</strong><small>新建任务，或在输入前选择主控模型。</small></span>
+                <ArrowRight size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="onboarding-intro">
+              <h1 id="onboarding-title" ref={heading} tabIndex={-1}>欢迎使用弗兰肯斯坦</h1>
+              <p>连接一个模型服务商，之后就可以在分工里安排模型，并在会话里交代任务。</p>
+            </div>
+
+            <form className="onboarding-form" onSubmit={(event) => void connect(event)} aria-busy={saving}>
+              <div className="onboarding-field">
+                <label htmlFor="onboarding-provider">服务商</label>
+                <div className="onboarding-select">
+                  <select
+                    className="select-clean"
+                    id="onboarding-provider"
+                    value={provider?.id ?? ''}
+                    disabled={!provider || saving}
+                    onChange={(event) => {
+                      setProviderId(event.target.value);
+                      setSecret('');
+                      setError('');
+                    }}
+                  >
+                    {!provider && <option value="">暂无服务商</option>}
+                    {cloudProviders.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  </select>
+                  <ChevronDown size={15} aria-hidden="true" />
+                </div>
+              </div>
+              <div className="onboarding-field">
+                <label htmlFor="onboarding-secret">API Key</label>
+                <input
+                  id="onboarding-secret"
+                  type="password"
+                  required
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={secret}
+                  placeholder={provider?.hasSecret ? '已配置，可粘贴新密钥以更新' : '粘贴服务商提供的 API Key'}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? 'onboarding-error' : 'onboarding-secret-hint'}
+                  disabled={!provider || saving}
+                  onChange={(event) => {
+                    setSecret(event.target.value);
+                    setError('');
+                  }}
+                />
+                <div id="onboarding-secret-hint" className="onboarding-hint">
+                  {provider && <span>连接地址 <code>{provider.baseUrl}</code></span>}
+                  {!backendConnected && (
+                    <div className="onboarding-engine">
+                      <span role="status">{reconnecting ? '正在连接本地引擎…' : '本地引擎连接后可测试密钥。'}</span>
+                      <button type="button" disabled={reconnecting} onClick={async () => {
+                        setReconnecting(true);
+                        try {
+                          await hydrateFromBackend();
+                        } finally {
+                          setReconnecting(false);
+                        }
+                      }}>重试连接</button>
+                    </div>
+                  )}
+                </div>
+                {error && <p id="onboarding-error" className="onboarding-error" role="alert">{error}</p>}
+              </div>
+              <div className="onboarding-actions">
+                <button type="button" className="chrome-button" disabled={saving} onClick={() => onFinish()}>
+                  暂时跳过
+                </button>
+                <button type="submit" className="chrome-button primary-button" disabled={!provider || !backendConnected || saving}>
+                  {saving ? <LoaderCircle size={16} className="animate-spin" aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
+                  {saving ? '正在测试连接…' : '测试并保存'}
+                </button>
+              </div>
+            </form>
+            <button type="button" className="onboarding-settings" disabled={saving} onClick={() => onFinish('providers')}>
+              在模型设置中添加其他服务商 <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </>
+        )}
+      </div>
+    </main>
+  );
+}

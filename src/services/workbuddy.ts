@@ -1,0 +1,27 @@
+import type { ProviderConfig } from '../types/domain';
+
+type Endpoint = Pick<ProviderConfig, 'name' | 'protocol' | 'baseUrl'> & { id?: string };
+
+export function isWorkBuddy(provider: Pick<Endpoint, 'name' | 'id'>): boolean {
+  return provider.id === 'workbuddy-gateway' || /work[\s_-]*buddy/i.test(provider.name);
+}
+
+export function workBuddyConfigError(provider: Endpoint): string | null {
+  if (!isWorkBuddy(provider)) return null;
+  if (provider.protocol !== 'openai-compatible') {
+    return 'WorkBuddy 对话请使用 openai-compatible 协议。';
+  }
+  try {
+    const url = new URL(provider.baseUrl);
+    if (/^\/ui(?:\/|$)/i.test(url.pathname)) {
+      return '这是 WorkBuddy 管理页。请在控制台确认 API 端口，填写模型接口地址（以 /v1 结尾）。';
+    }
+    if (
+      ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password &&
+      !url.search && !url.hash && /\/v1\/*$/.test(url.pathname)
+    ) return null;
+  } catch {
+    // Display a single actionable error for malformed and incomplete addresses.
+  }
+  return '请填写 WorkBuddy 的 HTTP(S) API 地址，以 /v1 结尾，不含密钥、查询参数或具体接口名。';
+}

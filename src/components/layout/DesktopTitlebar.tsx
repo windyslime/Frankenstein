@@ -1,0 +1,79 @@
+import { CircleHelp, Moon, Shield, Sun } from 'lucide-react';
+import { PERMISSION_TIERS } from '../../data/initialPolicies';
+import { useAppStore } from '../../store/useAppStore';
+import { InfoTooltip } from '../ui/InfoTooltip';
+
+interface DesktopTitlebarProps {
+  isOnboarding: boolean;
+  onOpenGuide: () => void;
+}
+
+export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarProps) {
+  const mode = useAppStore((s) => s.mode);
+  const setMode = useAppStore((s) => s.setMode);
+  const theme = useAppStore((s) => s.theme);
+  const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const activePermissionTier = useAppStore((s) => s.activePermissionTier);
+  const setActiveNav = useAppStore((s) => s.setActiveNav);
+
+  const tierMeta = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier) ?? PERMISSION_TIERS[1];
+  const isElectron = Boolean(window.frankensteinDesktop?.isElectron);
+  const hasMacTitlebar = isElectron && /Mac/.test(navigator.platform);
+
+  return (
+    <header className="app-titlebar app-drag-region" data-mac={hasMacTitlebar}>
+      <div className="app-identity">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 10V5l4-2h8l4 2v5l-3 2v6l-5 3-5-3v-6z" stroke="currentColor" strokeWidth="1.45" strokeLinejoin="round" />
+          <path d="M7 12h10M9 7h6M12 13v4M4 15H2m18 0h2" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+        </svg>
+        <span>弗兰肯斯坦</span>
+      </div>
+
+      {isOnboarding ? <span className="onboarding-window-title">新手引导</span> : (
+        <div role="group" aria-label="切换工作模式" className="app-modes app-no-drag">
+          <button type="button" onClick={() => setMode('frankenstein')} aria-pressed={mode === 'frankenstein'}>
+            弗兰肯斯坦
+          </button>
+          <button type="button" onClick={() => setMode('shangyang')} aria-pressed={mode === 'shangyang'}>
+            商鞅
+          </button>
+          <span className="mode-help">
+            <InfoTooltip
+              label="两个模式的区别"
+              content="弗兰肯斯坦用于写代码、改仓库和跑测试。商鞅用于查资料、整理文档以及控制浏览器和本机软件。"
+            />
+          </span>
+        </div>
+      )}
+
+      <div className="app-titlebar-actions app-no-drag">
+        {!isOnboarding && (
+          <>
+            <button
+              type="button"
+              className="chrome-button"
+              onClick={() => setActiveNav('permissions')}
+              aria-label={`当前执行权限 ${tierMeta.cnLabel}`}
+            >
+              <Shield size={15} aria-hidden="true" />
+              <span className="titlebar-permission">{tierMeta.cnLabel}</span>
+            </button>
+            <button type="button" className="chrome-button icon-button" aria-label="新手引导" title="新手引导" onClick={onOpenGuide}>
+              <CircleHelp size={16} aria-hidden="true" />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="chrome-button icon-button"
+          onClick={toggleTheme}
+          aria-label={theme === 'dark' ? '切到浅色' : '切到深色'}
+          title={theme === 'dark' ? '切到浅色' : '切到深色'}
+        >
+          {theme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+        </button>
+      </div>
+    </header>
+  );
+}

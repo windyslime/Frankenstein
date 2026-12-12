@@ -1,0 +1,1356 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ModelConfig, ProviderConfig } from '../src/types/domain';
+import { isWorkBuddy, workBuddyConfigError } from '../src/services/workbuddy';
+import { inferModelCapabilities } from './db';
+import type { SecretVault } from './keychain';
+import type { ModelToolCall, ToolDefinition } from './tools';
+
+export type { ModelToolCall, ToolDefinition };
+
+export type ChatMessage =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string; imageDataUrls?: string[] }
+  | {
+      role: 'assistant';
+      content: string;
+      reasoning?: string;
+      toolCalls?: ModelToolCall[];
+    }
+  | { role: 'tool'; toolCallId: string; name: string; content: string };
+
+export interface ProviderTestResult {
+  ok: boolean;
+  status: 'connected' | 'untested' | 'error';
+  latencyMs: number;
+  detail: string;
+}
+
+export interface StreamCompletionOptions {
+  provider: ProviderConfig;
+  model: ModelConfig;
+  systemPrompt: string;
+  userPrompt?: string;
+  messages?: ChatMessage[];
+  imageDataUrls?: string[];
+  tools?: ToolDefinition[];
+  cwd?: string;
+  vault: SecretVault;
+  signal: AbortSignal;
+  maxOutputTokens?: number;
+  onDelta: (delta: { text?: string; reasoning?: string }) => void;
+}
+
+export interface StreamCompletionResult {
+  usedRealApi: boolean;
+  source: 'cloud-api' | 'local-cli' | 'local-engine';
+  text: string;
+  reasoning: string;
+  toolCalls: ModelToolCall[];
+  tokens: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export function resolveLocalCliBinary(baseUrl: string): string | null {
+  const raw = baseUrl.replace(/^stdio:\/\//i, '').trim();
+  const baseName = path.basename(raw) || 'codex';
+  const candidates = [
+    raw,
+    path.join(os.homedir(), '.local', 'bin', baseName),
+    path.join('/usr/local/bin', baseName),
+    path.join('/opt/homebrew/bin', baseName),
+  ];
+
+  for (const cand of candidates) {
+    if (cand && fs.existsSync(cand)) return cand;
+  }
+
+  try {
+    const resolved = execFileSync('which', [baseName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    return resolved || null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCredentialError(status: number): string {
+  if (status === 401 || status === 403)
+    return '服务商拒绝了此密钥。请检查 API Key 和账号权限后重试。';
+  if (status === 402) return '服务商要求可用余额。请检查账号余额，或选择其他服务商。';
+  if (status === 429) return '服务商限制了请求频率或额度。请稍后重试，或选择其他服务商。';
+  return `连接测试失败（HTTP ${status}）。请检查服务商配置后重试。`;
+}
+
+interface RemoteModel {
+  id: string;
+  context_length?: number;
+  max_context_tokens?: number;
+}
+
+// The gateway can serve a web console or an error envelope with HTTP 200.
+async function readModelCatalog(response: Response): Promise<RemoteModel[] | null> {
+  const payload = await response.json().catch(() => null);
+  if (payload?.error || !Array.isArray(payload?.data)) return null;
+  const models = new Map<string, RemoteModel>();
+  for (const entry of payload.data) {
+    if (typeof entry?.id !== 'string' || !entry.id.trim()) continue;
+    const id = entry.id.trim();
+    if (!models.has(id)) models.set(id, { ...entry, id });
+  }
+  if (payload.data.length && !models.size) return null;
+  return [...models.values()];
+}
+
+const invalidCatalog = '接口未返回有效的模型目录。请检查 Base URL、协议和模型 API Key，勿使用管理页地址。';
+
+export async function testProviderConnection(
+  provider: ProviderConfig,
+  models: ModelConfig[],
+  vault: SecretVault,
+  candidateSecret?: string,
+): Promise<ProviderTestResult> {
+  const t0 = Date.now();
+  const configError = workBuddyConfigError(provider);
+  if (configError) return { ok: false, status: 'error', latencyMs: 0, detail: configError };
+
+  if (provider.protocol === 'local-cli') {
+    const bin = resolveLocalCliBinary(provider.baseUrl);
+    if (!bin) {
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs: Date.now() - t0,
+        detail: `未在本机找到可执行文件（${provider.baseUrl}），请安装对应 CLI 或修改路径`,
+      };
+    }
+    try {
+      const version = execFileSync(bin, ['--version'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 4000,
+      })
+        .trim()
+        .split('\n')[0];
+      return {
+        ok: true,
+        status: 'connected',
+        latencyMs: Math.max(1, Date.now() - t0),
+        detail: `本机 CLI 就绪（${path.basename(bin)} ${version || ''}）`.trim(),
+      };
+    } catch {
+      return {
+        ok: true,
+        status: 'connected',
+        latencyMs: Math.max(1, Date.now() - t0),
+        detail: `已检测到本机可执行文件：${bin}`,
+      };
+    }
+  }
+
+  const secret = candidateSecret ?? vault.getSecret(provider.apiKeyRef);
+  const base = provider.baseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    if (!secret) {
+      const probeUrl =
+        provider.protocol === 'anthropic-messages'
+          ? `${base}/messages`
+          : `${base}/models`;
+      const res = await fetch(probeUrl, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      const latencyMs = Math.max(1, Date.now() - t0);
+      if (res.status > 0) {
+        return {
+          ok: false,
+          status: 'untested',
+          latencyMs,
+          detail: `网络可达（HTTP ${res.status} · ${latencyMs}ms），尚未配置 API Key，点击「设置密钥」即可直连`,
+        };
+      }
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs,
+        detail: '无法访问接口地址，请检查网络或 Base URL',
+      };
+    }
+
+    if (provider.protocol === 'anthropic-messages') {
+      const refModel = models[0]?.modelId ?? 'claude-3-5-sonnet-latest';
+      const res = await fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': secret,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: refModel,
+          max_tokens: 4,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+        redirect: candidateSecret === undefined ? 'follow' : 'error',
+        signal: controller.signal,
+      });
+      const latencyMs = Math.max(1, Date.now() - t0);
+      if (res.ok) {
+        return {
+          ok: true,
+          status: 'connected',
+          latencyMs,
+          detail: `Anthropic API 鉴权通过（${latencyMs}ms）`,
+        };
+      }
+      const detail =
+        candidateSecret === undefined
+          ? `接口返回 HTTP ${res.status}：${vault.redact((await res.text()).slice(0, 140))}`
+          : formatCredentialError(res.status);
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs,
+        detail,
+      };
+    }
+
+    const res = await fetch(`${base}/models`, {
+      headers: { authorization: `Bearer ${secret}` },
+      redirect: candidateSecret !== undefined || isWorkBuddy(provider) ? 'error' : 'follow',
+      signal: controller.signal,
+    });
+    const catalog = res.ok ? await readModelCatalog(res) : null;
+    const latencyMs = Math.max(1, Date.now() - t0);
+    if (catalog && (catalog.length || !isWorkBuddy(provider))) {
+      return {
+        ok: true,
+        status: 'connected',
+        latencyMs,
+        detail: `模型目录可用（${catalog.length} 个模型 · ${latencyMs}ms），对话权限需通过实际请求验证。`,
+      };
+    }
+    return {
+      ok: false,
+      status: 'error',
+      latencyMs,
+      detail: catalog ? '远端模型目录为空，请检查模型权限。' : res.ok ? invalidCatalog : formatCredentialError(res.status),
+    };
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - t0);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      status: 'error',
+      latencyMs,
+      detail:
+        candidateSecret === undefined
+          ? `连接异常：${msg}`
+          : '无法连接服务商。请检查网络或接口地址后重试。',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function buildXmlToolSystemAddendum(tools: ToolDefinition[]): string {
+  const specs = tools
+    .map(
+      (t) =>
+        `- ${t.name}: ${t.description} 参数 JSON Schema: ${JSON.stringify(t.parameters)}`,
+    )
+    .join('\n');
+  return [
+    '\n\n## 工具调用协议',
+    '当你需要读取/搜索/创建/修改文件或执行命令时，请直接输出如下格式的标签（单轮可连续输出多个标签），等待系统返回 <tool_result> 后再继续：',
+    '<tool_call>{"name":"工具名","arguments":{...}}</tool_call>',
+    '可用工具：',
+    specs,
+    '当全部工作完成后，直接用简洁中文汇报结果，不再输出 <tool_call>。',
+  ].join('\n');
+}
+
+function safeParseJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try stripping trailing commas
+    try {
+      const relaxed = trimmed.replace(/,\s*([}\]])/g, '$1');
+      const parsed = JSON.parse(relaxed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function extractTextToolCalls(
+  rawText: string,
+  allowedToolNames?: ReadonlySet<string>,
+): { cleanText: string; toolCalls: ModelToolCall[] } {
+  const toolCalls: ModelToolCall[] = [];
+  let seq = 0;
+
+  const tryExtract = (jsonText: string): boolean => {
+    const obj = safeParseJsonObject(jsonText);
+    if (!obj || typeof obj.name !== 'string') return false;
+    const name = obj.name.trim();
+    if (!name) return false;
+    if (allowedToolNames && !allowedToolNames.has(name)) return false;
+    const args =
+      obj.arguments && typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)
+        ? (obj.arguments as Record<string, unknown>)
+        : {};
+    seq += 1;
+    toolCalls.push({
+      id: `tc-xml-${Date.now()}-${seq}`,
+      name,
+      arguments: args,
+    });
+    return true;
+  };
+
+  let cleanText = rawText.replace(
+    /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi,
+    (full, inner: string) => (tryExtract(inner) ? '' : full),
+  );
+
+  cleanText = cleanText.replace(
+    /```tool_call\s*([\s\S]*?)```/gi,
+    (full, inner: string) => (tryExtract(inner) ? '' : full),
+  );
+
+  // Also detect fenced ```json or bare {"name":"<tool>","arguments":{...}} when model omits XML tags
+  if (toolCalls.length === 0 && allowedToolNames && allowedToolNames.size > 0) {
+    cleanText = cleanText.replace(
+      /```(?:json)?\s*(\{[\s\S]*?"name"\s*:[\s\S]*?\})\s*```/gi,
+      (full, inner: string) => (tryExtract(inner) ? '' : full),
+    );
+    if (toolCalls.length === 0) {
+      const trimmed = cleanText.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}') && tryExtract(trimmed)) {
+        cleanText = '';
+      }
+    }
+  }
+
+  return {
+    cleanText: cleanText.replace(/\n{3,}/g, '\n\n').trim(),
+    toolCalls,
+  };
+}
+
+function extractInlineThinkBlocks(rawText: string): {
+  cleanedText: string;
+  extractedThink: string;
+} {
+  const thinkParts: string[] = [];
+  const cleanedText = rawText
+    .replace(/<think>([\s\S]*?)<\/think>/gi, (_full, inner: string) => {
+      const piece = inner.trim();
+      if (piece) thinkParts.push(piece);
+      return '';
+    })
+    .trim();
+  return {
+    cleanedText,
+    extractedThink: thinkParts.join('\n\n'),
+  };
+}
+
+async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  signal: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      void reader.cancel().catch(() => {});
+      reject(new Error(`SSE stream idle timeout (${idleTimeoutMs}ms)`));
+    }, idleTimeoutMs);
+    onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(new Error('aborted'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([reader.read(), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function syncModelsFromProviderEndpoint(
+  provider: ProviderConfig,
+  catalog: ModelConfig[] | (() => ModelConfig[]),
+  vault: SecretVault,
+): Promise<{ ok: boolean; models: ModelConfig[]; addedCount: number; detail: string }> {
+  const getModels = typeof catalog === 'function' ? catalog : () => catalog;
+  const configError = workBuddyConfigError(provider);
+  if (configError) return { ok: false, models: getModels(), addedCount: 0, detail: configError };
+  if (provider.protocol === 'local-cli') {
+    return {
+      ok: false,
+      models: getModels(),
+      addedCount: 0,
+      detail: '本地 CLI 服务商不支持远程模型目录同步',
+    };
+  }
+  const secret = vault.getSecret(provider.apiKeyRef);
+  if (!secret) {
+    return {
+      ok: false,
+      models: getModels(),
+      addedCount: 0,
+      detail: '尚未配置该服务商的 API Key，请先设置密钥',
+    };
+  }
+  const base = provider.baseUrl.trim().replace(/\/+$/, '');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const headers: Record<string, string> =
+      provider.protocol === 'anthropic-messages'
+        ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01' }
+        : { authorization: `Bearer ${secret}` };
+    const res = await fetch(`${base}/models`, {
+      method: 'GET',
+      headers,
+      redirect: isWorkBuddy(provider) ? 'error' : 'follow',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        models: getModels(),
+        addedCount: 0,
+        detail: `同步失败（HTTP ${res.status}）`,
+      };
+    }
+    const remoteItems = await readModelCatalog(res);
+    if (!remoteItems || (!remoteItems.length && isWorkBuddy(provider))) {
+      return {
+        ok: false,
+        models: getModels(),
+        addedCount: 0,
+        detail: remoteItems ? '远端模型目录为空，请检查模型权限。' : invalidCatalog,
+      };
+    }
+    // Merge only after the upstream response, so concurrent edits survive.
+    const existingModels = getModels();
+    const byKey = new Map<string, ModelConfig>();
+    for (const m of existingModels) {
+      byKey.set(`${m.providerId}:${m.modelId}`, m);
+    }
+    const updated = [...existingModels];
+    let addedCount = 0;
+
+    for (const entry of remoteItems) {
+      const modelId = entry.id;
+      const key = `${provider.id}:${modelId}`;
+      const inferred = inferModelCapabilities(modelId, provider.protocol);
+      const existing = byKey.get(key);
+      if (existing) {
+        const idx = updated.findIndex((item) => item.id === existing.id);
+        if (idx >= 0) {
+          updated[idx] = {
+            ...existing,
+            capabilities: {
+              ...existing.capabilities,
+              toolCalls: existing.capabilities.toolCalls || inferred.toolCalls,
+              reasoning: existing.capabilities.reasoning || inferred.reasoning,
+            },
+          };
+        }
+      } else {
+        const ctx =
+          Number(entry.context_length ?? entry.max_context_tokens) || 128000;
+        const created: ModelConfig = {
+          id: `${provider.id}:${modelId}`,
+          providerId: provider.id,
+          providerName: provider.name,
+          name: modelId,
+          modelId,
+          accentColor: provider.accentColor,
+          capabilities: inferred,
+          maxContextTokens: ctx,
+          effectiveContextTokens: Math.min(ctx, 200000),
+          maxConcurrency: 4,
+          inputPricePer1M: 0,
+          cachedInputPricePer1M: 0,
+          outputPricePer1M: 0,
+          benchTokPerSec: 80,
+          benchLatencyMs: 220,
+          tierLabel: provider.name,
+        };
+        updated.push(created);
+        byKey.set(key, created);
+        addedCount += 1;
+      }
+    }
+
+    return {
+      ok: true,
+      models: updated,
+      addedCount,
+      detail: `已从 ${provider.name} 同步 ${remoteItems.length} 个远端模型（新增 ${addedCount} 个，已刷新能力标签）`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      models: getModels(),
+      addedCount: 0,
+      detail: `同步异常：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildEffectiveMessages(opts: StreamCompletionOptions): ChatMessage[] {
+  if (opts.messages && opts.messages.length > 0) {
+    const hasSystem = opts.messages[0]?.role === 'system';
+    if (hasSystem || !opts.systemPrompt) return opts.messages;
+    return [{ role: 'system', content: opts.systemPrompt }, ...opts.messages];
+  }
+  return [
+    { role: 'system', content: opts.systemPrompt },
+    {
+      role: 'user',
+      content: opts.userPrompt ?? '',
+      ...(opts.imageDataUrls && opts.imageDataUrls.length > 0
+        ? { imageDataUrls: opts.imageDataUrls }
+        : {}),
+    },
+  ];
+}
+
+function serializeOpenAiMessages(
+  messages: ChatMessage[],
+  useNativeTools: boolean,
+  xmlAddendum: string,
+): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  let injectedAddendum = false;
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      const content =
+        !useNativeTools && xmlAddendum && !injectedAddendum
+          ? `${msg.content}${xmlAddendum}`
+          : msg.content;
+      if (!useNativeTools && xmlAddendum) injectedAddendum = true;
+      out.push({ role: 'system', content });
+      continue;
+    }
+
+    if (msg.role === 'user') {
+      if (msg.imageDataUrls && msg.imageDataUrls.length > 0) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: msg.content },
+            ...msg.imageDataUrls.map((url) => ({
+              type: 'image_url',
+              image_url: { url },
+            })),
+          ],
+        });
+      } else {
+        out.push({ role: 'user', content: msg.content });
+      }
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      if (useNativeTools && msg.toolCalls && msg.toolCalls.length > 0) {
+        const entry: Record<string, unknown> = {
+          role: 'assistant',
+          content: msg.content || '',
+          tool_calls: msg.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments ?? {}),
+            },
+          })),
+        };
+        if (msg.reasoning) entry.reasoning_content = msg.reasoning;
+        out.push(entry);
+      } else if (!useNativeTools && msg.toolCalls && msg.toolCalls.length > 0) {
+        const callsText = msg.toolCalls
+          .map(
+            (tc) =>
+              `<tool_call>${JSON.stringify({ name: tc.name, arguments: tc.arguments })}</tool_call>`,
+          )
+          .join('\n');
+        out.push({
+          role: 'assistant',
+          content: [msg.content, callsText].filter(Boolean).join('\n'),
+        });
+      } else {
+        out.push({ role: 'assistant', content: msg.content || '' });
+      }
+      continue;
+    }
+
+    if (msg.role === 'tool') {
+      if (useNativeTools) {
+        out.push({
+          role: 'tool',
+          tool_call_id: msg.toolCallId,
+          content: msg.content,
+        });
+      } else {
+        out.push({
+          role: 'user',
+          content: `<tool_result name="${msg.name}">\n${msg.content}\n</tool_result>`,
+        });
+      }
+    }
+  }
+
+  if (!useNativeTools && xmlAddendum && !injectedAddendum) {
+    out.unshift({ role: 'system', content: xmlAddendum.trim() });
+  }
+  return out;
+}
+
+function serializeAnthropicPayload(
+  messages: ChatMessage[],
+  useNativeTools: boolean,
+  xmlAddendum: string,
+): { system: string; anthropicMessages: Record<string, unknown>[] } {
+  const systemParts: string[] = [];
+  const anthropicMessages: Record<string, unknown>[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      systemParts.push(msg.content);
+      continue;
+    }
+
+    if (msg.role === 'user') {
+      if (msg.imageDataUrls && msg.imageDataUrls.length > 0) {
+        const blocks: Record<string, unknown>[] = [];
+        for (const url of msg.imageDataUrls) {
+          const m = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+          if (m) {
+            blocks.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: m[1],
+                data: m[2],
+              },
+            });
+          }
+        }
+        blocks.push({ type: 'text', text: msg.content });
+        anthropicMessages.push({ role: 'user', content: blocks });
+      } else {
+        anthropicMessages.push({ role: 'user', content: msg.content });
+      }
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      if (useNativeTools && msg.toolCalls && msg.toolCalls.length > 0) {
+        const blocks: Record<string, unknown>[] = [];
+        if (msg.content) blocks.push({ type: 'text', text: msg.content });
+        for (const tc of msg.toolCalls) {
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments ?? {},
+          });
+        }
+        anthropicMessages.push({ role: 'assistant', content: blocks });
+      } else if (!useNativeTools && msg.toolCalls && msg.toolCalls.length > 0) {
+        const callsText = msg.toolCalls
+          .map(
+            (tc) =>
+              `<tool_call>${JSON.stringify({ name: tc.name, arguments: tc.arguments })}</tool_call>`,
+          )
+          .join('\n');
+        anthropicMessages.push({
+          role: 'assistant',
+          content: [msg.content, callsText].filter(Boolean).join('\n'),
+        });
+      } else {
+        anthropicMessages.push({ role: 'assistant', content: msg.content || '' });
+      }
+      continue;
+    }
+
+    if (msg.role === 'tool') {
+      if (useNativeTools) {
+        const block = {
+          type: 'tool_result',
+          tool_use_id: msg.toolCallId,
+          content: msg.content,
+        };
+        const prev = anthropicMessages.at(-1);
+        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+          (prev.content as unknown[]).push(block);
+        } else {
+          anthropicMessages.push({ role: 'user', content: [block] });
+        }
+      } else {
+        anthropicMessages.push({
+          role: 'user',
+          content: `<tool_result name="${msg.name}">\n${msg.content}\n</tool_result>`,
+        });
+      }
+    }
+  }
+
+  if (!useNativeTools && xmlAddendum) {
+    systemParts.push(xmlAddendum);
+  }
+  return {
+    system: systemParts.join('\n\n'),
+    anthropicMessages,
+  };
+}
+
+async function runLocalCliCompletion(
+  bin: string,
+  opts: StreamCompletionOptions,
+  started: number,
+): Promise<StreamCompletionResult> {
+  const baseName = path.basename(bin);
+  const messages = buildEffectiveMessages(opts);
+  const promptText = messages
+    .map((m) => `[${m.role}]\n${m.content}`)
+    .join('\n\n');
+
+  if (baseName !== 'codex') {
+    return {
+      usedRealApi: false,
+      source: 'local-cli',
+      text: '',
+      reasoning: '',
+      toolCalls: [],
+      tokens: 0,
+      latencyMs: Date.now() - started,
+    };
+  }
+
+  return new Promise<StreamCompletionResult>((resolve) => {
+    const cwd = opts.cwd || process.cwd();
+    const child = spawn(bin, ['exec', '--skip-git-repo-check', '-C', cwd, promptText], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, CI: '1' },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGTERM'), 120000);
+    const onAbort = () => child.kill('SIGTERM');
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const piece = opts.vault.redact(chunk.toString('utf8'));
+      stdout += piece;
+      opts.onDelta({ text: piece });
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += opts.vault.redact(chunk.toString('utf8'));
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      opts.signal.removeEventListener('abort', onAbort);
+      const cleanOut = stdout.trim();
+      if (code === 0 && cleanOut) {
+        const estTokens = Math.max(32, Math.round(cleanOut.length * 0.7));
+        resolve({
+          usedRealApi: true,
+          source: 'local-cli',
+          text: cleanOut,
+          reasoning: '',
+          toolCalls: [],
+          tokens: estTokens,
+          outputTokens: estTokens,
+          latencyMs: Date.now() - started,
+        });
+      } else {
+        resolve({
+          usedRealApi: false,
+          source: 'local-cli',
+          text: cleanOut,
+          reasoning: '',
+          toolCalls: [],
+          tokens: 0,
+          latencyMs: Date.now() - started,
+          error: stderr.trim().slice(0, 180) || `CLI exited with code ${code ?? 1}`,
+        });
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      opts.signal.removeEventListener('abort', onAbort);
+      resolve({
+        usedRealApi: false,
+        source: 'local-cli',
+        text: '',
+        reasoning: '',
+        toolCalls: [],
+        tokens: 0,
+        latencyMs: Date.now() - started,
+        error: err.message,
+      });
+    });
+  });
+}
+
+export async function streamModelCompletion(
+  opts: StreamCompletionOptions,
+): Promise<StreamCompletionResult> {
+  const started = Date.now();
+  const {
+    provider,
+    model,
+    tools,
+    vault,
+    signal,
+    onDelta,
+    maxOutputTokens = 16384,
+  } = opts;
+
+  const configError = workBuddyConfigError(provider);
+  if (configError) {
+    return {
+      usedRealApi: false, source: 'local-engine', text: '', reasoning: '',
+      toolCalls: [], tokens: 0, latencyMs: 0, error: configError,
+    };
+  }
+
+  if (provider.protocol === 'local-cli') {
+    const bin = resolveLocalCliBinary(provider.baseUrl);
+    if (!bin || (process.env.VITEST && process.env.FRANKENSTEIN_ENABLE_TEST_CLI !== '1')) {
+      return {
+        usedRealApi: false,
+        source: bin ? 'local-cli' : 'local-engine',
+        text: '',
+        reasoning: '',
+        toolCalls: [],
+        tokens: 0,
+        latencyMs: Date.now() - started,
+      };
+    }
+    return runLocalCliCompletion(bin, opts, started);
+  }
+
+  const secret = vault.getSecret(provider.apiKeyRef);
+  if (!secret) {
+    return {
+      usedRealApi: false,
+      source: 'local-engine',
+      text: '',
+      reasoning: '',
+      toolCalls: [],
+      tokens: 0,
+      latencyMs: Date.now() - started,
+    };
+  }
+
+  const base = provider.baseUrl.trim().replace(/\/+$/, '');
+  const messages = buildEffectiveMessages(opts);
+  const hasTools = Boolean(tools && tools.length > 0);
+  const allowedToolNames = hasTools ? new Set(tools!.map((t) => t.name)) : undefined;
+  const xmlAddendum = hasTools ? buildXmlToolSystemAddendum(tools!) : '';
+
+  const runAttempt = async (
+    useNativeTools: boolean,
+    tokenLimit: number,
+  ): Promise<{
+    retryWithoutTools?: boolean;
+    retryLowerTokens?: number;
+    result: StreamCompletionResult;
+  }> => {
+    let fullText = '';
+    let fullReasoning = '';
+    let inputTokens: number | undefined;
+    let cachedInputTokens: number | undefined;
+    let outputTokens: number | undefined;
+    const nativeToolCalls: ModelToolCall[] = [];
+    const sseIdleTimeoutMs = process.env.VITEST ? 30_000 : 120_000;
+
+    try {
+      if (provider.protocol === 'anthropic-messages') {
+        const { system, anthropicMessages } = serializeAnthropicPayload(
+          messages,
+          useNativeTools,
+          xmlAddendum,
+        );
+        const payload: Record<string, unknown> = {
+          model: model.modelId,
+          max_tokens: tokenLimit,
+          stream: true,
+          system,
+          messages: anthropicMessages,
+        };
+        if (useNativeTools && hasTools) {
+          payload.tools = tools!.map((t) => ({
+            name: t.name,
+            description: t.description,
+            input_schema: t.parameters,
+          }));
+        }
+
+        const res = await fetch(`${base}/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': secret,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(payload),
+          signal,
+        });
+
+        if (!res.ok || !res.body) {
+          const errBody = vault.redact((await res.text()).slice(0, 220));
+          if (res.status === 400 && /max_tokens|max_completion_tokens/i.test(errBody) && tokenLimit > 4096) {
+            return {
+              retryLowerTokens: tokenLimit > 8192 ? 8192 : 4096,
+              result: {
+                usedRealApi: false,
+                source: 'local-engine',
+                text: '',
+                reasoning: '',
+                toolCalls: [],
+                tokens: 0,
+                latencyMs: Date.now() - started,
+                error: `HTTP ${res.status}: ${errBody}`,
+              },
+            };
+          }
+          if (useNativeTools && hasTools && (res.status === 400 || res.status === 422 || res.status === 501)) {
+            return {
+              retryWithoutTools: true,
+              result: {
+                usedRealApi: false,
+                source: 'local-engine',
+                text: '',
+                reasoning: '',
+                toolCalls: [],
+                tokens: 0,
+                latencyMs: Date.now() - started,
+                error: `HTTP ${res.status}: ${errBody}`,
+              },
+            };
+          }
+          return {
+            result: {
+              usedRealApi: false,
+              source: 'local-engine',
+              text: '',
+              reasoning: '',
+              toolCalls: [],
+              tokens: 0,
+              latencyMs: Date.now() - started,
+              error: `HTTP ${res.status}: ${errBody}`,
+            },
+          };
+        }
+
+        const blockTools = new Map<number, { id: string; name: string; rawJson: string }>();
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await readChunkWithIdleTimeout(
+            reader,
+            sseIdleTimeoutMs,
+            signal,
+          );
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(dataStr) as {
+                type?: string;
+                index?: number;
+                message?: {
+                  usage?: {
+                    input_tokens?: number;
+                    cache_read_input_tokens?: number;
+                    output_tokens?: number;
+                  };
+                };
+                usage?: { output_tokens?: number };
+                content_block?: { type?: string; id?: string; name?: string };
+                delta?: {
+                  type?: string;
+                  text?: string;
+                  thinking?: string;
+                  partial_json?: string;
+                };
+              };
+              if (parsed.type === 'message_start' && parsed.message?.usage) {
+                inputTokens = parsed.message.usage.input_tokens;
+                cachedInputTokens = parsed.message.usage.cache_read_input_tokens;
+                outputTokens = parsed.message.usage.output_tokens;
+              }
+              if (parsed.type === 'message_delta' && parsed.usage?.output_tokens) {
+                outputTokens = parsed.usage.output_tokens;
+              }
+              if (
+                parsed.type === 'content_block_start' &&
+                parsed.content_block?.type === 'tool_use' &&
+                typeof parsed.index === 'number'
+              ) {
+                blockTools.set(parsed.index, {
+                  id: parsed.content_block.id || `tc-ant-${Date.now()}-${parsed.index}`,
+                  name: parsed.content_block.name || '',
+                  rawJson: '',
+                });
+              }
+              if (parsed.delta?.thinking) {
+                fullReasoning += parsed.delta.thinking;
+                onDelta({ reasoning: parsed.delta.thinking });
+              }
+              if (parsed.delta?.text) {
+                fullText += parsed.delta.text;
+                onDelta({ text: parsed.delta.text });
+              }
+              if (
+                parsed.delta?.partial_json &&
+                typeof parsed.index === 'number' &&
+                blockTools.has(parsed.index)
+              ) {
+                blockTools.get(parsed.index)!.rawJson += parsed.delta.partial_json;
+              }
+            } catch {
+              // Ignore malformed keepalive SSE frames
+            }
+          }
+        }
+
+        for (const entry of blockTools.values()) {
+          if (!entry.name) continue;
+          nativeToolCalls.push({
+            id: entry.id,
+            name: entry.name,
+            arguments: safeParseJsonObject(entry.rawJson) ?? {},
+          });
+        }
+      } else {
+        const serializedMessages = serializeOpenAiMessages(
+          messages,
+          useNativeTools,
+          xmlAddendum,
+        );
+        const payload: Record<string, unknown> = {
+          model: model.modelId,
+          stream: true,
+          max_tokens: tokenLimit,
+          messages: serializedMessages,
+        };
+        if (useNativeTools && hasTools) {
+          payload.tools = tools!.map((t) => ({
+            type: 'function',
+            function: {
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters,
+            },
+          }));
+          payload.tool_choice = 'auto';
+        }
+
+        const res = await fetch(`${base}/chat/completions`, {
+          method: 'POST',
+          redirect: isWorkBuddy(provider) ? 'error' : 'follow',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${secret}`,
+          },
+          body: JSON.stringify(payload),
+          signal,
+        });
+
+        if (!res.ok || !res.body) {
+          const errBody = vault.redact((await res.text()).slice(0, 220));
+          if (res.status === 400 && /max_tokens|max_completion_tokens/i.test(errBody) && tokenLimit > 4096) {
+            return {
+              retryLowerTokens: tokenLimit > 8192 ? 8192 : 4096,
+              result: {
+                usedRealApi: false,
+                source: 'local-engine',
+                text: '',
+                reasoning: '',
+                toolCalls: [],
+                tokens: 0,
+                latencyMs: Date.now() - started,
+                error: `HTTP ${res.status}: ${errBody}`,
+              },
+            };
+          }
+          if (
+            useNativeTools &&
+            hasTools &&
+            (res.status === 400 || res.status === 422 || res.status === 501)
+          ) {
+            return {
+              retryWithoutTools: true,
+              result: {
+                usedRealApi: false,
+                source: 'local-engine',
+                text: '',
+                reasoning: '',
+                toolCalls: [],
+                tokens: 0,
+                latencyMs: Date.now() - started,
+                error: `HTTP ${res.status}: ${errBody}`,
+              },
+            };
+          }
+          return {
+            result: {
+              usedRealApi: false,
+              source: 'local-engine',
+              text: '',
+              reasoning: '',
+              toolCalls: [],
+              tokens: 0,
+              latencyMs: Date.now() - started,
+              error: `HTTP ${res.status}: ${errBody}`,
+            },
+          };
+        }
+
+        const accTools = new Map<number, { id: string; name: string; rawArgs: string }>();
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await readChunkWithIdleTimeout(
+            reader,
+            sseIdleTimeoutMs,
+            signal,
+          );
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(dataStr) as {
+                error?: unknown;
+                usage?: {
+                  prompt_tokens?: number;
+                  completion_tokens?: number;
+                  prompt_cache_hit_tokens?: number;
+                  prompt_tokens_details?: { cached_tokens?: number };
+                };
+                choices?: {
+                  finish_reason?: string;
+                  delta?: {
+                    content?: string;
+                    reasoning_content?: string;
+                    tool_calls?: {
+                      index?: number;
+                      id?: string;
+                      function?: { name?: string; arguments?: string };
+                    }[];
+                  };
+                }[];
+              };
+              if (parsed.error || parsed.choices?.[0]?.finish_reason === 'error') {
+                void reader.cancel().catch(() => {});
+                throw new Error('对话流返回错误，请检查模型权限、配额和网关状态。');
+              }
+              if (parsed.usage) {
+                if (typeof parsed.usage.prompt_tokens === 'number') {
+                  inputTokens = parsed.usage.prompt_tokens;
+                }
+                if (typeof parsed.usage.completion_tokens === 'number') {
+                  outputTokens = parsed.usage.completion_tokens;
+                }
+                const cached =
+                  parsed.usage.prompt_tokens_details?.cached_tokens ??
+                  parsed.usage.prompt_cache_hit_tokens;
+                if (typeof cached === 'number') {
+                  cachedInputTokens = cached;
+                }
+              }
+              const delta = parsed.choices?.[0]?.delta;
+              if (delta?.reasoning_content) {
+                fullReasoning += delta.reasoning_content;
+                onDelta({ reasoning: delta.reasoning_content });
+              }
+              if (typeof delta?.content === 'string') {
+                fullText += delta.content;
+                onDelta({ text: delta.content });
+              }
+              if (Array.isArray(delta?.tool_calls)) {
+                for (let k = 0; k < delta.tool_calls.length; k += 1) {
+                  const tc = delta.tool_calls[k];
+                  const idx = typeof tc.index === 'number' ? tc.index : k;
+                  const slot = accTools.get(idx) ?? {
+                    id: tc.id || `tc-oai-${Date.now()}-${idx}`,
+                    name: '',
+                    rawArgs: '',
+                  };
+                  if (tc.id) slot.id = tc.id;
+                  if (tc.function?.name) slot.name += tc.function.name;
+                  if (tc.function?.arguments) slot.rawArgs += tc.function.arguments;
+                  accTools.set(idx, slot);
+                }
+              }
+            } catch (err) {
+              if (!(err instanceof SyntaxError)) throw err;
+              // Ignore non-JSON keepalive frames
+            }
+          }
+        }
+
+        const sortedKeys = Array.from(accTools.keys()).sort((a, b) => a - b);
+        for (const key of sortedKeys) {
+          const entry = accTools.get(key)!;
+          if (!entry.name) continue;
+          nativeToolCalls.push({
+            id: entry.id,
+            name: entry.name,
+            arguments: safeParseJsonObject(entry.rawArgs) ?? {},
+          });
+        }
+      }
+
+      // Extract any inline <think>...</think> blocks from content into reasoning
+      const thinkSplit = extractInlineThinkBlocks(fullText);
+      if (thinkSplit.extractedThink) {
+        fullReasoning = [fullReasoning, thinkSplit.extractedThink]
+          .filter(Boolean)
+          .join('\n\n');
+      }
+      let finalText = thinkSplit.cleanedText;
+      let finalToolCalls = nativeToolCalls;
+      if (hasTools && nativeToolCalls.length === 0) {
+        const extracted = extractTextToolCalls(finalText, allowedToolNames);
+        if (extracted.toolCalls.length > 0) {
+          finalText = extracted.cleanText;
+          finalToolCalls = extracted.toolCalls;
+        }
+      }
+
+      if (provider.protocol === 'openai-compatible' && !finalText && !finalToolCalls.length) {
+        throw new Error('对话接口未返回有效的文本或工具调用，请检查模型与流式协议。');
+      }
+
+      const estOut =
+        outputTokens ??
+        Math.max(
+          32,
+          Math.round(
+            (fullText.length +
+              fullReasoning.length +
+              JSON.stringify(finalToolCalls).length) *
+              0.7,
+          ),
+        );
+      const totalTokens = (inputTokens ?? 0) + estOut;
+
+      return {
+        result: {
+          usedRealApi: true,
+          source: 'cloud-api',
+          text: finalText,
+          reasoning: fullReasoning,
+          toolCalls: finalToolCalls,
+          tokens: totalTokens,
+          inputTokens,
+          cachedInputTokens,
+          outputTokens: estOut,
+          latencyMs: Date.now() - started,
+        },
+      };
+    } catch (err) {
+      return {
+        result: {
+          usedRealApi: false,
+          source: 'local-engine',
+          text: fullText,
+          reasoning: fullReasoning,
+          toolCalls: [],
+          tokens: 0,
+          latencyMs: Date.now() - started,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  };
+
+  const isFimCompletionModel = /codewise|completion/i.test(model.modelId);
+  let useNative = hasTools && !isFimCompletionModel;
+  let currentTokenLimit = maxOutputTokens;
+
+  for (let attempt = 0; attempt < 3 && !signal.aborted; attempt += 1) {
+    const res = await runAttempt(useNative, currentTokenLimit);
+    if (res.retryLowerTokens && res.retryLowerTokens < currentTokenLimit) {
+      currentTokenLimit = res.retryLowerTokens;
+      continue;
+    }
+    if (res.retryWithoutTools && useNative) {
+      useNative = false;
+      continue;
+    }
+    return res.result;
+  }
+
+  return {
+    usedRealApi: false,
+    source: 'local-engine',
+    text: '',
+    reasoning: '',
+    toolCalls: [],
+    tokens: 0,
+    latencyMs: Date.now() - started,
+    error: 'aborted',
+  };
+}
