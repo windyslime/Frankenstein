@@ -43,9 +43,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function stage(id: ModelCharacterId) {
+async function stage(id: ModelCharacterId, width = 1100) {
   const canvas = document.createElement('canvas');
-  Object.defineProperties(canvas, { clientWidth: { value: 1100 }, clientHeight: { value: 760 } });
+  Object.defineProperties(canvas, { clientWidth: { value: width }, clientHeight: { value: 760 } });
   let frame: FrameRequestCallback;
   let now = 0;
   vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -300,15 +300,15 @@ it.each(Object.keys(palms) as ModelCharacterId[])('lets the wrist drift gently r
   expect(travel()).toBeLessThan(1e-6);
 });
 
-it('frames the face closely for the decision and profile shots', async () => {
+it('frames the face more closely for the decision and profile shots than the verification scene', async () => {
   const { view, project } = await stage('claude');
   const faceHeight = () => project(new THREE.Vector3(0, 1.85, 0)).y - project(new THREE.Vector3(0, 1.6, 0)).y;
   view('legs');
-  const full = faceHeight();
+  const verification = faceHeight();
   view('head');
-  expect(faceHeight()).toBeGreaterThan(full * 2.4);
+  expect(faceHeight()).toBeGreaterThan(verification * 1.6);
   view('eyes');
-  expect(faceHeight()).toBeGreaterThan(full * 2.8);
+  expect(faceHeight()).toBeGreaterThan(verification * 1.9);
   expect(camera.position.x).toBeGreaterThan(.6);
 });
 
@@ -330,7 +330,7 @@ it('reverses an unfinished reach from the visible pose and snaps when motion is 
   expect(left().y).toBeLessThan(1.2);
 });
 
-it('crosses the hands for review, then steps forward for testing', async () => {
+it('crosses the hands for review and keeps the feet planted for testing', async () => {
   const { track, view } = await stage('doubao');
   const right = track(-.37, .92, .055);
   const left = track(.37, .92, .055);
@@ -340,7 +340,7 @@ it('crosses the hands for review, then steps forward for testing', async () => {
   view('torso');
   expect(right().x).toBeGreaterThan(left().x);
   view('legs');
-  expect(foot().z).toBeGreaterThan(.28);
+  expect(Math.abs(foot().z)).toBeLessThan(.07);
   view('hub');
   expect(foot().z).toBeLessThan(.07);
 });
@@ -366,4 +366,87 @@ it('keeps a raised hand when switching from the native skeleton to a runtime rig
   }
   expect(heights.length).toBeGreaterThan(0);
   expect(Math.min(...heights)).toBeGreaterThan(1.3);
+});
+
+it.each(Object.keys(palms) as ModelCharacterId[])('gathers, opens and holds both palms around the seal on %s', async id => {
+  const { view, track, advance, project, meshes } = await stage(id);
+  const [x, y, z] = palms[id];
+  const left = track(x, y, z);
+  const right = track(-x, y, z);
+  view('legs', 19);
+  const body = meshes[0] as THREE.SkinnedMesh;
+  const shape = body.morphTargetDictionary!.fingerCurl;
+  const curl = () => body.morphTargetInfluences![shape];
+  const offsets = body.geometry.morphAttributes.position![shape];
+  const tip = new THREE.Vector3();
+  const delta = new THREE.Vector3();
+  const bindToStage = scene.children.at(-1)!.matrixWorld.clone().invert().multiply(body.matrixWorld);
+  const toStage = new THREE.Matrix3().setFromMatrix4(bindToStage);
+  let closest = Infinity;
+  let moved = 0;
+  for (let i = 0; i < offsets.count; i++) {
+    delta.fromBufferAttribute(offsets, i).applyMatrix3(toStage);
+    if (delta.length() < .01) continue;
+    moved++;
+    const rest = tip.fromBufferAttribute(body.geometry.attributes.position, i).applyMatrix4(bindToStage).x;
+    const gatheredX = body.getVertexPosition(i, tip).applyMatrix4(body.matrixWorld).x;
+    closest = Math.min(closest, gatheredX * Math.sign(rest));
+  }
+  expect(closest).toBeGreaterThan(.002);
+  expect(moved).toBeGreaterThan(12);
+  const gathered = left().distanceTo(right());
+  expect(gathered).toBeLessThan(.34);
+  const initialCurl = curl();
+  advance(13);
+  expect(curl()).toBeLessThan(initialCurl - .2);
+  advance(23);
+  expect(curl()).toBeGreaterThan(.8);
+  expect(left().x - right().x).toBeGreaterThan(gathered + .32);
+  for (const hand of [left(), right()]) {
+    expect(hand.y).toBeGreaterThan(1.4);
+    expect(hand.z).toBeGreaterThan(.22);
+    const screenX = (project(hand).x + 1) / 2;
+    expect(screenX).toBeGreaterThan(.23);
+    expect(screenX).toBeLessThan(.62);
+  }
+  expect(Math.abs(camera.position.x)).toBeLessThan(.03);
+  expect(composite!.uniforms.seal.value.z).toBeGreaterThan(.045);
+  advance(150);
+  expect(left().x - right().x).toBeGreaterThan(gathered + .32);
+  view('head', 20);
+  expect(composite!.uniforms.seal.value.z).toBe(0);
+});
+
+it('switches the palette on the same character and snaps to the open pose with reduced motion', async () => {
+  const { view, track, advance } = await stage('claude');
+  const hand = track(.4, 1.02, .07);
+  const root = scene.children.at(-1);
+  renderer.setMode('shangyang');
+  advance(16);
+  expect(composite!.uniforms.blue.value).toBe(1);
+  expect(scene.children.at(-1)).toBe(root);
+  renderer.setReducedMotion(true);
+  view('legs', 1);
+  expect(composite!.uniforms.seal.value.z).toBeGreaterThan(.045);
+  const still = hand();
+  expect(still.x).toBeGreaterThan(.25);
+  renderer.setMode('frankenstein');
+  advance(1);
+  expect(composite!.uniforms.blue.value).toBe(0);
+  expect(hand().distanceTo(still)).toBeLessThan(1e-6);
+});
+
+it.each([590, 615, 740])('frames the fingers between the rail and the details at %i px', async width => {
+  const { view, project, meshes } = await stage('deepseek', width);
+  view('legs');
+  const body = meshes[0] as THREE.SkinnedMesh;
+  const offsets = body.geometry.morphAttributes.position![body.morphTargetDictionary!.fingerCurl];
+  const point = new THREE.Vector3();
+  const visible = new THREE.Box3();
+  for (let i = 0; i < offsets.count; i++) {
+    if (point.fromBufferAttribute(offsets, i).lengthSq() === 0) continue;
+    visible.expandByPoint(project(body.getVertexPosition(i, point).applyMatrix4(body.matrixWorld)));
+  }
+  expect((visible.min.x + 1) * width / 2).toBeGreaterThan(width * .023 + (width <= 662 ? 112 : 118));
+  expect((visible.max.x + 1) * width / 2).toBeLessThan(width - 329 + 15);
 });

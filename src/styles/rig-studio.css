@@ -610,6 +610,72 @@
 .rig-inspector { border-top-color: #b8995c; }
 .rig-inspector .remove-slot:hover { color: #ffad9d; }
 
+/* Shangyang keeps the gold control hierarchy over a midnight blue stage. */
+.app-shell[data-studio="rig"][data-mode="shangyang"] {
+  --bg-shell: #080f26;
+  --bg-panel: #0d1937;
+  --bg-canvas: #08122c;
+  --bg-surface: #142346;
+  --bg-hover: #1a3160;
+  --bg-elevated: #203b72;
+  --text-primary: #f2f6ff;
+  --text-secondary: #d1dcf4;
+  --text-muted: #a5b9dd;
+  --border-strong: #6985b9;
+  --border-hairline: #93baff3d;
+  --accent-active: #ffdb87;
+  --accent-active-soft: #20345f;
+  --btn-primary-bg: #f3cf80;
+  --btn-primary-fg: #091636;
+  --btn-primary-hover: #ffe7ab;
+}
+.app-shell[data-studio="rig"][data-mode="shangyang"] .app-titlebar {
+  background: linear-gradient(105deg, #080f25, #162b56 55%, #0a142c);
+}
+.app-shell[data-studio="rig"][data-mode="shangyang"] .navigation-row[aria-current="page"] {
+  background: linear-gradient(105deg, #285199a8, #1b356240);
+  box-shadow: inset 2px 0 #ffd87c;
+}
+.app-shell[data-mode="shangyang"] .rig-toolbar { background: linear-gradient(98deg, #0f1d3c, #142851); }
+.app-shell[data-mode="shangyang"] .catalog-search:not(:focus-within) { border-color: var(--border-hairline); }
+.du-stage[data-mode="shangyang"] {
+  --ink: #0b1937;
+  --paper: #f4f6fc;
+  --rule: #9baed0;
+  --foil: #f1cd78;
+  background: radial-gradient(ellipse at 39% 79%, #235cb4, #0a1b50 39%, #03071c 77%);
+}
+.du-stage[data-mode="shangyang"] .du-grid-mesh {
+  background: radial-gradient(#aedbff6b .65px, transparent 1px) 0 0 / 42px 42px;
+}
+.du-stage[data-mode="shangyang"] .du-figure-still {
+  filter: brightness(.76) sepia(1) saturate(2) hue-rotate(178deg) drop-shadow(0 0 7px #589aff);
+}
+.du-stage[data-mode="shangyang"] .du-paper {
+  background: linear-gradient(150deg, #fff4b7, #ab8745 38%, #fbd883 70%, #74caff);
+}
+.du-stage[data-mode="shangyang"] .du-paper::before {
+  background: linear-gradient(transparent 9%, #18305c14 9% 9.4%, transparent 9.4%),
+    linear-gradient(150deg, #fffef8, #ebeff8 57%, #fff6df);
+}
+.du-stage[data-mode="shangyang"] .du-arc-node:not([aria-pressed="true"], [data-drop-target="true"]) {
+  color: #eef6ff;
+  background: linear-gradient(111deg, #0c1939f5 68%, #1c3771ec);
+  box-shadow: inset 0 -1px #8bbcff66, inset 0 1px #a7ceff33;
+}
+.du-stage[data-mode="shangyang"] :is(.du-arc-track-main, .du-arc-track-sub) { stroke: #95caff99; }
+.du-stage[data-mode="shangyang"] .du-model-card {
+  background: linear-gradient(121deg, #0c1938 63%, #224788 63.5%, #132956 64%);
+}
+.du-stage[data-mode="shangyang"] .du-io-tag { background: #dce5f7; color: #182c51; }
+.du-stage[data-mode="shangyang"] .du-metric-val:not(.du-metric-state *) { background: var(--ink); }
+.du-stage[data-mode="shangyang"] .du-metric-main { background: linear-gradient(126deg, #08112a 28%, #355384 28.2%, #112550 29%); }
+.du-stage[data-mode="shangyang"] .du-preset-card::before {
+  background: linear-gradient(48deg, #0b1b3e 25%, #c3a25f 25.2% 26.8%, #f0f5ff 27% 30%, #abbfe1 30.2%, #fff 30.55%);
+}
+.du-stage[data-mode="shangyang"] .du-hud-crumb { color: #f6faff; text-shadow: 0 1px 5px #02071d; }
+.du-stage[data-mode="shangyang"] .du-hud-shot { border-color: #91c7ff8c; }
+
 /* Fit the docked model catalogue and smaller windows using actual stage size. */
 @container (max-width: 870px) {
   .du-hud-count, .du-arc-numeral { display: none; }
@@ -666,6 +732,7 @@
 }
 @container (max-width: 585px) {
   .du-hud-bar { flex-wrap: wrap; gap: 4px; height: auto; flex-basis: auto; padding-block: 8px; background: #181819db; }
+  .du-stage[data-mode="shangyang"] .du-hud-bar { background: #0b1937ed; }
   .du-stage .du-hud-controls { color: #fff4d7; }
   .du-paper { display: none; }
   .du-stage-body { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 18px; }
@@ -710,4 +777,24 @@
 .catalog-empty { padding: 25px 12px; line-height: 1.7; }
 .catalog-empty p:first-child { color: var(--text-primary); font-weight: 600; margin-bottom: 5px; }
 .catalog-empty .chrome-button { color: var(--accent-active); border: 1px solid var(--border-strong); margin-top: 14px; }
-.du-model-layer[data-character="none"] .du-figure-still { opacity: .55; }
+.du-model-layer[data-character="none"]:not([data-shot="legs"]) .du-figure-still { opacity: .55; }
+/* The verification fallback is a render of the complete stage, including its light. */
+.du-stage .du-model-layer[data-shot="legs"] .du-figure-still {
+  inset: 50% auto auto 0;
+  width: 100%;
+  height: auto;
+  max-width: none;
+  transform: translateY(-50%);
+  filter: none;
+  mask-image: linear-gradient(transparent, black 10% 90%, transparent);
+}
+@container (min-width: 586px) and (max-width: 740px) {
+  .du-stage .du-model-layer[data-shot="legs"] .du-figure-still {
+    width: 78%;
+    left: 2%;
+    mask-image: radial-gradient(ellipse closest-side, black 52%, transparent);
+  }
+}
+@container (max-width: 585px) {
+  .du-stage .du-model-layer[data-shot="legs"] .du-figure-still { top: 31%; left: 8%; }
+}

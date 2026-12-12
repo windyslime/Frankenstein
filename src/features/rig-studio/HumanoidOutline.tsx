@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import type { ModelConfig } from '../../types/domain';
+import verifyBlue from '../../assets/rig-poses/verify-blue.webp';
+import type { ModelConfig, WorkMode } from '../../types/domain';
 import { MODEL_CHARACTERS, resolveModelCharacter } from './modelCharacters';
 import type { ModelCharacterRenderer } from './modelCharacterRenderer';
 import {
@@ -13,6 +14,7 @@ const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 
 interface HumanoidHeroFigureProps {
   model?: ModelConfig;
+  mode: WorkMode;
   stage: RigStage;
   shotId: CameraShotId;
   transitionDir: TransitionDir;
@@ -20,8 +22,11 @@ interface HumanoidHeroFigureProps {
   parallax: { x: number; y: number };
 }
 
-export function HumanoidHeroFigure({ model, stage, shotId, transitionDir, transitionKey, parallax }: HumanoidHeroFigureProps) {
+export function HumanoidHeroFigure({ model, mode, stage, shotId, transitionDir, transitionKey, parallax }: HumanoidHeroFigureProps) {
   const characterId = resolveModelCharacter(model);
+  // Use a plain silhouette for the verification preview even before a model
+  // is assigned. This is only a mesh choice and never creates an assignment.
+  const meshId = characterId ?? (shotId === 'legs' ? 'deepseek' : null);
   const character = characterId ? MODEL_CHARACTERS[characterId] : null;
   const shot = SILHOUETTE_SHOTS[shotId];
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -62,13 +67,20 @@ export function HumanoidHeroFigure({ model, stage, shotId, transitionDir, transi
   }, [renderer, reducedMotion, shotId, transitionDir, transitionKey]);
 
   useEffect(() => {
-    void renderer?.setCharacter(characterId);
-  }, [renderer, characterId]);
+    renderer?.setMode(mode);
+  }, [renderer, mode]);
+
+  useEffect(() => {
+    void renderer?.setCharacter(meshId);
+  }, [renderer, meshId]);
 
   useEffect(() => {
     renderer?.setParallax(parallax);
   }, [renderer, parallax]);
 
+  const poster = shotId === 'legs'
+    ? (mode === 'shangyang' ? verifyBlue : shot.src)
+    : character?.poster ?? shot.src;
   const imageStyle = {
     '--figure-x': `${shot.center[0] * 100}%`,
     '--figure-y': '54%',
@@ -84,13 +96,13 @@ export function HumanoidHeroFigure({ model, stage, shotId, transitionDir, transi
       data-stage={stage}
       data-shot={shotId}
       data-character={characterId ?? 'none'}
-      data-rendered={ready && Boolean(character)}
-      data-animated={ready && Boolean(character) && !reducedMotion}
+      data-rendered={ready && Boolean(meshId)}
+      data-animated={ready && Boolean(meshId) && !reducedMotion}
       aria-hidden="true"
     >
       {character && <div className="du-figure-atmosphere" />}
       <div className="du-model-figure" data-testid="rig-model-character">
-        <img className="du-figure-still" src={character?.poster ?? shot.src} style={imageStyle} alt="" draggable={false} />
+        <img className="du-figure-still" src={poster} style={imageStyle} alt="" draggable={false} />
         <canvas className="du-figure-canvas" ref={canvasRef} />
       </div>
     </div>

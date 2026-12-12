@@ -12,6 +12,8 @@ import {
   sampleSilhouette,
   stillSilhouette,
 } from '../features/rig-studio/silhouetteMotion';
+import verifyBlue from '../assets/rig-poses/verify-blue.webp';
+import verifyGold from '../assets/rig-poses/verify-gold.webp';
 import { useAppStore } from '../store/useAppStore';
 
 describe('Gemini silhouette motion', () => {
@@ -100,7 +102,17 @@ describe('RigStudio page continuous transition interactions', () => {
 
     await user.click(screen.getByTestId('hud-card-legs'));
     expect(hero).toHaveAttribute('data-shot', 'legs');
-    expect(image).toHaveAttribute('src', MODEL_CHARACTERS.gpt.poster);
+    expect(hero).toHaveAttribute('data-character', 'gpt');
+    expect(image).toHaveAttribute('src', verifyGold);
+
+    await user.click(screen.getByRole('button', { name: '商鞅' }));
+    expect(hero.closest('.app-shell')).toHaveAttribute('data-mode', 'shangyang');
+    expect(image).toHaveAttribute('src', verifyBlue);
+    expect(hero.closest('.du-stage')).toHaveAttribute('data-mode', 'shangyang');
+    expect(hero.querySelector('canvas')).toBe(canvas);
+    expect(screen.getByTestId('hud-card-legs')).toHaveTextContent('验结果');
+    await user.click(screen.getByRole('button', { name: '弗兰肯斯坦' }));
+    expect(hero.closest('.app-shell')).toHaveAttribute('data-mode', 'frankenstein');
 
     // Reverse switch: legs -> head
     await user.click(screen.getByTestId('hud-card-head'));

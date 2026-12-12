@@ -17,6 +17,7 @@ export function App() {
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
   const [guideRequested, setGuideRequested] = useState(false);
   const isOnboarding = !onboardingCompleted || guideRequested;
+  const mode = useAppStore((s) => s.mode);
   const theme = useAppStore((s) => s.theme);
   const hydrateFromBackend = useAppStore((s) => s.hydrateFromBackend);
 
@@ -44,7 +45,7 @@ export function App() {
   };
 
   return (
-    <div className="app-shell" data-studio={!isOnboarding && activeNav === 'rig' ? 'rig' : undefined}>
+    <div className="app-shell" data-mode={mode} data-studio={!isOnboarding && activeNav === 'rig' ? 'rig' : undefined}>
       <DesktopTitlebar isOnboarding={isOnboarding} onOpenGuide={openGuide} />
       <div className="app-body">
         {isOnboarding ? <OnboardingPage onFinish={finishOnboarding} /> : activeNav === 'workbench' ? <WorkbenchPage /> : (

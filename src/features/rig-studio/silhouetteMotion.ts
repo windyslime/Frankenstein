@@ -5,7 +5,7 @@ import eyes from '../../assets/rig-poses/eyes.webp';
 import chest from '../../assets/rig-poses/chest.webp';
 import arms from '../../assets/rig-poses/arms.webp';
 import torso from '../../assets/rig-poses/torso.webp';
-import legs from '../../assets/rig-poses/legs.webp';
+import verify from '../../assets/rig-poses/verify-gold.webp';
 import type { AnatomicalSlotId } from '../../types/domain';
 
 export type RigStage = 'hub' | 'presets' | 'configure';
@@ -31,12 +31,12 @@ export const SILHOUETTE_SHOTS: Record<CameraShotId, SilhouetteShot> = {
   presets: { src: presets, label: '全身 · 伸手', center: [.73, .53], height: .76, maxWidth: .50, joint: [.22, .18], displacement: [.12, .09] },
   head: { src: head, label: '头部特写 · 决策', center: [.44, .53], height: .69, maxWidth: .40, joint: [.22, .37], displacement: [-.055, .16] },
   eyes: { src: eyes, label: '侧脸特写 · 监督', center: [.44, .53], height: .69, maxWidth: .38, joint: [.22, .55], displacement: [.05, .115] },
-  throat: { src: eyes, label: '侧脸近景 · 追问', center: [.43, .49], height: .74, maxWidth: .37, joint: [.22, .55], displacement: [-.06, .12] },
+  throat: { src: eyes, label: '摊掌 · 追问', center: [.43, .49], height: .74, maxWidth: .37, joint: [.22, .55], displacement: [-.06, .12] },
   chest: { src: chest, label: '上身近景 · 规划', center: [.44, .54], height: .72, maxWidth: .40, joint: [.74, .35], displacement: [.065, .13] },
   right_arm: { src: arms, label: '伸手 · 主执行', center: [.45, .54], height: .72, maxWidth: .44, joint: [.19, .16], displacement: [.145, .085] },
-  left_arm: { src: arms, label: '伸手 · 并行执行', center: [.43, .55], height: .74, maxWidth: .43, joint: [.19, .16], displacement: [.145, .09], mirror: true },
+  left_arm: { src: arms, label: '分掌 · 并行执行', center: [.43, .55], height: .74, maxWidth: .43, joint: [.19, .16], displacement: [.145, .09], mirror: true },
   torso: { src: torso, label: '抱臂 · 审查', center: [.44, .55], height: .78, maxWidth: .36, joint: [.64, .29], displacement: [.015, .07] },
-  legs: { src: legs, label: '跨步 · 测试', center: [.44, .58], height: .69, maxWidth: .46, joint: [.67, .69], displacement: [-.055, .125] },
+  legs: { src: verify, label: '展臂 · 核验', center: [.42, .54], height: .72, maxWidth: .40, joint: [.74, .35], displacement: [.065, .13] },
 };
 
 export interface SilhouetteLayer {

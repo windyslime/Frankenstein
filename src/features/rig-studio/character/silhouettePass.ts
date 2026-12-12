@@ -8,6 +8,8 @@ const fragment = /* glsl */ `
   uniform vec2 resolution;
   uniform vec3 orb;
   uniform vec3 pulse;
+  uniform vec4 seal;
+  uniform float blue;
   uniform float anchor, time, eclipse, direction;
   uniform float exchange, incoming, exchangeDir;
   const vec3 amber = vec3(1., .62, .16);
@@ -37,13 +39,47 @@ const fragment = /* glsl */ `
     float ticks = (1. - smoothstep(.006, .006 + pixel, abs(r - arc - .01)))
                 * smoothstep(.988, 1., cos(120. * a - time * 1.5));
     vec3 bg = vec3(.058, .056, .069) + vec3(.139, .093, .038) * exp(-4. * r * r);
-    bg += amber * (.07 + .28 * beam) * (orbit + .4 * trim + .53 * ticks);
-    bg += amber * (.16 + .2 * eclipse) * exp(-5.2 * abs(r - .24)) * (.2 + .8 * beam);
-    bg += lightGold * (.55 * dust(p, 21., .25) + .32 * dust(p, 42., .18));
+    vec3 cobalt = vec3(.012, .024, .084) + vec3(.036, .085, .29) * exp(-5. * r * r);
+    cobalt += vec3(.044, .22, .63) * exp(-13. * abs(p.y + .32) - 5. * p.x * p.x);
+    bg = mix(bg, cobalt, blue);
+    vec3 radiance = mix(amber, vec3(.22, .62, 1.), blue);
+    bg += radiance * (.07 + .28 * beam) * (orbit + .4 * trim + .53 * ticks);
+    bg += radiance * (.16 + .2 * eclipse) * exp(-5.2 * abs(r - .24)) * (.2 + .8 * beam);
+    bg += mix(lightGold, vec3(.69, .86, 1.), blue) * (.55 * dust(p, 21., .25) + .32 * dust(p, 42., .18));
     // Concentrate flecks along soft, radiating bands.
     float trail = pow(.5 + .5 * cos(14. * a - 2. * r + time * .13), 14.);
     bg += lightGold * trail * (.05 + .22 * pow(hash(gl_FragCoord.xy), 7.)) * exp(-3. * r);
     return bg;
+  }
+
+  // A dark enamel medallion with a six-sided bezel and a compass star.
+  // It belongs to the pose, independent of any real test status or score.
+  vec3 medallion(vec3 col, float pixel) {
+    vec2 q = (vUv - seal.xy) * vec2(resolution.x / resolution.y, 1.) / seal.z;
+    float r = length(q);
+    float aa = pixel / seal.z;
+    vec3 glow = mix(amber, vec3(.18, .62, 1.), blue);
+    vec3 gold = mix(vec3(.84, .59, .22), vec3(1., .94, .63), smoothstep(-.9, .7, q.y));
+    // A low pool of reflected light rises under the arms at the reveal.
+    float pool = exp(-.17 * q.x * q.x - 1.3 * pow(abs(q.y + 2.25), 2.));
+    col += glow * pool * (.32 + .3 * (1. - seal.w));
+    float wave = seal.w;
+    float arc = abs(r - 1. - wave * 3.8);
+    col += glow * (.8 * exp(-1.65 * abs(r - .96)) + .23 * exp(-10. * abs(q.y) - .45 * r));
+    col += mix(lightGold, vec3(.56, .87, 1.), blue) * (1. - smoothstep(.15, 1., wave))
+         * (.8 * (1. - smoothstep(.036, .04 + aa, arc)) + .3 * exp(-4. * arc));
+    vec2 a = abs(q);
+    float hex = max(a.x, dot(a, vec2(.5, .866)));
+    float star = min(a.x + 3.6 * a.y, a.y + 3.6 * a.x);
+    float line = min(abs(hex - .54) - .036, abs(r - .93) - .018);
+    line = min(line, abs(r - .793) - .01 + .1 * step(.1, min(a.x, a.y)));
+    line = min(line, star - .408);
+    vec3 enamel = mix(vec3(.075, .067, .058), vec3(.025, .058, .145), blue);
+    enamel += gold * (.11 * (1. - r) + .08 * smoothstep(-.5, .9, q.y));
+    enamel = mix(enamel, gold, 1. - smoothstep(-aa * .65, aa * .65, line));
+    col = mix(col, enamel, 1. - smoothstep(1. - aa, 1. + aa, r));
+    float wing = abs(q.y) * 1.6 + max(0., abs(a.x - 1.14) - .19);
+    return mix(col, gold, 1. - smoothstep(.049 - aa, .05 + aa, wing));
   }
 
   void main() {
@@ -68,14 +104,22 @@ const fragment = /* glsl */ `
     float shade = data.r * (1. - .98 * data.g);
     vec3 foil = mix(vec3(.158, .136, .09), vec3(.96, .845, .524), shade);
     foil += lightGold * (.03 + .096 * gleam) * shade;
-    vec3 ink = mix(foil, vec3(.085, .076, .068), eclipse);
+    vec3 ice = vec3(.52, .86, 1.);
+    vec3 blueFoil = mix(vec3(.036, .06, .14), vec3(.56, .68, .975), shade);
+    blueFoil += ice * (.028 + .135 * gleam) * shade;
+    vec3 ink = mix(foil, blueFoil, blue);
+    ink = mix(ink, mix(vec3(.085, .076, .068), vec3(.028, .056, .126), blue), eclipse);
     float gap = max(max(l.b, r.b), max(t.b, b.b)) - data.b;
     float rim = smoothstep(.012, .033, gap) * (1. - data.g);
     ink += lightGold * rim * (.4 + .65 * eclipse);
     ink += lightGold * (.57 + .34 * eclipse) * seam;
+    // Tint the inner contours of the fringe, collar and cuffs in warm gold.
+    float gild = max(seam, rim * .8) * blue * (1. - eclipse);
+    ink = mix(ink, vec3(1., .84, .43), gild);
     vec3 col = mix(backdrop(p, pixel), ink, model.a);
-    col = mix(col, vec3(1., .876, .48), edge * side * (.84 + .16 * eclipse));
-    col += edge * side * lightGold * (.69 * eclipse + .09 * gleam);
+    vec3 outline = mix(vec3(1., .876, .48), ice, blue);
+    col = mix(col, outline, edge * side * (.84 + .16 * eclipse));
+    col += edge * side * outline * (.69 * eclipse + .09 * gleam);
     if (orb.z > 0.) {
       vec2 pos = (vUv - orb.xy) * vec2(resolution.x / resolution.y, 1.);
       float distanceToOrb = length(pos);
@@ -83,12 +127,14 @@ const fragment = /* glsl */ `
       float aura = smoothstep(.001, .05, orb.z) * (1. - eclipse);
       float disk = 1. - smoothstep(orb.z - pixel, orb.z + pixel, distanceToOrb);
       vec3 crystal = mix(vec3(.076, .052, .019), vec3(1., .83, .34), data.r);
+      crystal = mix(crystal, mix(vec3(.02, .12, .58), vec3(.35, .98, 1.), data.r), blue);
       col = mix(col, crystal, disk * model.a * (1. - smoothstep(.06, .25, abs(data.g - .5))));
-      col += aura * amber * (.26 * exp(-68. * d) + .10 * exp(-9. * d));
-      col += aura * lightGold * (.82 * exp(-d / (1.55 * pixel))
+      col += aura * mix(amber, vec3(.16, .6, 1.), blue) * (.26 * exp(-68. * d) + .10 * exp(-9. * d));
+      col += aura * outline * (.82 * exp(-d / (1.55 * pixel))
            + .12 * exp(-190. * abs(pos.y) - 6. * d) + .04 * exp(-410. * abs(d - .042)));
     }
-    col += vec3(1., .7, .22) * (.49 + .34 * eclipse) * exp(-10. * vUv.y - 4. * p.x * p.x);
+    col += mix(vec3(1., .7, .22), vec3(.03, .5, 1.), blue) * (.49 + .34 * eclipse) * exp(-10. * vUv.y - 4. * p.x * p.x);
+    if (seal.z > .0001) col = medallion(col, pixel);
     // During a change of identity the second pose replaces the first along
     // one curved front, never a double exposure of two whole characters.
     float alpha = 1.;
@@ -99,7 +145,7 @@ const fragment = /* glsl */ `
       float d = radius - front;
       float energy = smoothstep(.04, .28, exchange) * (1. - smoothstep(.75, 1., exchange));
       float sparks = dust(vec2(d, p.y + time * .06), 48., .48);
-      col += energy * amber * (.43 * exp(-22. * abs(d)) + .09 * exp(-8. * abs(d)));
+      col += energy * mix(amber, vec3(.1, .36, 1.), blue) * (.43 * exp(-22. * abs(d)) + .09 * exp(-8. * abs(d)));
       col += energy * lightGold * (1.1 * exp(-350. * abs(d))
           + .43 * exp(-580. * abs(d - .024)) + 2.4 * sparks * exp(-11. * abs(d)));
       if (incoming > .5) {
@@ -121,7 +167,7 @@ const fragment = /* glsl */ `
       float band = 1. - smoothstep(.016, .018 + pixel, abs(wave));
       float second = 1. - smoothstep(.008, .011 + pixel, abs(echo));
       col *= 1. - strength * .58 * smoothstep(-.32, -.03, wave) * (1. - step(0., wave));
-      col += strength * vec3(1., .94, .77) * ((.52 + .78 * crest) * band
+      col += strength * mix(vec3(1., .94, .77), vec3(.65, .82, 1.), blue) * ((.52 + .78 * crest) * band
           + (.81 - .51 * crest) * second + .27 * exp(-15. * abs(wave)));
     }
     col += (hash(gl_FragCoord.xy) - .5) * .023;
@@ -135,6 +181,7 @@ export class SilhouettePass {
   private readonly scene = new THREE.Scene();
   private readonly uniforms = {
     figure: { value: this.target.texture },
+    blue: { value: 0 }, seal: { value: new THREE.Vector4(0, 0, 0, 0) },
     resolution: { value: new THREE.Vector2(1, 1) },
     orb: { value: new THREE.Vector3() },
     pulse: { value: new THREE.Vector3(0, 0, 1) },
@@ -149,6 +196,7 @@ export class SilhouettePass {
     fragmentShader: fragment,
   });
   private readonly plane = new THREE.PlaneGeometry(2, 2);
+  private blueTarget = 0;
   private age = 1;
   private start = 0;
   private hold = .29;
@@ -159,9 +207,15 @@ export class SilhouettePass {
     this.scene.add(screen);
   }
 
-  turn(direction: number) {
+  setBlue(blue: boolean, immediate: boolean) {
+    this.blueTarget = Number(blue);
+    if (immediate) this.uniforms.blue.value = this.blueTarget;
+  }
+
+  turn(direction: number, aperture: boolean) {
     const { pulse, orb, anchor } = this.uniforms;
-    if (orb.value.z > .001) pulse.value.set(orb.value.x, orb.value.y, 0);
+    if (!aperture) pulse.value.z = 1;
+    else if (orb.value.z > .001) pulse.value.set(orb.value.x, orb.value.y, 0);
     else pulse.value.set(anchor.value, .54, 0);
     this.close(direction);
   }
@@ -193,6 +247,9 @@ export class SilhouettePass {
 
   update(dt: number, time: number, anchor: number, reduced: boolean) {
     this.age = reduced ? 1 : this.age + dt;
+    const blue = this.uniforms.blue;
+    blue.value += THREE.MathUtils.clamp(this.blueTarget - blue.value, -dt * 4, dt * 4);
+    if (reduced) blue.value = this.blueTarget;
     const pulse = this.uniforms.pulse.value;
     pulse.z = reduced ? 1 : Math.min(1, pulse.z + dt / .57);
     this.uniforms.exchange.value = reduced ? 1 : Math.min(1, this.exchange + dt / .64);
@@ -208,13 +265,23 @@ export class SilhouettePass {
     this.target.setSize(width, height);
   }
 
-  draw(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, orb?: THREE.Mesh, incoming = false) {
+  draw(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, orb: THREE.Mesh, verification: number, incoming = false) {
     // Composite whole, opaque poses. Fading the individual transparent meshes
     // would reveal back faces through the eyes and the folds of the sleeves.
     try {
       renderer.setRenderTarget(this.target);
       renderer.render(scene, camera);
       renderer.setRenderTarget(null);
+      const seal = this.uniforms.seal.value;
+      if (verification > .54) {
+        // Project a point just in front of the sternum, including lens shift and parallax.
+        seal.set(0, 1.415, .25, 1).applyMatrix4(camera.matrixWorldInverse);
+        const size = -.064 * camera.projectionMatrix.elements[5] / seal.z;
+        seal.applyMatrix4(camera.projectionMatrix);
+        seal.set(.5 + .5 * seal.x / seal.w, .5 + .5 * seal.y / seal.w,
+          size * THREE.MathUtils.smoothstep(verification, .54, .79),
+          THREE.MathUtils.smoothstep(verification, .62, 1.2));
+      } else seal.z = 0;
       const center = this.uniforms.orb.value;
       if (orb?.visible) {
         center.setFromMatrixPosition(orb.matrixWorld).applyMatrix4(camera.matrixWorldInverse);

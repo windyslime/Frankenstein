@@ -261,6 +261,7 @@ export function HumanoidPuzzleCanvas({
 
       <HumanoidHeroFigure
         model={heroModel}
+        mode={visualMode}
         stage={stage}
         shotId={currentShotId}
         transitionDir={transitionDir}
