@@ -140,6 +140,9 @@ it('uses a blank face without eyelid or eye highlights in the silhouette', async
   const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
   material.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
   expect(shader.uniforms.chin).toBeDefined();
+  expect(shader.vertexShader).toContain('vRest = (restToStage');
+  expect(shader.fragmentShader).toContain('float face = faceMask()');
+  expect(shader.fragmentShader).toMatch(/outgoingLight = vec3\(value, max\(face,/);
   expect(shader.uniforms.blink).toBeUndefined();
   expect(shader.fragmentShader).not.toMatch(/eyelids|glint/);
 });

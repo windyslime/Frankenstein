@@ -27,7 +27,7 @@ const FACES: Record<ModelCharacterId, Face> = {
 const masks = /* glsl */ `
   varying vec3 vRest;
   uniform vec3 rightEye, leftEye;
-  uniform float templeWidth, chin, forehead, hairMaterial, brooch, collarBase;
+  uniform float templeWidth, chin, forehead, hairMaterial, brooch, collarBase, fringeDepth;
 
   float faceMask() {
     vec3 eye = vRest.x < 0. ? rightEye : leftEye;
@@ -37,13 +37,14 @@ const masks = /* glsl */ `
     float jaw = vRest.y - chin - 52. * side * side;
     // Never use the painted features to shade the eye sockets. Only let
     // forward strands of the fringe and side locks break the silhouette.
-    float fringe = smoothstep(18., 20., depth - .15 * max(0., dy));
+    float nose = (1. - smoothstep(.25, .7, side)) * smoothstep(0., 18., -dy);
+    float fringe = smoothstep(fringeDepth, fringeDepth + 2., depth - .15 * max(0., dy) - 44. * nose);
     return (1. - hairMaterial)
          * (1. - smoothstep(.98, 1.02, side))
          * (1. - smoothstep(forehead - 3., forehead, dy + 43. * side * side))
          * smoothstep(-2., 1., jaw)
          * smoothstep(.34, .46, vRest.z / eye.z)
-         * (1. - fringe * smoothstep(-19., 1., dy));
+         * (1. - fringe);
   }
 `;
 
@@ -67,6 +68,8 @@ export function bindSilhouetteMaterials(root: THREE.Group, id: ModelCharacterId)
           collarBase: { value: id === 'doubao' ? 1440 : id === 'gemini' || id === 'grok' ? 1426 : 1325 },
           // Keep pale-on-pale pendants readable at full length.
           brooch: { value: id === 'gpt' ? 1457 : id === 'qwen' ? 1450 : 0 },
+          // Claude's raised brow sits 20 mm ahead of the eye sockets.
+          fringeDepth: { value: id === 'claude' ? 22 : 18 },
           forehead: { value: id === 'doubao' ? 150 : 65 },
           hairMaterial: { value: /hair/i.test(material.name) ? 1 : 0 },
         });
