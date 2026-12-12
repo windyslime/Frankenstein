@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../App';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
-import { INITIAL_MODELS, INITIAL_PROVIDERS } from '../data/initialProviders';
-import { INITIAL_TASKS } from '../data/initialTasks';
+import { INITIAL_MODELS } from './models';
+import { INITIAL_PROVIDERS } from '../data/initialProviders';
+import { INITIAL_TASKS } from './initialTasks';
 import { MODEL_CHARACTERS } from '../features/rig-studio/modelCharacters';
 import {
   sampleSilhouette,
@@ -51,7 +52,7 @@ describe('RigStudio page continuous transition interactions', () => {
       mode: 'frankenstein',
       theme: 'light',
       onboardingCompleted: true,
-      providers: INITIAL_PROVIDERS,
+      providers: INITIAL_PROVIDERS.map(p => ({ ...p, status: 'connected', hasSecret: true })),
       models: INITIAL_MODELS,
       activePresetId: RIG_PRESETS[0].id,
       rigSlots: buildAssignmentsFromPreset(RIG_PRESETS[0]),

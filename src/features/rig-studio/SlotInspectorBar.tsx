@@ -2,11 +2,11 @@ import { ChevronDown, Lock, Unlock, X } from 'lucide-react';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { useAppStore } from '../../store/useAppStore';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 
 export function SlotInspectorBar({ estimatedCost }: { estimatedCost: number }) {
   const mode = useAppStore((s) => s.mode);
-  const models = useAppStore((s) => s.models);
+  const models = useAvailableModels();
   const providers = useAppStore((s) => s.providers);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const selectedSlotId = useAppStore((s) => s.selectedSlotId) ?? 'head';

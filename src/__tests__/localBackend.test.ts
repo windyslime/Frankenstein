@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { INITIAL_MODELS } from './models';
+import { INITIAL_TASKS } from './initialTasks';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -23,6 +25,22 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
     delete process.env.FRANKENSTEIN_DISABLE_KEYCHAIN;
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts with no pretend models, conversations or benchmarks, even on restart', async () => {
+    const dataDir = makeTempDir();
+    for (let i = 0; i < 2; i++) {
+      const app = createFrankensteinServer({ dataDir });
+      try {
+        expect(app.db.getModels()).toHaveLength(0);
+        expect(app.db.getTasks()).toHaveLength(0);
+        expect(app.db.getSettings().activeTaskId).toBe('');
+        expect(app.db.getBenchmarks()).toHaveLength(0);
+        expect(app.db.getProviders().every(p => p.status === 'untested' && !p.lastLatencyMs)).toBe(true);
+      } finally {
+        await app.close();
+      }
     }
   });
 
@@ -139,7 +157,7 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
     const dataDir = makeTempDir();
     const instance = createFrankensteinServer({ dataDir, defaultWorkspace: process.cwd() });
     const requests: { model: string; messages: { content: string }[] }[] = [];
-    const models = instance.db.getModels().map((model) => ({ ...model, providerId: 'test-provider' }));
+    const models = INITIAL_MODELS.map((model) => ({ ...model, providerId: 'test-provider' }));
     const coordinator = models.find((model) => model.id === 'claude-opus-4-6')!;
     const selected = models.find((model) => model.id === 'minimax-m4')!;
     const slots = buildAssignmentsFromPreset(RIG_PRESETS[0]);
@@ -183,7 +201,8 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
       }]);
       instance.vault.setSecret('KEYCHAIN://ASSIGNMENT_TEST', 'test-assignment-key');
       instance.db.saveRigSlots(slots);
-      const task = instance.db.getTasks().find((item) => item.mode === 'frankenstein')!;
+      const task = structuredClone(INITIAL_TASKS[0]);
+      task.workspacePath = process.cwd();
       task.coordinatorModelId = coordinator.id;
       task.pendingCoordinatorModelId = null;
       task.stream = [];
@@ -232,7 +251,9 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
     process.env.FRANKENSTEIN_DISABLE_KEYCHAIN = '1';
     const instance = createFrankensteinServer({ dataDir: makeTempDir(), defaultWorkspace: process.cwd() });
     try {
-      const task = instance.db.getTasks()[0];
+      const task = structuredClone(INITIAL_TASKS[0]);
+      instance.db.saveTask(task);
+      instance.db.saveModels(INITIAL_MODELS);
       const slots = instance.db.getRigSlots();
       const result = await instance.orchestrator.runTaskTurn(task.id, '请调整分工，主执行用 `minimax-m4`');
       expect(result?.state).toBe('等你拍板');
@@ -285,7 +306,9 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
       expect(JSON.stringify(secretRes)).not.toContain('sk-test-1234567890abcdef');
 
       // 3. Execute a real whitelisted local command through orchestrator
-      const taskId = boot.tasks[0].id as string;
+      const taskId = INITIAL_TASKS[0].id;
+      instance1.db.saveTask({ ...INITIAL_TASKS[0], workspacePath: repoDir });
+      instance1.db.saveModels([INITIAL_MODELS[0]]);
       const runRes = await (
         await fetch(`${base1}/api/tasks/${encodeURIComponent(taskId)}/messages`, {
           method: 'POST',

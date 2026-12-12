@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { INITIAL_MODELS } from './models';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -115,7 +116,7 @@ it.each([
   reply = (_req, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(body);
   const provider = app.db.getProviders()[0];
   const result = await streamModelCompletion({
-    provider, model: { ...app.db.getModels()[0], providerId, modelId: 'minimax-m4' },
+    provider, model: { ...INITIAL_MODELS[0], providerId, modelId: 'minimax-m4' },
     systemPrompt: '', userPrompt: 'hi', vault: app.vault,
     onDelta: () => {}, signal: AbortSignal.timeout(2000),
   });
@@ -125,7 +126,7 @@ it.each([
 });
 
 it('merges against edits made while the model list is in flight', async () => {
-  const changed = { ...app.db.getModels()[0], effectiveContextTokens: 52000 };
+  const changed = { ...INITIAL_MODELS[0], effectiveContextTokens: 52000 };
   reply = (_req, res) => {
     app.db.saveModels([changed]);
     res.end('{"data":[{"id":"minimax-m4"}]}');

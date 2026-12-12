@@ -1,8 +1,8 @@
 import { ArrowRight, ChevronDown, PanelRight, Play, RotateCcw, Square } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
-import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, RIG_PRESETS } from '../../data/anatomicalSlots';
-import { useAppStore } from '../../store/useAppStore';
+import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { CandidateModelSidebar } from './CandidateModelSidebar';
 import type { RigStage, TransitionDir } from './silhouetteMotion';
 import { HumanoidPuzzleCanvas } from './HumanoidPuzzleCanvas';
@@ -15,7 +15,8 @@ function isCatalogDocked() {
 const STAGE_ORDER: Record<RigStage, number> = { hub: 0, presets: 1, configure: 2 };
 
 export function RigStudioPage() {
-  const models = useAppStore((s) => s.models);
+  const models = useAvailableModels();
+  const presets = availablePresets(models);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const activePresetId = useAppStore((s) => s.activePresetId);
   const diagnosticsRunning = useAppStore((s) => s.diagnosticsRunning);
@@ -85,7 +86,7 @@ export function RigStudioPage() {
     [stage, triggerWipe],
   );
 
-  const mounted = ANATOMICAL_SLOTS.filter((slot) => rigSlots[slot.id].modelId);
+  const mounted = ANATOMICAL_SLOTS.filter(slot => models.some(m => m.id === rigSlots[slot.id].modelId));
   const estTurnCny = mounted.reduce((cost, slot) => {
     const model = models.find((item) => item.id === rigSlots[slot.id].modelId);
     return cost + (model ? (model.inputPricePer1M * 0.008 + model.outputPricePer1M * 0.0015) / 10 : 0);
@@ -122,7 +123,7 @@ export function RigStudioPage() {
       <header className="workspace-toolbar rig-toolbar">
         <div className="toolbar-title">
           <h1>分工</h1>
-          <label className="toolbar-select">
+          {presets.length > 0 && <label className="toolbar-select">
             <select
               className="select-clean"
               aria-label="选择预设分工"
@@ -130,14 +131,14 @@ export function RigStudioPage() {
               onChange={(event) => handleSelectPreset(event.target.value)}
             >
               <option value={ASSEMBLY_PRESET_ID}>从头组装</option>
-              {RIG_PRESETS.map((preset) => (
+              {presets.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.name}
                 </option>
               ))}
             </select>
             <ChevronDown size={14} aria-hidden="true" />
-          </label>
+          </label>}
         </div>
         <div className="toolbar-actions">
           <button
@@ -168,7 +169,7 @@ export function RigStudioPage() {
           <button
             type="button"
             className="chrome-button primary-button"
-            disabled={!rigSlots.head.modelId}
+            disabled={!models.some(m => m.id === rigSlots.head.modelId)}
             onClick={() => setActiveNav('workbench')}
           >
             去对话 <ArrowRight size={15} aria-hidden="true" />
@@ -199,6 +200,10 @@ export function RigStudioPage() {
           onTriggerPoseWipe={triggerWipe}
           onSelectPreset={handleSelectPreset}
           onChooseModel={() => {
+            if (!models.length) {
+              setActiveNav('providers');
+              return;
+            }
             setCatalogOpen(true);
             requestAnimationFrame(() => catalogSearch.current?.focus());
           }}

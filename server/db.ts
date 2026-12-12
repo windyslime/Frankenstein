@@ -5,11 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   ASSEMBLY_PRESET_ID,
   createEmptyRig,
-  isStockRig,
 } from '../src/data/anatomicalSlots';
-import { INITIAL_BENCHMARKS, INITIAL_POLICY_RULES } from '../src/data/initialPolicies';
-import { INITIAL_MODELS, INITIAL_PROVIDERS } from '../src/data/initialProviders';
-import { INITIAL_TASKS } from '../src/data/initialTasks';
+import { INITIAL_POLICY_RULES } from '../src/data/initialPolicies';
+import { cleanBenchmarks, cleanCatalog, cleanTask } from '../src/data/legacyData';
+import { INITIAL_PROVIDERS } from '../src/data/initialProviders';
 import type {
   AnatomicalSlotId,
   BenchmarkRow,
@@ -77,7 +76,7 @@ export class FrankensteinDatabase {
     this.db = new DatabaseSync(this.dbPath);
     this.initSchema();
     this.seedIfEmpty(defaultWorkspace || process.cwd());
-    this.migrateStarterRig();
+    this.removeStarterData();
     this.migrateModelCapabilities();
   }
 
@@ -160,7 +159,7 @@ export class FrankensteinDatabase {
       this.setKv('providers', INITIAL_PROVIDERS);
     }
     if (!this.getKv<ModelConfig[]>('models')) {
-      this.setKv('models', INITIAL_MODELS);
+      this.setKv('models', []);
     }
     if (!this.getKv<Record<AnatomicalSlotId, RigSlotAssignment>>('rig_slots')) {
       this.setKv('rig_slots', createEmptyRig());
@@ -169,52 +168,54 @@ export class FrankensteinDatabase {
       this.setKv('policy_rules', INITIAL_POLICY_RULES);
     }
     if (!this.getKv<BenchmarkRow[]>('benchmarks')) {
-      this.setKv('benchmarks', INITIAL_BENCHMARKS);
+      this.setKv('benchmarks', []);
     }
     if (!this.getKv<AppSettings>('settings')) {
       this.setKv<AppSettings>('settings', {
         mode: 'frankenstein',
         activePermissionTier: 'sandbox',
         activePresetId: ASSEMBLY_PRESET_ID,
-        activeTaskId: INITIAL_TASKS[0].id,
+        activeTaskId: '',
         workspacePath: defaultWorkspace,
       });
     }
-
-    const taskCount = this.db
-      .prepare('SELECT COUNT(*) as cnt FROM tasks')
-      .get() as { cnt: number };
-    if (taskCount.cnt === 0) {
-      const wsLabel = path.basename(defaultWorkspace) || defaultWorkspace;
-      for (const t of INITIAL_TASKS) {
-        const seeded: TaskRecord =
-          t.mode === 'frankenstein'
-            ? {
-                ...t,
-                workspacePath: defaultWorkspace,
-                workspaceLabel: wsLabel,
-              }
-            : {
-                ...t,
-                workspacePath: defaultWorkspace,
-              };
-        this.saveTask(seeded);
-      }
-    }
   }
 
-  private migrateStarterRig(): void {
-    if (this.getKv<boolean>('rig_assembly_migrated')) return;
-    const settings = this.getSettings();
-    const tasks = this.getTasks();
-    const onlyDemoTasks = tasks.every((task) => INITIAL_TASKS.some(
-      (demo) => task.id === demo.id && task.turnCount === demo.turnCount && !task.running,
-    ));
-    if (onlyDemoTasks && isStockRig(settings.activePresetId, this.getRigSlots())) {
-      this.saveRigSlots(createEmptyRig());
-      this.saveSettings({ activePresetId: ASSEMBLY_PRESET_ID });
+  private removeStarterData(): void {
+    if (this.getKv<boolean>('starter_data_removed_v2')) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const models = this.getModels();
+      const catalog = cleanCatalog({ models, providers: this.getProviders(), rigSlots: this.getRigSlots() });
+      this.saveProviders(catalog.providers);
+      this.saveModels(catalog.models);
+      this.saveRigSlots(catalog.rigSlots);
+      this.setKv('benchmarks', cleanBenchmarks(this.getBenchmarks()));
+      const settings = this.getSettings();
+      const tasks = this.getTasks();
+      for (const task of tasks) {
+        const cleaned = cleanTask(task);
+        if (cleaned === task) continue;
+        // Preserve the original record before either removal or partial cleanup.
+        const backup = 'before_cleanup:' + task.id;
+        if (!this.getKv(backup)) this.setKv(backup, task);
+        if (!cleaned) {
+          this.db.prepare('DELETE FROM tasks WHERE id = ?').run(task.id);
+        } else {
+          this.db.prepare('UPDATE tasks SET record_json = ? WHERE id = ?').run(JSON.stringify(cleaned), task.id);
+        }
+      }
+      const remaining = this.getTasks();
+      this.saveSettings({
+        activeTaskId: remaining.find(t => t.id === settings.activeTaskId)?.id ?? remaining[0]?.id ?? '',
+        ...(models.length !== catalog.models.length ? { activePresetId: ASSEMBLY_PRESET_ID } : {}),
+      });
+      this.setKv('starter_data_removed_v2', true);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    this.setKv('rig_assembly_migrated', true);
   }
 
   private migrateModelCapabilities(): void {
@@ -267,7 +268,7 @@ export class FrankensteinDatabase {
   }
 
   getModels(): ModelConfig[] {
-    return this.getKv<ModelConfig[]>('models') ?? INITIAL_MODELS;
+    return this.getKv<ModelConfig[]>('models') ?? [];
   }
 
   saveModels(models: ModelConfig[]): void {
@@ -294,7 +295,7 @@ export class FrankensteinDatabase {
   }
 
   getBenchmarks(): BenchmarkRow[] {
-    return this.getKv<BenchmarkRow[]>('benchmarks') ?? INITIAL_BENCHMARKS;
+    return this.getKv<BenchmarkRow[]>('benchmarks') ?? [];
   }
 
   getSettings(): AppSettings {
@@ -303,7 +304,7 @@ export class FrankensteinDatabase {
         mode: 'frankenstein',
         activePermissionTier: 'sandbox',
         activePresetId: ASSEMBLY_PRESET_ID,
-        activeTaskId: INITIAL_TASKS[0].id,
+        activeTaskId: '',
         workspacePath: process.cwd(),
       }
     );

@@ -3,7 +3,7 @@ import { ActivityRail } from '../../components/layout/ActivityRail';
 import { useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { useAppStore } from '../../store/useAppStore';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { ComposerBar } from './ComposerBar';
 import { ConversationStream } from './ConversationStream';
 import { RightInspectorPane } from './RightInspectorPane';
@@ -17,7 +17,7 @@ export function WorkbenchPage() {
   const setActiveTaskId = useAppStore((s) => s.setActiveTaskId);
   const createNewTask = useAppStore((s) => s.createNewTask);
   const rigSlots = useAppStore((s) => s.rigSlots);
-  const models = useAppStore((s) => s.models);
+  const models = useAvailableModels();
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const setInspectorTab = useAppStore((s) => s.setInspectorTab);
   const activeWorkspacePath = useAppStore((s) => s.activeWorkspacePath);
@@ -33,6 +33,8 @@ export function WorkbenchPage() {
   const [wsError, setWsError] = useState<string | null>(null);
 
   const activeTask = tasks.find((t) => t.id === activeTaskId) ?? tasks[0];
+
+  const workspaceLabel = activeTask?.workspaceLabel || activeWorkspacePath.split('/').filter(Boolean).at(-1) || '选择工作区';
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,7 +62,7 @@ export function WorkbenchPage() {
       }
       return;
     }
-    setWsInput(activeTask.workspacePath || activeWorkspacePath || '');
+    setWsInput(activeTask?.workspacePath || activeWorkspacePath || '');
     setWsError(null);
     setEditingWs((v) => !v);
   };
@@ -88,6 +90,17 @@ export function WorkbenchPage() {
     }
   };
 
+  const createForm = (
+    <form onSubmit={handleCreate} className="sidebar-form session-create-form">
+      <input autoFocus required aria-label="新会话标题" value={newTitle} onChange={e => setNewTitle(e.target.value)} placeholder="任务标题" />
+      <label>
+        <input type="checkbox" checked={createIsolatedDir} onChange={e => setCreateIsolatedDir(e.target.checked)} />
+        同时新建独立工作区目录
+      </label>
+      <button type="submit" className="chrome-button primary-button">新建</button>
+    </form>
+  );
+
   return (
     <>
       <ActivityRail>
@@ -105,27 +118,14 @@ export function WorkbenchPage() {
               <Plus size={17} aria-hidden="true" />
             </button>
           </div>
-          {creating && (
-            <form onSubmit={(e) => void handleCreate(e)} className="sidebar-form">
-              <input autoFocus aria-label="新会话标题" value={newTitle} onChange={(event) => setNewTitle(event.target.value)} placeholder="任务标题" />
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={createIsolatedDir}
-                  onChange={(event) => setCreateIsolatedDir(event.target.checked)}
-                />
-                <span>同时新建独立工作区目录</span>
-              </label>
-              <button type="submit" className="chrome-button primary-button">新建</button>
-            </form>
-          )}
+          {activeTask && creating && createForm}
           <div className="session-history" aria-label="会话记录">
             {tasks.map((task) => (
               <button
                 key={task.id}
                 type="button"
                 className="session-row"
-                aria-pressed={task.id === activeTask.id}
+                aria-pressed={task.id === activeTask?.id}
                 onClick={() => setActiveTaskId(task.id)}
               >
                 <span className="session-row-title" title={task.title}>{task.title}</span>
@@ -140,7 +140,7 @@ export function WorkbenchPage() {
               {ANATOMICAL_SLOTS.map((slot) => {
                 const assignment = rigSlots[slot.id];
                 const model = models.find((item) => item.id === assignment.modelId);
-                const role = activeTask.mode === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
+                const role = (activeTask?.mode ?? mode) === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
                 return (
                   <div key={slot.id} data-running={assignment.runtimeStatus === 'running' || assignment.runtimeStatus === 'reviewing'}>
                     <dt>{role}</dt>
@@ -151,7 +151,7 @@ export function WorkbenchPage() {
                   </div>
                 );
               })}
-              {activeTask.customRoles && activeTask.customRoles.length > 0 && activeTask.customRoles.map((cr) => {
+              {activeTask?.customRoles && activeTask.customRoles.length > 0 && activeTask.customRoles.map((cr) => {
                 const model = models.find((item) => item.id === cr.modelId);
                 return (
                   <div key={cr.id}>
@@ -174,16 +174,16 @@ export function WorkbenchPage() {
               type="button"
               className="workspace-folder chrome-button"
               onClick={() => void handlePickWorkspace()}
-              title={activeTask.workspacePath || activeWorkspacePath || '切换本地项目目录'}
-              aria-label={`切换本地项目目录，当前为 ${activeTask.workspaceLabel}`}
+              title={activeTask?.workspacePath || activeWorkspacePath || '切换本地项目目录'}
+              aria-label={`切换本地项目目录，当前为 ${workspaceLabel}`}
             >
               <FolderGit2 size={15} aria-hidden="true" />
-              <span>{activeTask.workspaceLabel}</span>
+              <span>{workspaceLabel}</span>
             </button>
-            <p className="tabular-nums">
+            {activeTask && <p className="tabular-nums">
               {activeTask.branchOrCollection}
               {activeTask.worktreeCount > 0 && ` / ${activeTask.worktreeCount} 个工作区`}
-            </p>
+            </p>}
             {editingWs && (
               <form onSubmit={handleSubmitWorkspace} className="sidebar-form">
                 <input autoFocus aria-label="本地项目目录" value={wsInput} onChange={(event) => setWsInput(event.target.value)} placeholder="/path/to/repo" />
@@ -204,33 +204,49 @@ export function WorkbenchPage() {
         </div>
       </ActivityRail>
 
-      <div className="app-content conversation-workspace">
-        <header className="workspace-toolbar conversation-toolbar">
-          <h1 title={activeTask.title}>{activeTask.title}</h1>
-          <button
-            type="button"
-            className="chrome-button"
-            aria-label="任务详情与记录"
-            aria-controls="task-inspector"
-            aria-expanded={inspectorOpen}
-            onClick={() => setInspectorOpen((open) => !open)}
-          >
-            <PanelRight size={17} aria-hidden="true" /> <span>任务详情</span>
-          </button>
-        </header>
-        <div className="conversation-editor">
-          <main className="conversation-document">
-            <TaskStateStepper task={activeTask} />
-            {(mode === 'shangyang' || activeTask.mode === 'shangyang') && <ShangyangTakeoverBar />}
-            <ConversationStream task={activeTask} onOpenEvidence={() => {
-              setInspectorTab('evidence');
-              setInspectorOpen(true);
-            }} />
-            <ComposerBar task={activeTask} />
-          </main>
-          {inspectorOpen && <RightInspectorPane task={activeTask} />}
+      {!activeTask ? (
+        <main className="app-content empty-workspace">
+          <h1>还没有会话</h1>
+          {creating ? (
+            createForm
+          ) : models.length ? (
+            <button type="button" className="chrome-button primary-button" onClick={() => setCreating(true)}>创建第一条会话</button>
+          ) : (
+            <>
+              <p>先连接模型服务商，再开始第一条会话。</p>
+              <button type="button" className="chrome-button primary-button" onClick={() => setActiveNav('providers')}>前往模型设置</button>
+            </>
+          )}
+        </main>
+      ) : (
+        <div className="app-content conversation-workspace">
+          <header className="workspace-toolbar conversation-toolbar">
+            <h1 title={activeTask.title}>{activeTask.title}</h1>
+            <button
+              type="button"
+              className="chrome-button"
+              aria-label="任务详情与记录"
+              aria-controls="task-inspector"
+              aria-expanded={inspectorOpen}
+              onClick={() => setInspectorOpen((open) => !open)}
+            >
+              <PanelRight size={17} aria-hidden="true" /> <span>任务详情</span>
+            </button>
+          </header>
+          <div className="conversation-editor">
+            <main className="conversation-document">
+              <TaskStateStepper task={activeTask} />
+              {(mode === 'shangyang' || activeTask.mode === 'shangyang') && <ShangyangTakeoverBar />}
+              <ConversationStream task={activeTask} onOpenEvidence={() => {
+                setInspectorTab('evidence');
+                setInspectorOpen(true);
+              }} />
+              <ComposerBar task={activeTask} />
+            </main>
+            {inspectorOpen && <RightInspectorPane task={activeTask} />}
+          </div>
         </div>
-      </div>
+      )}
     </>
   );
 }

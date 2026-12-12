@@ -1,16 +1,18 @@
 import { create } from 'zustand';
+import { transitionStudio } from '../services/studioTransition';
 import { persist } from 'zustand/middleware';
 import {
   ANATOMICAL_SLOTS,
   ASSEMBLY_PRESET_ID,
   buildAssignmentsFromPreset,
   createEmptyRig,
-  isStockRig,
-  RIG_PRESETS,
+  availablePresets,
 } from '../data/anatomicalSlots';
-import { INITIAL_BENCHMARKS, INITIAL_POLICY_RULES } from '../data/initialPolicies';
-import { INITIAL_MODELS, INITIAL_PROVIDERS } from '../data/initialProviders';
-import { INITIAL_TASKS } from '../data/initialTasks';
+import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
+import { cleanBenchmarks, cleanCatalog, cleanModels, cleanSlots, cleanTask } from '../data/legacyData';
+import { availableModels } from '../data/availableModels';
+import { useMemo } from 'react';
+import { INITIAL_PROVIDERS } from '../data/initialProviders';
 import {
   apiAbortTask,
   apiClearTaskMemories,
@@ -219,7 +221,7 @@ export const useAppStore = create<AppState>()(
       providerTestFeedback: {},
 
       providers: INITIAL_PROVIDERS,
-      models: INITIAL_MODELS,
+      models: [],
 
       activePresetId: ASSEMBLY_PRESET_ID,
       rigSlots: createEmptyRig(),
@@ -228,8 +230,8 @@ export const useAppStore = create<AppState>()(
       selectedCandidateModelId: null,
       selectedSlotId: 'head',
 
-      tasks: INITIAL_TASKS,
-      activeTaskId: INITIAL_TASKS[0].id,
+      tasks: [],
+      activeTaskId: '',
       inspectorTab: 'evidence',
       selectedDiffFileIdx: 0,
 
@@ -238,9 +240,17 @@ export const useAppStore = create<AppState>()(
 
       activePermissionTier: 'sandbox',
       policyRules: INITIAL_POLICY_RULES,
-      benchmarks: INITIAL_BENCHMARKS,
+      benchmarks: [],
 
-      setActiveNav: (nav) => set({ activeNav: nav }),
+      setActiveNav: (nav) => {
+        const { activeNav, onboardingCompleted } = get();
+        const navigate = () => set({ activeNav: nav });
+        if (onboardingCompleted && (activeNav === 'rig') !== (nav === 'rig')) {
+          transitionStudio(navigate);
+        } else {
+          navigate();
+        }
+      },
 
       setMode: (mode) =>
         set((state) => {
@@ -248,7 +258,7 @@ export const useAppStore = create<AppState>()(
           const matchingTask = state.tasks.find((task) => task.mode === mode);
           const preset = state.activePresetId === ASSEMBLY_PRESET_ID
             ? undefined
-            : RIG_PRESETS.find((item) => item.mode === mode);
+            : availablePresets(availableModels(state)).find((item) => item.mode === mode);
           return {
             mode,
             activeTaskId: matchingTask?.id ?? state.activeTaskId,
@@ -267,6 +277,9 @@ export const useAppStore = create<AppState>()(
       hydrateFromBackend: async () => {
         const data = await fetchBootstrap();
         if (!data) return;
+        // Older running daemons may still send starter data until restarted.
+        const catalog = cleanCatalog(data);
+        const tasks = data.tasks.map(cleanTask).filter((t): t is TaskRecord => t !== null);
 
         set((state) => ({
           backendConnected: true,
@@ -274,17 +287,12 @@ export const useAppStore = create<AppState>()(
           activeWorkspacePath: data.settings.workspacePath || state.activeWorkspacePath,
           mode: data.settings.mode,
           activePermissionTier: data.settings.activePermissionTier,
-          activePresetId: data.settings.activePresetId,
-          providers: data.providers,
-          models: data.models,
-          rigSlots: data.rigSlots,
+          activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
+          ...catalog,
           policyRules: data.policyRules,
-          benchmarks: data.benchmarks,
-          tasks: data.tasks.length > 0 ? data.tasks : state.tasks,
-          activeTaskId:
-            data.tasks.find((t) => t.id === data.settings.activeTaskId)?.id ??
-            data.tasks[0]?.id ??
-            state.activeTaskId,
+          benchmarks: cleanBenchmarks(data.benchmarks),
+          tasks,
+          activeTaskId: tasks.find(t => t.id === data.settings.activeTaskId)?.id ?? tasks[0]?.id ?? '',
         }));
 
         if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
@@ -294,7 +302,8 @@ export const useAppStore = create<AppState>()(
 
           es.addEventListener('task_updated', (ev) => {
             try {
-              const updated = JSON.parse((ev as MessageEvent).data) as TaskRecord;
+              const updated = cleanTask(JSON.parse((ev as MessageEvent).data) as TaskRecord);
+              if (!updated) return;
               set((state) => {
                 const exists = state.tasks.some((t) => t.id === updated.id);
                 return {
@@ -313,7 +322,7 @@ export const useAppStore = create<AppState>()(
               const nextRig = JSON.parse(
                 (ev as MessageEvent).data,
               ) as Record<AnatomicalSlotId, RigSlotAssignment>;
-              set({ rigSlots: nextRig });
+              set({ rigSlots: cleanSlots(nextRig) });
             } catch {
               // Ignore
             }
@@ -322,7 +331,7 @@ export const useAppStore = create<AppState>()(
           es.addEventListener('models_updated', (ev) => {
             try {
               const models = JSON.parse((ev as MessageEvent).data) as ModelConfig[];
-              if (Array.isArray(models)) set({ models });
+              if (Array.isArray(models)) set({ models: cleanModels(models) });
             } catch {
               // Ignore malformed SSE events.
             }
@@ -443,7 +452,7 @@ export const useAppStore = create<AppState>()(
 
       assignModelToSlot: (slotId, modelId) =>
         set((state) => {
-          const model = state.models.find((m) => m.id === modelId);
+          const model = availableModels(state).find(m => m.id === modelId);
           if (!model) return state;
           const prevSlot = state.rigSlots[slotId];
           const nextRigSlots = {
@@ -551,7 +560,7 @@ export const useAppStore = create<AppState>()(
           get().clearAllSlots();
           return;
         }
-        const preset = RIG_PRESETS.find((item) => item.id === presetId);
+        const preset = availablePresets(availableModels(get())).find((item) => item.id === presetId);
         if (!preset) return;
         set({
           activePresetId: preset.id,
@@ -689,7 +698,7 @@ export const useAppStore = create<AppState>()(
           const feedback = { ...state.providerTestFeedback, [providerId]: { ok, detail } };
           if (!ok || !res?.models) return { providerTestFeedback: feedback };
           // SSE updates and local edits can arrive before this HTTP response.
-          const merged = new Map(res.models.map(model => [model.id, model]));
+          const merged = new Map(cleanModels(res.models).map(model => [model.id, model]));
           for (const model of state.models) {
             if (!before.has(model)) merged.set(model.id, model);
           }
@@ -775,18 +784,9 @@ export const useAppStore = create<AppState>()(
 
       createNewTask: (title, customWorkspacePath) => {
         const state = get();
-        const connectedProviderIds = new Set(
-          state.providers.filter((p) => p.hasSecret).map((p) => p.id),
-        );
-        const firstConnectedModel = state.models.find((m) =>
-          connectedProviderIds.has(m.providerId),
-        );
-        const headModelId =
-          state.rigSlots.head.modelId ??
-          firstConnectedModel?.id ??
-          state.models[0]?.id ??
-          'claude-opus-4-6';
-        const headModel = state.models.find((m) => m.id === headModelId);
+        const models = availableModels(state);
+        const headModel = models.find(m => m.id === state.rigSlots.head.modelId) ?? models[0];
+        const headModelId = headModel?.id ?? '';
         const execModel =
           state.models.find((m) => m.id === state.rigSlots.right_arm.modelId) ??
           headModel;
@@ -800,9 +800,7 @@ export const useAppStore = create<AppState>()(
         const wsPath = customWorkspacePath || state.activeWorkspacePath || undefined;
         const wsLabel = wsPath
           ? wsPath.split('/').filter(Boolean).pop() ?? wsPath
-          : state.mode === 'frankenstein'
-            ? '~/projects/mercury-gateway'
-            : '通用工作区';
+          : '未选择工作区';
         const newTask: TaskRecord = {
           id,
           title: title.trim() || '新任务',
@@ -834,7 +832,7 @@ export const useAppStore = create<AppState>()(
               roleId: `role-head-${id}`,
               slotId: 'head',
               roleTitle: '主控',
-              modelName: headModel?.name ?? 'Claude Opus 4.6',
+              modelName: headModel?.name ?? '未分配',
               status: 'active',
               usedTokens: 0,
               budgetTokens: headModel?.effectiveContextTokens ?? 96000,
@@ -851,7 +849,7 @@ export const useAppStore = create<AppState>()(
               roleId: `role-exec-${id}`,
               slotId: 'right_arm',
               roleTitle: state.mode === 'frankenstein' ? '主执行' : '写内容',
-              modelName: execModel?.name ?? 'GPT-5.2 Codex',
+              modelName: execModel?.name ?? '未分配',
               status: 'standby',
               usedTokens: 0,
               budgetTokens: execModel?.effectiveContextTokens ?? 96000,
@@ -868,7 +866,7 @@ export const useAppStore = create<AppState>()(
               roleId: `role-rev-${id}`,
               slotId: 'torso',
               roleTitle: state.mode === 'frankenstein' ? '代码审查' : '核对事实',
-              modelName: reviewModel?.name ?? 'DeepSeek Reasoner',
+              modelName: reviewModel?.name ?? '未分配',
               status: 'standby',
               usedTokens: 0,
               budgetTokens: reviewModel?.effectiveContextTokens ?? 64000,
@@ -885,7 +883,7 @@ export const useAppStore = create<AppState>()(
               roleId: `role-legs-${id}`,
               slotId: 'legs',
               roleTitle: state.mode === 'frankenstein' ? '跑测试' : '验结果',
-              modelName: verifyModel?.name ?? 'Codex Local CLI',
+              modelName: verifyModel?.name ?? '未分配',
               status: 'standby',
               usedTokens: 0,
               budgetTokens: verifyModel?.effectiveContextTokens ?? 64000,
@@ -1044,235 +1042,26 @@ export const useAppStore = create<AppState>()(
         const trimmed = content.trim();
         if (!trimmed) return;
 
-        if (get().backendConnected) {
-          const snap = get();
-          const targetTask = snap.tasks.find((t) => t.id === taskId);
-          void catalogWrites.then(() => syncStateToBackend({
-            mode: snap.mode,
-            activePermissionTier: snap.activePermissionTier,
-            rigSlots: snap.rigSlots,
-            policyRules: snap.policyRules,
-            ...(targetTask && targetTask.turnCount === 0 ? { tasks: [targetTask] } : {}),
-          })).then(() => apiSendTaskMessage(taskId, trimmed));
-          return;
-        }
-
-        set((state) => {
-          const task = state.tasks.find((t) => t.id === taskId);
-          if (!task) return state;
-
-          const ts = nowTimeStr();
-          const nextTurn = task.turnCount + 1;
-          const addedItems: StreamItem[] = [];
-          const addedLedger = [...task.ledger];
-          let activeCoordId = state.rigSlots.head.modelId ?? task.coordinatorModelId;
-          let nextRigSlots = state.rigSlots;
-
-          if (task.pendingCoordinatorModelId) {
-            const oldModel = state.models.find((m) => m.id === activeCoordId);
-            const newModel = state.models.find(
-              (m) => m.id === task.pendingCoordinatorModelId,
-            );
-            if (newModel) {
-              activeCoordId = newModel.id;
-              addedItems.push({
-                id: `m-switch-applied-${Date.now()}`,
-                seq: task.stream.length + addedItems.length + 1,
-                kind: 'model_switch',
-                timestamp: ts,
-                modelSwitch: {
-                  kind: 'applied',
-                  oldModelName: oldModel?.name ?? task.coordinatorModelId,
-                  newModelName: newModel.name,
-                  effectiveTurn: nextTurn,
-                  timestamp: ts,
-                },
-              });
-              addedLedger.push({
-                seq: addedLedger.length + 1,
-                time: ts,
-                actor: '适配层',
-                model: newModel.name,
-                type: 'config',
-                detail: `第 ${nextTurn} 轮起决策者切换为 ${newModel.name}（已按 ${Math.round(newModel.effectiveContextTokens / 1000)}K 阈值重建历史）`,
-                tokens: 0,
-                costCny: 0,
-              });
-              nextRigSlots = {
-                ...state.rigSlots,
-                head: {
-                  ...state.rigSlots.head,
-                  modelId: newModel.id,
-                  liveTokPerSec: newModel.benchTokPerSec,
-                  liveLatencyMs: newModel.benchLatencyMs,
-                },
-              };
-            }
-          }
-
-          const headModel =
-            state.models.find((m) => m.id === activeCoordId) ?? state.models[0];
-          const execModel =
-            state.models.find((m) => m.id === nextRigSlots.right_arm.modelId) ??
-            headModel;
-          const reviewModel =
-            state.models.find((m) => m.id === nextRigSlots.torso.modelId) ??
-            headModel;
-
-          addedItems.push({
-            id: `m-user-${Date.now()}`,
-            seq: task.stream.length + addedItems.length + 1,
-            kind: 'user',
-            timestamp: ts,
-            content: trimmed,
-          });
-
-          const needsPermission =
-            /install|pnpm add|npm i|push|deploy|rm |网络|curl/i.test(trimmed) &&
-            state.activePermissionTier !== 'turbo';
-
-          addedItems.push({
-            id: `m-head-${Date.now() + 1}`,
-            seq: task.stream.length + addedItems.length + 1,
-            kind: 'agent',
-            timestamp: ts,
-            slotId: 'head',
-            roleTitle: '主控',
-            modelName: headModel.name,
-            tokens: 480,
-            latencyMs: headModel.benchLatencyMs,
-            content: `收到，已安排 ${
-              task.mode === 'frankenstein' ? '主执行' : '写内容'
-            }（${execModel.name}）先动手，改完交由 ${
-              task.mode === 'frankenstein' ? '代码审查' : '核对事实'
-            }（${reviewModel.name}）盲审。`,
-          });
-
-          if (needsPermission) {
-            addedItems.push({
-              id: `m-perm-${Date.now() + 2}`,
-              seq: task.stream.length + addedItems.length + 1,
-              kind: 'permission',
-              timestamp: ts,
-              permission: {
-                id: `perm-${Date.now()}`,
-                roleTitle: `主执行 (${execModel.name})`,
-                modelName: execModel.name,
-                commandOrResource: trimmed.slice(0, 80),
-                matchedRule:
-                  state.activePermissionTier === 'review'
-                    ? '只读建议模式：执行命令前需要你确认'
-                    : '敏感操作规则：需你确认后执行',
-                expectedSideEffect: '会安装依赖或执行系统写操作',
-                scope: 'once',
-                decision: 'pending',
-              },
-            });
-          } else {
-            addedItems.push({
-              id: `m-exec-${Date.now() + 2}`,
-              seq: task.stream.length + addedItems.length + 1,
-              kind: 'agent',
-              timestamp: ts,
-              slotId: 'right_arm',
-              roleTitle: task.mode === 'frankenstein' ? '主执行' : '写内容',
-              modelName: execModel.name,
-              tokens: 1260,
-              latencyMs: execModel.benchLatencyMs,
-              content:
-                task.mode === 'frankenstein'
-                  ? `已在隔离工作区改好相关代码并自测通过，已发给 ${reviewModel.name} 做盲审。`
-                  : `已整理好相关资料并更新本地文件，正由 ${reviewModel.name} 核对来源。`,
-            });
-          }
-
-          addedLedger.push({
-            seq: addedLedger.length + 1,
-            time: ts,
-            actor: execModel.name,
-            model: execModel.name,
-            type: needsPermission ? 'policy' : 'tool',
-            detail: needsPermission
-              ? '触发敏感操作拦截，等你确认权限'
-              : `完成第 ${nextTurn} 轮修改并记入日志`,
-            tokens: 1740,
-            costCny: 0.08,
-          });
-
-          return {
-            rigSlots: nextRigSlots,
-            tasks: state.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    turnCount: nextTurn,
-                    state: needsPermission ? '执行中' : '审代码',
-                    coordinatorModelId: activeCoordId,
-                    pendingCoordinatorModelId: null,
-                    spentCny: Number((t.spentCny + 0.08).toFixed(2)),
-                    stream: [...t.stream, ...addedItems],
-                    ledger: addedLedger,
-                  }
-                : t,
-            ),
-          };
-        });
+        if (!get().backendConnected) return;
+        const snap = get();
+        const targetTask = snap.tasks.find((t) => t.id === taskId);
+        if (!targetTask || !availableModels(snap).length) return;
+        void catalogWrites.then(() => syncStateToBackend({
+          mode: snap.mode,
+          activePermissionTier: snap.activePermissionTier,
+          rigSlots: snap.rigSlots,
+          policyRules: snap.policyRules,
+          ...(targetTask.turnCount === 0 ? { tasks: [targetTask] } : {}),
+        })).then(() => apiSendTaskMessage(taskId, trimmed));
       },
 
       compressTaskHistory: (taskId) => {
-        if (get().backendConnected) {
-          void apiCompressTask(taskId).then((updated) => {
-            if (!updated) return;
-            set((state) => ({
-              tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-            }));
-          });
-          return;
-        }
-        set((state) => {
-          const task = state.tasks.find((t) => t.id === taskId);
-          if (!task) return state;
-          const ts = nowTimeStr();
-          const compItem: StreamItem = {
-            id: `m-cmp-${Date.now()}`,
-            seq: task.stream.length + 1,
-            kind: 'compression',
-            timestamp: ts,
-            compression: {
-              id: `cmp-${Date.now()}`,
-              eventRange: `#E01 - #E${String(task.ledger.length).padStart(2, '0')}`,
-              beforeTokens: 74200,
-              afterTokens: 21800,
-              compressionModel: 'DeepSeek V3.2',
-              preservedRequirements: [task.brief.goal],
-              preservedDecisions: task.brief.confirmedDecisions.map((d) => d.text),
-              pendingItems: task.brief.openQuestions,
-              sourceRefs: [task.brief.scope],
-            },
-          };
-          return {
-            tasks: state.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    stream: [...t.stream, compItem],
-                    ledger: [
-                      ...t.ledger,
-                      {
-                        seq: t.ledger.length + 1,
-                        time: ts,
-                        actor: '上下文引擎',
-                        model: 'DeepSeek V3.2',
-                        type: 'context',
-                        detail: '版本化快照压缩 74.2K -> 21.8K tokens，已校验用户决策保留完整',
-                        tokens: 680,
-                        costCny: 0.01,
-                      },
-                    ],
-                  }
-                : t,
-            ),
-          };
+        if (!get().backendConnected) return;
+        void apiCompressTask(taskId).then((updated) => {
+          if (!updated) return;
+          set((state) => ({
+            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
+          }));
         });
       },
 
@@ -1369,119 +1158,23 @@ export const useAppStore = create<AppState>()(
       },
 
       resolvePermissionRequest: (taskId, itemId, decision, scope) => {
-        if (get().backendConnected) {
-          void apiResolvePermission(taskId, itemId, decision, scope).then((updated) => {
-            if (!updated) return;
-            set((state) => ({
-              tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-            }));
-          });
-          return;
-        }
-        set((state) => {
-          const ts = nowTimeStr();
-          return {
-            tasks: state.tasks.map((t) => {
-              if (t.id !== taskId) return t;
-              const permItem = t.stream.find((m) => m.id === itemId);
-              const cmd = permItem?.permission?.commandOrResource ?? '提权操作';
-              const followUp: StreamItem = {
-                id: `m-perm-followup-${Date.now()}`,
-                seq: t.stream.length + 1,
-                kind: 'agent',
-                timestamp: ts,
-                slotId: decision === 'approved' ? 'legs' : 'right_arm',
-                roleTitle: decision === 'approved' ? '跑测试' : '主执行',
-                modelName:
-                  decision === 'approved' ? 'Codex Local CLI' : 'GPT-5.2 Codex',
-                tokens: 520,
-                latencyMs: 145,
-                content:
-                  decision === 'approved'
-                    ? `已放行（范围：${
-                        scope === 'once'
-                          ? '仅这一次'
-                          : scope === 'task'
-                            ? '当前任务内'
-                            : '已加入项目白名单'
-                      }），\`${cmd}\` 运行完成，退出码 0。`
-                    : `已拒绝执行 \`${cmd}\`，改用不装新依赖的本地替代方案继续。`,
-              };
-              return {
-                ...t,
-                state: decision === 'approved' ? '跑测试' : '执行中',
-                stream: [
-                  ...t.stream.map((m) =>
-                    m.id === itemId && m.permission
-                      ? {
-                          ...m,
-                          permission: {
-                            ...m.permission,
-                            decision,
-                            scope,
-                          },
-                        }
-                      : m,
-                  ),
-                  followUp,
-                ],
-                ledger: [
-                  ...t.ledger,
-                  {
-                    seq: t.ledger.length + 1,
-                    time: ts,
-                    actor: '用户审批',
-                    model: '-',
-                    type: 'policy',
-                    detail: `${decision === 'approved' ? '批准' : '拒绝'} ${cmd} (${scope})`,
-                    tokens: 0,
-                    costCny: 0,
-                  },
-                ],
-              };
-            }),
-          };
+        if (!get().backendConnected) return;
+        void apiResolvePermission(taskId, itemId, decision, scope).then((updated) => {
+          if (!updated) return;
+          set((state) => ({
+            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
+          }));
         });
       },
 
       mergeVerdictPatch: (taskId, itemId) => {
-        if (get().backendConnected) {
-          void apiMergePatch(taskId, itemId).then((updated) => {
-            if (!updated) return;
-            set((state) => ({
-              tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-            }));
-          });
-          return;
-        }
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === taskId
-              ? {
-                  ...t,
-                  state: '已完成',
-                  stream: t.stream.map((m) =>
-                    m.id === itemId && m.verdict
-                      ? { ...m, verdict: { ...m.verdict, merged: true } }
-                      : m,
-                  ),
-                  ledger: [
-                    ...t.ledger,
-                    {
-                      seq: t.ledger.length + 1,
-                      time: nowTimeStr(),
-                      actor: '本地执行器',
-                      model: '-',
-                      type: 'verdict',
-                      detail: '用户确认合并隔离工作区补丁至主工作区并清理临时 Worktree',
-                      tokens: 0,
-                      costCny: 0,
-                    },
-                  ],
-                }
-              : t,
-          ),
-        }));
+        if (!get().backendConnected) return;
+        void apiMergePatch(taskId, itemId).then((updated) => {
+          if (!updated) return;
+          set((state) => ({
+            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
+          }));
+        });
       },
 
       toggleRoleContextField: (taskId, roleId, field) =>
@@ -1580,14 +1273,23 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'frankenstein-desktop-v2',
-      version: 2,
+      version: 3,
       migrate: (state, version) => {
-        const saved = state as ReturnType<typeof selectPersistedSettings>;
-        const starter = saved.rigSlots && isStockRig(saved.activePresetId, saved.rigSlots);
+        const saved = state as ReturnType<typeof selectPersistedSettings> &
+          Partial<Pick<AppState, 'tasks' | 'activeTaskId' | 'benchmarks'>>;
+        const tasks = (saved.tasks ?? []).map(cleanTask).filter((t): t is TaskRecord => t !== null);
+        const catalog = cleanCatalog({
+          models: saved.models ?? [], providers: saved.providers ?? INITIAL_PROVIDERS,
+          rigSlots: saved.rigSlots ?? createEmptyRig(),
+        });
         return {
           ...saved,
+          ...catalog,
+          activePresetId: ASSEMBLY_PRESET_ID,
+          tasks,
+          activeTaskId: tasks.find(t => t.id === saved.activeTaskId)?.id ?? tasks[0]?.id ?? '',
+          benchmarks: cleanBenchmarks(saved.benchmarks ?? []),
           ...(version === 0 ? { theme: 'light' as const, onboardingCompleted: false } : {}),
-          ...(starter ? { activePresetId: ASSEMBLY_PRESET_ID, rigSlots: createEmptyRig() } : {}),
         };
       },
       partialize: selectPersistedSettings,
@@ -1621,3 +1323,9 @@ useAppStore.subscribe((state, prev) => {
     });
   }, 250);
 });
+
+export function useAvailableModels() {
+  const models = useAppStore(s => s.models);
+  const providers = useAppStore(s => s.providers);
+  return useMemo(() => availableModels({ models, providers }), [models, providers]);
+}

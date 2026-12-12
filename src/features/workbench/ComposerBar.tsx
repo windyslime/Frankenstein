@@ -2,7 +2,7 @@ import { Archive, ArrowUp, Check, ChevronDown, FolderGit2, Shield, Square } from
 import { KeyboardEvent, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
-import { useAppStore } from '../../store/useAppStore';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { PermissionTierId, TaskRecord } from '../../types/domain';
 
 interface ComposerBarProps {
@@ -16,7 +16,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
   const sendUserMessage = useAppStore((s) => s.sendUserMessage);
   const abortActiveTask = useAppStore((s) => s.abortActiveTask);
   const compressTaskHistory = useAppStore((s) => s.compressTaskHistory);
-  const models = useAppStore((s) => s.models);
+  const models = useAvailableModels();
   const configuredCoordinatorModelId = useAppStore((s) => s.rigSlots.head.modelId);
   const selectNextCoordinatorModel = useAppStore((s) => s.selectNextCoordinatorModel);
 
@@ -25,8 +25,14 @@ export function ComposerBar({ task }: ComposerBarProps) {
   const permissionMenuRef = useRef<HTMLDetailsElement>(null);
   const activeTier = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier)!;
 
+  const connected = useAppStore(s => s.backendConnected);
+  const setActiveNav = useAppStore(s => s.setActiveNav);
+  const coordinatorId = [task.pendingCoordinatorModelId, configuredCoordinatorModelId, task.coordinatorModelId]
+    .find(id => models.some(m => m.id === id));
+  const canSend = connected && Boolean(coordinatorId) && !task.running;
+
   const handleSend = () => {
-    if (!input.trim() || task.running) return;
+    if (!input.trim() || !canSend) return;
     sendUserMessage(task.id, input);
     setInput('');
   };
@@ -75,6 +81,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
 
             <button
               type="button"
+              disabled={!connected || !models.length}
               onClick={() => compressTaskHistory(task.id)}
               className="chrome-button compress-button"
             >
@@ -91,7 +98,12 @@ export function ComposerBar({ task }: ComposerBarProps) {
           </span>
         </div>
 
-        {/* Crisp Flat Composer Box */}
+        {(!connected || !coordinatorId) && (
+          <p className="composer-notice" role="status">
+            {!connected ? '本地引擎未连接，暂时无法发送。' : models.length ? '请选择主控模型。' : '暂无可用模型。'}
+            {!models.length && <button type="button" onClick={() => setActiveNav('providers')}>前往模型设置</button>}
+          </p>
+        )}
         <div className="composer-input">
           <textarea
             rows={3}
@@ -154,9 +166,11 @@ export function ComposerBar({ task }: ComposerBarProps) {
                 <select
                   aria-label="切换主控模型"
                   className="select-clean"
-                  value={task.pendingCoordinatorModelId ?? configuredCoordinatorModelId ?? task.coordinatorModelId}
+                  value={coordinatorId ?? ''}
+                  disabled={!models.length}
                   onChange={(event) => selectNextCoordinatorModel(task.id, event.target.value)}
                 >
+                  {!coordinatorId && <option value="" disabled>{models.length ? '选择主控' : '暂无模型'}</option>}
                   {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
                 </select>
                 <ChevronDown size={13} aria-hidden="true" />
@@ -175,7 +189,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
                 <button
                   type="button"
                   onClick={handleSend}
-                  disabled={!input.trim()}
+                  disabled={!input.trim() || !canSend}
                   className="composer-send-button"
                   aria-label="发送"
                   title="发送"

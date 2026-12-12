@@ -90,7 +90,7 @@ export function HumanoidHeroFigure({ model, stage, shotId, transitionDir, transi
     >
       {character && <div className="du-figure-atmosphere" />}
       <div className="du-model-figure" data-testid="rig-model-character">
-        {character && <img className="du-figure-still" src={character.poster} style={imageStyle} alt="" draggable={false} />}
+        <img className="du-figure-still" src={character?.poster ?? shot.src} style={imageStyle} alt="" draggable={false} />
         <canvas className="du-figure-canvas" ref={canvasRef} />
       </div>
     </div>

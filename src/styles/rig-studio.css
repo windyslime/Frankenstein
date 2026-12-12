@@ -557,7 +557,8 @@
 .remove-slot:hover { color: var(--tone-danger-text); }
 
 /* Carry the palette through the studio chrome without changing other workspaces. */
-.rig-toolbar, .rig-inspector, .model-catalog {
+.app-shell[data-studio="rig"] {
+  --bg-shell: #19181a;
   --bg-panel: #1e1d1f;
   --bg-canvas: #1a191b;
   --bg-surface: #282629;
@@ -573,9 +574,31 @@
   --btn-primary-bg: #e8c77f;
   --btn-primary-fg: #221f1b;
   --btn-primary-hover: #ffdf97;
+  --tone-warn-text: #ffda89;
+  --shadow-popover: 0 12px 32px #0008;
   color-scheme: dark;
   color: var(--text-primary);
 }
+.app-shell[data-studio="rig"] .app-titlebar {
+  background: linear-gradient(105deg, #19181a, #221f1d 55%, #1e1d1f);
+}
+.app-shell[data-studio="rig"] :is(.app-titlebar, .app-sidebar) :is(button, .chrome-button) {
+  border-radius: 2px;
+}
+.app-shell[data-studio="rig"] .app-identity,
+.app-shell[data-studio="rig"] .app-modes > button[aria-pressed="true"] {
+  color: #e8cd94;
+}
+.app-shell[data-studio="rig"] .app-modes > button[aria-pressed="true"] {
+  background: #dbb86714;
+  box-shadow: inset 0 -2px #dbb867;
+}
+.app-shell[data-studio="rig"] .navigation-row[aria-current="page"] {
+  color: var(--accent-active);
+  background: linear-gradient(100deg, #dbb86730, #dbb8670d);
+  box-shadow: inset 2px 0 #dbb867;
+}
+.app-shell[data-studio="rig"] .sidebar-status { border-top: 1px solid var(--border-hairline); }
 .rig-toolbar { background: linear-gradient(100deg, #201f20, #262323); }
 .rig-workspace .chrome-button, .rig-workspace .toolbar-select, .catalog-model, .catalog-search { border-radius: 0; }
 .rig-toolbar .primary-button { clip-path: var(--notch); }
@@ -683,3 +706,8 @@
   .du-stage button:not(:disabled):active, .du-stage button:hover { transform: none !important; scale: 1; }
 }
 @keyframes du-fade { to { opacity: 0; } }
+
+.catalog-empty { padding: 25px 12px; line-height: 1.7; }
+.catalog-empty p:first-child { color: var(--text-primary); font-weight: 600; margin-bottom: 5px; }
+.catalog-empty .chrome-button { color: var(--accent-active); border: 1px solid var(--border-strong); margin-top: 14px; }
+.du-model-layer[data-character="none"] .du-figure-still { opacity: .55; }

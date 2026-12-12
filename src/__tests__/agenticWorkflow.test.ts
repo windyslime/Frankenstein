@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { INITIAL_MODELS } from './models';
+import { INITIAL_TASKS } from './initialTasks';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -80,9 +82,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       ]);
       const upstreamPort = (upstream.address() as AddressInfo).port;
       const serverPort = (instance.server.address() as AddressInfo).port;
-      const models = instance.db
-        .getModels()
-        .map((m) => ({ ...m, providerId: 'mock-provider' }));
+      const models = INITIAL_MODELS.map((m) => ({ ...m, providerId: 'mock-provider' }));
       instance.db.saveModels(models);
       instance.db.saveProviders([
         {
@@ -100,7 +100,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       slots.left_arm.modelId = null;
       instance.db.saveRigSlots(slots);
 
-      const task = instance.db.getTasks().find((t) => t.mode === 'frankenstein')!;
+      const task = structuredClone(INITIAL_TASKS[0]);
       task.title = '测试';
       task.brief.goal = '测试';
       task.brief.acceptanceCriteria = [

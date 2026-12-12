@@ -16,7 +16,14 @@ export function BenchmarksPage() {
   const clampedStep = Math.min(stepIdx, maxSteps);
   const currentEvent = replayTask?.ledger[clampedStep - 1];
 
-  const cliCommand = `frankenstein mode set ${mode} && frankenstein run "${replayTask?.title ?? '修复登录并发问题'}" --policy ${activePermissionTier}`;
+  if (!replayTask) return (
+    <main className="empty-workspace">
+      <h1>暂无回放记录</h1>
+      <p>开始会话后，可以在这里查看执行步骤和用量。</p>
+    </main>
+  );
+
+  const cliCommand = `frankenstein mode set ${mode} && frankenstein run "${replayTask.title}" --policy ${activePermissionTier}`;
 
   const totalTurns = tasks.reduce((sum, t) => sum + t.turnCount, 0);
   const totalToolCalls = tasks.reduce(
@@ -34,7 +41,7 @@ export function BenchmarksPage() {
       <div className="settings-content">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="settings-heading">
-            任务回放与效果对比
+            {benchmarks.length ? '任务回放与效果对比' : '任务回放'}
           </h1>
 
           <div className="font-mono-num flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] select-text">
@@ -181,15 +188,11 @@ export function BenchmarksPage() {
           </section>
         )}
 
-        {/* Strategy Comparison Table */}
-        <section className="settings-section">
+        {benchmarks.length > 0 && <section className="settings-section">
           <div className="mb-3.5 flex items-center justify-between">
             <h2 className="text-xs font-semibold text-[var(--text-primary)]">
               不同分工方案效果对比
             </h2>
-            <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-              40 个真实仓库任务实测
-            </span>
           </div>
 
           <div className="overflow-x-auto">
@@ -246,7 +249,7 @@ export function BenchmarksPage() {
               </tbody>
             </table>
           </div>
-        </section>
+        </section>}
       </div>
     </div>
   );

@@ -1,3 +1,4 @@
+import { INITIAL_MODELS } from './models';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { ProvidersPage } from '../features/providers/ProvidersPage';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -52,6 +53,7 @@ it('updates an open window from model sync events without re-saving the catalog'
   vi.useFakeTimers();
   const events = Object.assign(new EventTarget(), { close() {} });
   vi.stubGlobal('EventSource', class { constructor() { return events; } });
+  useAppStore.setState({ models: INITIAL_MODELS });
   const state = useAppStore.getState();
   const writes: Record<string, unknown>[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -59,7 +61,7 @@ it('updates an open window from model sync events without re-saving the catalog'
     return Response.json({ ...state, providers: [workbuddy], models: [], settings: state });
   });
   await state.hydrateFromBackend();
-  const models = [{ ...state.models[0], providerId: workbuddy.id, modelId: 'minimax-m4' }];
+  const models = [{ ...INITIAL_MODELS[0], providerId: workbuddy.id, modelId: 'minimax-m4' }];
   events.dispatchEvent(new MessageEvent('models_updated', { data: JSON.stringify(models) }));
   expect(useAppStore.getState().models).toEqual(models);
   await vi.advanceTimersByTimeAsync(500);
@@ -67,7 +69,7 @@ it('updates an open window from model sync events without re-saving the catalog'
 });
 
 it('keeps a threshold edited during sync and only writes the edited model', async () => {
-  const [first, second, next] = useAppStore.getState().models.map(m => ({ ...m, providerId: workbuddy.id }));
+  const [first, second, next] = INITIAL_MODELS.map(m => ({ ...m, providerId: workbuddy.id }));
   useAppStore.setState({ backendConnected: true, supportsModelEdits: true, providers: [workbuddy], models: [first, second] });
   const writes: Record<string, unknown>[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -95,6 +97,7 @@ it('continues saving explicit edits to a daemon without incremental model suppor
   vi.useFakeTimers();
   const events = Object.assign(new EventTarget(), { close() {} });
   vi.stubGlobal('EventSource', class { constructor() { return events; } });
+  useAppStore.setState({ models: INITIAL_MODELS });
   const state = useAppStore.getState();
   const writes: Record<string, unknown>[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {

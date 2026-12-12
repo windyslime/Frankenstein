@@ -14,8 +14,8 @@ import {
 } from 'lucide-react';
 import { useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
-import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, RIG_PRESETS } from '../../data/anatomicalSlots';
-import { useAppStore } from '../../store/useAppStore';
+import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import type { AnatomicalSlotId } from '../../types/domain';
 import { HumanoidHeroFigure } from './HumanoidOutline';
 import { SILHOUETTE_SHOTS, type CameraShotId, type RigStage, type TransitionDir } from './silhouetteMotion';
@@ -89,7 +89,8 @@ export function HumanoidPuzzleCanvas({
   onChooseModel,
   onStartChat,
 }: HumanoidPuzzleCanvasProps) {
-  const models = useAppStore((s) => s.models);
+  const models = useAvailableModels();
+  const presets = availablePresets(models);
   const mode = useAppStore((s) => s.mode);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const activePresetId = useAppStore((s) => s.activePresetId);
@@ -110,7 +111,7 @@ export function HumanoidPuzzleCanvas({
   const [parallax, setParallax] = useState({ x: 0, y: 0 });
 
   const pendingModel = models.find((model) => model.id === selectedCandidateModelId);
-  const mountedSlots = ANATOMICAL_SLOTS.filter((slot) => rigSlots[slot.id].modelId);
+  const mountedSlots = ANATOMICAL_SLOTS.filter(slot => models.some(m => m.id === rigSlots[slot.id].modelId));
   const lockedCount = mountedSlots.filter((slot) => rigSlots[slot.id].locked).length;
   const nextSlot = ANATOMICAL_SLOTS.find((slot) => !rigSlots[slot.id].modelId);
 
@@ -127,7 +128,7 @@ export function HumanoidPuzzleCanvas({
   const currentPresetName =
     activePresetId === ASSEMBLY_PRESET_ID
       ? '从头组装'
-      : RIG_PRESETS.find((p) => p.id === activePresetId)?.name ?? '自定义分工';
+      : presets.find((p) => p.id === activePresetId)?.name ?? '自定义分工';
 
   const stageTitle =
     stage === 'hub' ? '分工中枢' : stage === 'presets' ? '方案选择' : '部位配置';
@@ -210,7 +211,7 @@ export function HumanoidPuzzleCanvas({
   };
 
   const presetCards = [
-    ...RIG_PRESETS.map((p) => ({
+    ...presets.map((p) => ({
       id: p.id,
       name: p.name,
       mode: p.mode,
@@ -228,7 +229,7 @@ export function HumanoidPuzzleCanvas({
     },
   ];
 
-  const hoveredPreset = RIG_PRESETS.find((p) => p.id === hoveredPresetId);
+  const hoveredPreset = presets.find((p) => p.id === hoveredPresetId);
   const visualMode = stage === 'presets' && hoveredPreset ? hoveredPreset.mode : mode;
   const currentShotId: CameraShotId = stage === 'configure' ? activeSlotId : stage;
   const currentShotLabel = stage === 'hub' ? '托举' : stage === 'presets' ? '伸手' : SILHOUETTE_SHOTS[currentShotId].label;
@@ -357,7 +358,7 @@ export function HumanoidPuzzleCanvas({
               <div className="du-metric-tile du-metric-state">
                 <span className="du-metric-label">当前状态</span>
                 <strong className="du-metric-val">
-                  {rigSlots.head.modelId ? '可启动对话' : '待分配主控'}
+                  {headModel ? '可启动对话' : '待分配主控'}
                 </strong>
               </div>
             </div>
@@ -391,7 +392,7 @@ export function HumanoidPuzzleCanvas({
           <div className="du-preset-column">
             <div className="du-preset-heading">
               <h2>选择分工方案</h2>
-              <p>选择一套预设组合快速进入部位微调，或从空白画布自由组装。</p>
+              <p>{presets.length ? '选择一套预设组合快速进入部位微调，或从空白画布自由组装。' : '当前目录没有匹配的预设，可从空白画布开始组装。'}</p>
             </div>
 
             <div className="du-preset-list" role="group" aria-label="分工方案">
@@ -582,7 +583,7 @@ export function HumanoidPuzzleCanvas({
                     <span>速度 {activeAssignment.liveTokPerSec || activeModel.benchTokPerSec} tok/s</span>
                     <span>延迟 {activeAssignment.liveLatencyMs || activeModel.benchLatencyMs} ms</span>
                     <span>
-                      {activeModel.inputPricePer1M === 0 ? '本地运行' : `¥${activeModel.inputPricePer1M}/M`}
+                      {activeModel.capabilities.localCli ? '本地运行' : activeModel.inputPricePer1M ? `¥${activeModel.inputPricePer1M}/M` : '价格未知'}
                     </span>
                   </div>
 
@@ -644,10 +645,10 @@ export function HumanoidPuzzleCanvas({
                   <span className="du-empty-title">
                     {pendingModel
                       ? `点击立即分配 ${pendingModel.name}`
-                      : `请选择 ${activeRoleTitle} 模型`}
+                      : models.length ? `请选择 ${activeRoleTitle} 模型` : '连接模型服务'}
                   </span>
                   <span className="du-empty-sub">
-                    从右侧模型目录拖入此处，或点击打开目录挑选
+                    {models.length ? '从右侧模型目录拖入此处，或点击打开目录挑选' : '在模型设置中连接服务商，同步或添加模型'}
                   </span>
                 </button>
               )}
@@ -717,7 +718,7 @@ export function HumanoidPuzzleCanvas({
                   <button
                     type="button"
                     className="du-btn-primary du-launch-btn"
-                    disabled={!rigSlots.head.modelId}
+                    disabled={!models.some(m => m.id === rigSlots.head.modelId)}
                     onClick={onStartChat}
                   >
                     <span>启动协同对话</span>

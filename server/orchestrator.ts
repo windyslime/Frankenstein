@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isChatModel } from '../src/data/availableModels';
 import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
 import type {
   AgentToolCallItem,
@@ -20,7 +21,6 @@ import type {
 import {
   type ChatMessage,
   type StreamCompletionResult,
-  resolveLocalCliBinary,
   streamModelCompletion,
 } from './adapters';
 import type { FrankensteinDatabase } from './db';
@@ -868,14 +868,14 @@ export class FrankensteinOrchestrator {
         )
         .map((provider) => provider.id),
     );
-    return models.filter((m) => connectedProviders.has(m.providerId));
+    return models.filter(m => connectedProviders.has(m.providerId) && isChatModel(m));
   }
 
   private getSlotModelAndProvider(
     slotId: AnatomicalSlotId,
     fallbackModelId?: string,
   ): { model: ModelConfig; provider: ProviderConfig } {
-    const models = this.db.getModels();
+    const models = this.db.getModels().filter(isChatModel);
     const providers = this.db.getProviders();
     const rigSlots = this.db.getRigSlots();
     const explicitId = rigSlots[slotId]?.modelId;
@@ -1905,6 +1905,7 @@ export class FrankensteinOrchestrator {
     const models = this.db.getModels();
     const coord =
       models.find((m) => m.id === task.coordinatorModelId) ?? models[0];
+    if (!coord) return null;
     const ts = nowTimeStr();
     const beforeTokens = Math.max(
       18000,
@@ -1989,6 +1990,18 @@ export class FrankensteinOrchestrator {
     if (!content) return null;
     const task = this.db.getTask(taskId);
     if (!task) return null;
+
+    if (!this.db.getModels().some(isChatModel)) {
+      task.state = '等你拍板';
+      task.running = false;
+      task.stream.push({
+        id: `m-no-model-${Date.now()}`, seq: task.stream.length + 1, kind: 'agent',
+        timestamp: nowTimeStr(), roleTitle: '系统', executionSource: 'local-engine',
+        content: '暂无对话模型。请在模型设置中连接服务商并同步或添加模型。',
+      });
+      this.persistAndPushTask(task);
+      return task;
+    }
 
     this.activeControllers.get(taskId)?.abort();
     const controller = new AbortController();
@@ -2779,25 +2792,17 @@ export class FrankensteinOrchestrator {
       const verifier = this.getSlotModelAndProvider('legs', exec.model.id);
 
       if (!headRes.usedRealApi && !hadHeadToolCalls && !planningError) {
-        const plannedCmd = extractExplicitUserCommand(content) ?? 'git status -sb';
-        const fallbackReasoning = `检查本地目录 ${wsInfo.label}（分支 ${wsInfo.branch}），共扫描到 ${wsInfo.topFiles.length} 个核心文件与 ${wsInfo.changedFilesCount} 处变更。将安排 ${exec.model.name} 执行「${plannedCmd}」，并由 ${reviewer.model.name} 在盲审视图下核对结果。`;
-        const fallbackText = `已读取本地工作区 **${wsInfo.label}**（\`${wsInfo.branch}\` 分支，检测到 ${wsInfo.changedFilesCount} 处工作区变更/文件）。\n\n本轮分工安排：\n1. **${task.mode === 'frankenstein' ? '主执行' : '写内容'}（${exec.model.name}）**：核对目标文件并按权限策略运行 \`${plannedCmd}\`。\n2. **${task.mode === 'frankenstein' ? '代码审查' : '核对事实'}（${reviewer.model.name}）**：启用盲审，仅对照验收要求、真实代码改动与终端输出排查风险。\n3. **${task.mode === 'frankenstein' ? '跑测试' : '验结果'}（${verifier.model.name}）**：汇总退出码与结论。${headRes.error ? `\n\n（注：直连 ${head.provider.name} 返回 ${headRes.error}，已切换本地工作区引擎继续推进）` : ''}`;
-        await this.streamTextChunks(
-          task,
-          headItemId,
-          fallbackReasoning,
-          fallbackText,
-          signal,
-        );
-        if (signal.aborted) return this.db.getTask(taskId);
+        headItem.content = `主控未返回模型回复。本地引擎已读取工作区 ${wsInfo.label}。`;
+        headItem.reasoningText = '';
         headItem.executionSource = 'local-engine';
-        headItem.tokens = 240;
-        headItem.latencyMs = wsElapsed + 120;
+        headItem.tokens = 0;
+        headItem.latencyMs = wsElapsed;
       } else {
         headItem.executionSource = headRes.source;
         headItem.tokens = headTotalTokens || headRes.tokens;
         headItem.latencyMs = headTotalLatency || headRes.latencyMs;
       }
+      if (headItem.executionSource === 'local-engine') headItem.modelName = undefined;
       headItem.streaming = false;
       this.bumpRoleTokens(task, 'head', headItem.tokens ?? 0);
 
@@ -3230,15 +3235,14 @@ export class FrankensteinOrchestrator {
         const previewLines = cmdRes.lines.slice(0, 6).join('\n');
         const execFallback =
           out.status !== 'blocked'
-            ? `已在本地目录 **${wsInfo.label}** 实际运行 \`${offlineCmd}\`（退出码 **${cmdRes.exitCode}**，耗时 ${cmdRes.durationMs}ms）。\n\n终端摘要：\n\`\`\`\n${previewLines}\n\`\`\`\n完整日志与代码改动已同步到右侧「改动」面板，现交给 **${reviewer.model.name}** 进行盲审。`
+            ? `已在本地目录 **${wsInfo.label}** 实际运行 \`${offlineCmd}\`（退出码 **${cmdRes.exitCode}**，耗时 ${cmdRes.durationMs}ms）。\n\n终端摘要：\n\`\`\`\n${previewLines}\n\`\`\`\n完整日志见「任务详情」。`
             : `命令 \`${offlineCmd}\` 已被权限引擎拦截（${out.detail}），未对本地文件系统产生改动。已记录到执行记录。`;
         await this.streamTextChunks(task, execResult.itemId, '', execFallback, signal);
         if (signal.aborted) return this.db.getTask(taskId);
-        execItem.executionSource = resolveLocalCliBinary(exec.provider.baseUrl)
-          ? 'local-cli'
-          : 'local-engine';
-        execItem.tokens = 380;
-        execItem.latencyMs = cmdRes.durationMs + 90;
+        execItem.executionSource = 'local-engine';
+        execItem.modelName = undefined;
+        execItem.tokens = 0;
+        execItem.latencyMs = cmdRes.durationMs;
         execItem.streaming = false;
         this.persistAndPushTask(task);
       }
@@ -3828,22 +3832,14 @@ export class FrankensteinOrchestrator {
 
         if (!reviewRes.usedRealApi) {
           const statusSummary = execResult.anyBlocked
-            ? `部分操作未获批准运行（${execResult.lastBlockedReason}），当前无新增越权风险。`
-            : cmdResult.exitCode === 0
-              ? `盲审核对通过：\`${cmdResult.command}\` 退出码 0，工作区当前共 ${postWs.changedFilesCount} 处变更/文件，未发现阻断性异常。`
-              : `盲审发现问题：\`${cmdResult.command}\` 返回非零退出码 ${cmdResult.exitCode}，请先查看右侧「改动」面板中的错误日志再继续。`;
-          await this.streamTextChunks(
-            task,
-            reviewItemId,
-            isBlindReview
-              ? '已屏蔽主控与主执行的前序推理，仅比对工作区真实差异与命令退出码。'
-              : '',
-            statusSummary,
-            signal,
-          );
+            ? '操作被拦截，未获得模型审查结果。'
+            : `本地命令退出码为 ${cmdResult.exitCode}。未获得模型审查结果。`;
+          reviewItem.content = statusSummary;
+          reviewItem.reasoningText = '';
           reviewItem.executionSource = 'local-engine';
-          reviewItem.tokens = 210;
-          reviewItem.latencyMs = 95;
+          reviewItem.modelName = undefined;
+          reviewItem.tokens = 0;
+          reviewItem.latencyMs = reviewRes.latencyMs;
           reviewVerdict.cleanText = statusSummary;
         } else {
           anyRealApiUsed = true;
@@ -4004,7 +4000,7 @@ export class FrankensteinOrchestrator {
             timestamp: nowTimeStr(),
             slotId: 'head',
             roleTitle: '综合结论',
-            modelName: headModelUsed.name,
+            modelName: headRes.usedRealApi ? headModelUsed.name : undefined,
             verdict: {
               reviewFindings: {
                 blockers: evalResult.reviewVerdict.blockers.length,
@@ -4014,7 +4010,9 @@ export class FrankensteinOrchestrator {
               exitCode: task.terminalOutput.exitCode,
               passedCases: passedOverall ? task.brief.acceptanceCriteria.length : 0,
               totalCases: Math.max(1, task.brief.acceptanceCriteria.length),
-              recommendation: passedOverall
+              recommendation: !evalResult.reviewUsedRealApi
+                ? '未获得模型审查结果，请核对改动和终端日志。'
+                : passedOverall
                 ? `已完成 ${turnDiffs.length} 个文件的创建/修改并通过独立验证与盲审，可直接验收运行。`
                 : `已完成 ${turnDiffs.length} 个文件的修改，但仍有待确认项：${evalResult.reviewVerdict.blockers.join('；') || '请检查右侧改动与终端日志'}。`,
               merged: true,
@@ -4032,11 +4030,13 @@ export class FrankensteinOrchestrator {
       const finalEvent = {
         seq: task.ledger.length + 1,
         time: nowTimeStr(),
-        actor: `${headModelUsed.name} / ${execResult.usedModel.name}`,
-        model: execResult.usedModel.name,
+        actor: [headRes.usedRealApi && headModelUsed.name, execResult.usedRealApi && execResult.usedModel.name].filter(Boolean).join(' / ') || '本地引擎',
+        model: execResult.usedRealApi ? execResult.usedModel.name : '-',
         type: 'tool' as const,
         detail: execResult.anyBlocked
           ? `第 ${nextTurn} 轮结束：权限策略拦截（${execResult.lastBlockedReason}）`
+          : !evalResult.reviewUsedRealApi
+            ? `第 ${nextTurn} 轮结束，命令退出码 ${task.terminalOutput.exitCode}，未获得模型审查结果`
           : turnDiffs.length > 0
             ? `第 ${nextTurn} 轮完成：改动 ${turnDiffs.length} 个文件，运行校验退出码 ${task.terminalOutput.exitCode}，完成独立验证与盲审`
             : `第 ${nextTurn} 轮完成：运行「${task.terminalOutput.command}」（退出码 ${task.terminalOutput.exitCode}）并完成盲审`,

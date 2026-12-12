@@ -1,4 +1,4 @@
-import { AnatomicalSlotId, AnatomicalSlotMeta, RigPreset, RigSlotAssignment } from '../types/domain';
+import { AnatomicalSlotId, AnatomicalSlotMeta, ModelConfig, RigPreset, RigSlotAssignment } from '../types/domain';
 
 export const ANATOMICAL_SLOTS: AnatomicalSlotMeta[] = [
   {
@@ -146,16 +146,16 @@ export function buildAssignmentsFromPreset(preset: RigPreset): Record<Anatomical
       backupModelId: cfg.backupModelId,
       locked: cfg.locked,
       runtimeStatus: slot.id === 'head' || slot.id === 'right_arm' ? 'standby' : 'idle',
-      liveTokPerSec: slot.id === 'head' ? 74 : slot.id === 'right_arm' ? 96 : 0,
-      liveLatencyMs: slot.id === 'head' ? 280 : slot.id === 'right_arm' ? 245 : 0,
-      usedContextTokens: slot.id === 'head' ? 18400 : slot.id === 'right_arm' ? 24600 : 8200,
+      liveTokPerSec: 0,
+      liveLatencyMs: 0,
+      usedContextTokens: 0,
     };
   }
   return result;
 }
 
 export function createEmptyRig(): Record<AnatomicalSlotId, RigSlotAssignment> {
-  const slots = buildAssignmentsFromPreset(RIG_PRESETS[0]);
+  const slots = {} as Record<AnatomicalSlotId, RigSlotAssignment>;
   for (const { id } of ANATOMICAL_SLOTS) {
     slots[id] = {
       slotId: id,
@@ -171,13 +171,20 @@ export function createEmptyRig(): Record<AnatomicalSlotId, RigSlotAssignment> {
   return slots;
 }
 
-export function isStockRig(presetId: string, slots: Record<AnatomicalSlotId, RigSlotAssignment>): boolean {
-  const stock = RIG_PRESETS[0];
-  return presetId === stock.id && ANATOMICAL_SLOTS.every(({ id }) => {
-    const saved = slots[id];
-    const initial = stock.assignments[id];
-    return saved?.modelId === initial.modelId &&
-      saved?.backupModelId === initial.backupModelId &&
-      saved?.locked === initial.locked;
+// A preset is selectable only if every primary assignment resolves to
+// the user's catalog. Never install a placeholder or choose an unrelated model.
+export function availablePresets(models: ModelConfig[]): RigPreset[] {
+  const resolve = (id: string | null) => id && models.find(m =>
+    m.id === id || m.modelId.toLowerCase().replaceAll('.', '-') === id,
+  )?.id || null;
+  return RIG_PRESETS.flatMap(preset => {
+    const assignments = { ...preset.assignments };
+    for (const { id } of ANATOMICAL_SLOTS) {
+      const slot = assignments[id];
+      const modelId = resolve(slot.modelId);
+      if (!modelId) return [];
+      assignments[id] = { ...slot, modelId, backupModelId: resolve(slot.backupModelId) };
+    }
+    return [{ ...preset, assignments }];
   });
 }

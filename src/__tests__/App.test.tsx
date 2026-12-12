@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../App';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
-import { INITIAL_MODELS, INITIAL_PROVIDERS } from '../data/initialProviders';
-import { INITIAL_TASKS } from '../data/initialTasks';
+import { INITIAL_MODELS } from './models';
+import { INITIAL_PROVIDERS } from '../data/initialProviders';
+import { INITIAL_TASKS } from './initialTasks';
 import { useAppStore } from '../store/useAppStore';
 
 describe('Frankenstein Desktop App', () => {
@@ -16,7 +17,7 @@ describe('Frankenstein Desktop App', () => {
       mode: 'frankenstein',
       theme: 'light',
       onboardingCompleted: true,
-      providers: INITIAL_PROVIDERS,
+      providers: INITIAL_PROVIDERS.map(p => ({ ...p, status: 'connected', hasSecret: true })),
       models: INITIAL_MODELS,
       activePresetId: RIG_PRESETS[0].id,
       rigSlots: buildAssignmentsFromPreset(RIG_PRESETS[0]),
@@ -48,6 +49,42 @@ describe('Frankenstein Desktop App', () => {
 
     await user.click(screen.getByRole('button', { name: '新手引导' }));
     expect(screen.getByRole('heading', { name: '欢迎使用弗兰肯斯坦' })).toBeInTheDocument();
+  });
+
+  it('scopes the studio palette to the entire rig shell and restores the preferred theme', async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ activeNav: 'providers', theme: 'dark' });
+    render(<App />);
+    const shell = screen.getByRole('navigation').closest('.app-shell');
+    expect(shell).not.toHaveAttribute('data-studio');
+    await user.click(screen.getByRole('button', { name: '分工' }));
+    expect(shell).toHaveAttribute('data-studio', 'rig');
+    await user.click(screen.getByRole('button', { name: '新手引导' }));
+    expect(shell).not.toHaveAttribute('data-studio');
+    await user.click(screen.getByRole('button', { name: '暂时跳过' }));
+    expect(shell).toHaveAttribute('data-studio', 'rig');
+    await user.click(screen.getByRole('button', { name: '模型' }));
+    expect(shell).not.toHaveAttribute('data-studio');
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
+  });
+
+  it('handles empty sessions, catalog and replay with no fake models or pending approvals', async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ ...useAppStore.getInitialState(), onboardingCompleted: true });
+    render(<App />);
+    expect(screen.getByRole('button', { name: '前往模型设置' })).toBeVisible();
+    expect(screen.queryByText(/Claude Opus|GPT-5.2/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: '回放' }));
+    expect(screen.getByText('暂无回放记录')).toBeVisible();
+    expect(screen.queryByText(/40 个真实/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: '会话' }));
+    expect(screen.getByRole('heading', { name: '还没有会话' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '新建会话' }));
+    await user.type(screen.getByLabelText('新会话标题'), '第一条任务');
+    await user.click(screen.getByRole('button', { name: '新建' }));
+    expect(screen.getByRole('heading', { name: '第一条任务' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(useAppStore.getState().tasks[0].coordinatorModelId).toBe('');
   });
 
   it('renders Rig Studio homepage with 8 humanoid puzzle slots and real official brand SVGs', () => {
@@ -120,7 +157,7 @@ describe('Frankenstein Desktop App', () => {
     expect(useAppStore.getState().activePermissionTier).toBe('turbo');
   });
 
-  it('implements next-turn coordinator model switch and history compression in Workbench', async () => {
+  it('keeps pending coordinator selection, history and drafts intact offline', async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -139,17 +176,16 @@ describe('Frankenstein Desktop App', () => {
     expect(screen.queryByText('下轮生效')).not.toBeInTheDocument();
     await user.selectOptions(select, 'minimax-m4');
 
-    // Send next user message -> switch takes effect
+    // An offline client must not invent model replies or compression results.
+    const before = useAppStore.getState().tasks;
     const textarea = screen.getByLabelText('输入任务或回复');
     await user.type(textarea, '补充并发超时边界测试');
-    await user.click(screen.getByRole('button', { name: /发送/ }));
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    await user.keyboard('{Control>}{Enter}{/Control}');
+    expect(textarea).toHaveValue('补充并发超时边界测试');
+    expect(screen.getByRole('button', { name: /压缩上下文/ })).toBeDisabled();
+    expect(useAppStore.getState().tasks).toBe(before);
 
-    expect(
-      screen.getByText('主控模型已从 Claude Opus 4.6 换成 MiniMax-M4'),
-    ).toBeInTheDocument();
-
-    // Trigger compression and inspect summary
-    await user.click(screen.getByRole('button', { name: /压缩上下文/ }));
     const banners = screen.getAllByTestId('compression-banner');
     expect(banners.length).toBeGreaterThanOrEqual(1);
     const viewButtons = screen.getAllByRole('button', { name: /查看摘要/ });

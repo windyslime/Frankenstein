@@ -1,8 +1,9 @@
 import { ChevronDown, GripVertical, Plus, Search, X } from 'lucide-react';
 import { DragEvent, type Ref, useEffect, useMemo, useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
+import { providerReady } from '../../data/availableModels';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { useAppStore } from '../../store/useAppStore';
+import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { ModelConfig } from '../../types/domain';
 
 type CapabilityFilter = 'all' | 'toolCalls' | 'reasoning' | 'localCli';
@@ -13,8 +14,9 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
   searchRef: Ref<HTMLInputElement>;
 }) {
   const mode = useAppStore((s) => s.mode);
-  const models = useAppStore((s) => s.models);
-  const providers = useAppStore((s) => s.providers);
+  const models = useAvailableModels();
+  const setActiveNav = useAppStore(s => s.setActiveNav);
+  const providers = useAppStore(s => s.providers).filter(providerReady);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const selectedCandidateModelId = useAppStore((s) => s.selectedCandidateModelId);
   const setSelectedCandidateModelId = useAppStore((s) => s.setSelectedCandidateModelId);
@@ -26,7 +28,8 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
   const [filter, setFilter] = useState<CapabilityFilter>('all');
   const [modalOpen, setModalOpen] = useState(false);
 
-  const [newProviderId, setNewProviderId] = useState(providers[0]?.id ?? 'minimax');
+  const [providerId, setNewProviderId] = useState('');
+  const provider = providers.find(p => p.id === providerId) ?? providers[0];
   const [newName, setNewName] = useState('');
   const [newModelId, setNewModelId] = useState('');
   const [newEffectiveCtx, setNewEffectiveCtx] = useState('96000');
@@ -96,17 +99,17 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
 
   const handleQuickCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newModelId.trim()) return;
+    if (!provider || !newName.trim() || !newModelId.trim()) return;
     const eff = Math.max(8000, Number(newEffectiveCtx) || 64000);
     const created = addModel({
-      providerId: newProviderId,
+      providerId: provider.id,
       name: newName.trim(),
       modelId: newModelId.trim(),
       maxContextTokens: eff * 2,
       effectiveContextTokens: eff,
       toolCalls: true,
       reasoning: true,
-      localCli: newProviderId === 'local-cli',
+      localCli: provider.protocol === 'local-cli',
     });
     if (selectedSlotId) {
       assignModelToSlot(selectedSlotId, created.id);
@@ -120,7 +123,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
     <aside id="rig-model-catalog" aria-label="可用模型栏" className="model-catalog" hidden={!open}>
       <div className="catalog-title">
         <h2>可用模型 <span className="tabular-nums">{groupedModels.total}</span></h2>
-        <button type="button" onClick={() => setModalOpen(true)} className="chrome-button" aria-label="添加可用模型">
+        <button type="button" onClick={() => providers.length ? setModalOpen(true) : setActiveNav('providers')} className="chrome-button" aria-label="添加可用模型">
           <Plus size={15} aria-hidden="true" /> 添加
         </button>
       </div>
@@ -150,7 +153,13 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
       </div>
 
       <div className="catalog-list">
-        {groupedModels.total === 0 && <p className="catalog-empty" role="status">没有符合条件的模型</p>}
+        {!models.length ? (
+          <div className="catalog-empty" role="status">
+            <p>暂无可用模型</p>
+            <p>连接服务商后，同步目录或手动添加对话模型。</p>
+            <button type="button" className="chrome-button" onClick={() => setActiveNav('providers')}>前往模型设置</button>
+          </div>
+        ) : groupedModels.total === 0 && <p className="catalog-empty" role="status">没有符合条件的模型</p>}
         {groupedModels.groups.map((group) => (
           <section key={group.providerId} className="catalog-group" aria-label={group.providerName}>
             <h3>
@@ -167,7 +176,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
               const metadata = [
                 `${Math.round(model.effectiveContextTokens / 1000)}K`,
                 caps,
-                model.inputPricePer1M === 0 ? '本地' : `¥${model.inputPricePer1M}/M`,
+                model.capabilities.localCli ? '本地' : model.inputPricePer1M ? `¥${model.inputPricePer1M}/M` : '',
               ].filter(Boolean).join('　');
               return (
                 <button
@@ -232,7 +241,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                 <div className="relative">
                   <select
                     id="qa-provider"
-                    value={newProviderId}
+                    value={provider?.id ?? ''}
                     onChange={(e) => setNewProviderId(e.target.value)}
                     className="select-clean w-full cursor-pointer rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 pr-7 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                   >

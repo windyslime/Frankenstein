@@ -1,4 +1,5 @@
 #!/usr/bin/env tsx
+import { isChatModel } from '../src/data/availableModels';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -182,7 +183,13 @@ async function main() {
     const wsInfo = inspectWorkspace(targetWs);
     const rigSlots = db.getRigSlots();
     const models = db.getModels();
-    const headModelId = rigSlots.head.modelId ?? models[0]?.id ?? 'claude-opus-4-6';
+    const chatModels = models.filter(isChatModel);
+    const headModelId = chatModels.find(m => m.id === rigSlots.head.modelId)?.id ?? chatModels[0]?.id;
+    if (!headModelId) {
+      console.error('暂无对话模型，请先在模型设置中同步或添加模型。');
+      process.exitCode = 1;
+      return;
+    }
     const taskId = `task-cli-${Date.now()}`;
     const newTask: TaskRecord = {
       id: taskId,

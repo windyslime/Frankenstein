@@ -365,7 +365,11 @@ export function ProvidersPage() {
                 </button>
               </div>
 
-              <div className="overflow-x-auto">
+              {!providerModels.length ? (
+                <p className="text-xs text-[var(--text-muted)]">
+                  {activeProvider.protocol === 'local-cli' ? '测试连接后，添加本地模型。' : '尚未配置模型。设置密钥后，点击「同步模型」或手动添加。'}
+                </p>
+              ) : <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
@@ -451,7 +455,7 @@ export function ProvidersPage() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </div>}
             </section>
 
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

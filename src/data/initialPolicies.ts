@@ -1,4 +1,4 @@
-import { BenchmarkRow, PermissionTierId, PolicyRuleItem } from '../types/domain';
+import { PermissionTierId, PolicyRuleItem } from '../types/domain';
 
 export interface PermissionTierMeta {
   id: PermissionTierId;
@@ -97,56 +97,5 @@ export const INITIAL_POLICY_RULES: PolicyRuleItem[] = [
     sensitive: true,
     action: 'ask',
     patterns: ['browser:*', 'desktop:Numbers.app', 'desktop:Finder'],
-  },
-];
-
-export const INITIAL_BENCHMARKS: BenchmarkRow[] = [
-  {
-    id: 'b-single',
-    strategy: '单模型直接做',
-    passRatePct: 62.5,
-    firstPassPct: 45.0,
-    avgReworkRounds: 2.6,
-    reviewPrecisionPct: 0,
-    reviewRecallPct: 0,
-    policyApprovalPct: 71.0,
-    avgDurationSec: 54,
-    avgCostCny: 0.14,
-  },
-  {
-    id: 'b-dual-exec',
-    strategy: '双模型并行写（Worktree 隔离）',
-    passRatePct: 75.0,
-    firstPassPct: 57.5,
-    avgReworkRounds: 1.9,
-    reviewPrecisionPct: 68.0,
-    reviewRecallPct: 61.5,
-    policyApprovalPct: 78.5,
-    avgDurationSec: 49,
-    avgCostCny: 0.25,
-  },
-  {
-    id: 'b-clean-review',
-    strategy: '加上盲审代码审查',
-    passRatePct: 85.0,
-    firstPassPct: 72.5,
-    avgReworkRounds: 1.4,
-    reviewPrecisionPct: 86.4,
-    reviewRecallPct: 79.2,
-    policyApprovalPct: 84.0,
-    avgDurationSec: 63,
-    avgCostCny: 0.31,
-  },
-  {
-    id: 'b-full-frankenstein',
-    strategy: '完整多角色分工（追问 + 监督 + 盲审 + 跑测试）',
-    passRatePct: 95.0,
-    firstPassPct: 87.5,
-    avgReworkRounds: 1.1,
-    reviewPrecisionPct: 92.8,
-    reviewRecallPct: 90.4,
-    policyApprovalPct: 93.2,
-    avgDurationSec: 71,
-    avgCostCny: 0.42,
   },
 ];

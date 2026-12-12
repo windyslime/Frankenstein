@@ -63,10 +63,15 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
         {connectedProvider ? (
           <>
             <div className="onboarding-intro">
-              <h1 id="onboarding-title" ref={heading} tabIndex={-1}>模型已连接</h1>
-              <p>{connectedProvider} 连接测试通过，API Key 已保存。</p>
+              <h1 id="onboarding-title" ref={heading} tabIndex={-1}>服务商已连接</h1>
+              <p>{connectedProvider} 连接测试通过，API Key 已保存。请在模型设置中同步目录或手动添加模型。</p>
             </div>
             <div className="onboarding-destinations">
+              <button type="button" onClick={() => onFinish('providers')}>
+                <Plug size={21} strokeWidth={1.65} aria-hidden="true" />
+                <span><strong>打开模型设置</strong><small>同步服务商目录，或添加可用的对话模型。</small></span>
+                <ArrowRight size={16} aria-hidden="true" />
+              </button>
               <button type="button" onClick={() => onFinish('rig')}>
                 <Network size={21} strokeWidth={1.65} aria-hidden="true" />
                 <span><strong>打开分工</strong><small>把已接入的模型分配给主控或其他角色。</small></span>

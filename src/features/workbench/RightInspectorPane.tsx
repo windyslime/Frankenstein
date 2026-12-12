@@ -19,6 +19,7 @@ const CONTEXT_FIELD_LABELS: {
 ];
 
 export function RightInspectorPane({ task }: RightInspectorPaneProps) {
+  const models = useAppStore(s => s.models);
   const inspectorTab = useAppStore((s) => s.inspectorTab);
   const setInspectorTab = useAppStore((s) => s.setInspectorTab);
   const selectedDiffFileIdx = useAppStore((s) => s.selectedDiffFileIdx);
@@ -391,7 +392,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                         )}
                       </div>
                       <div className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                        {rp.modelName}
+                        {rp.usedTokens || models.some(m => m.name === rp.modelName) ? rp.modelName : '未分配'}
                       </div>
                     </div>
 

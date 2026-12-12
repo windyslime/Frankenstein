@@ -7,12 +7,12 @@ import { PermissionsPage } from './features/permissions/PermissionsPage';
 import { ProvidersPage } from './features/providers/ProvidersPage';
 import { RigStudioPage } from './features/rig-studio/RigStudioPage';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
+import { transitionStudio } from './services/studioTransition';
 import { useAppStore } from './store/useAppStore';
 import type { NavSection } from './types/domain';
 
 export function App() {
   const activeNav = useAppStore((s) => s.activeNav);
-  const setActiveNav = useAppStore((s) => s.setActiveNav);
   const onboardingCompleted = useAppStore((s) => s.onboardingCompleted);
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
   const [guideRequested, setGuideRequested] = useState(false);
@@ -28,15 +28,24 @@ export function App() {
     void hydrateFromBackend();
   }, [hydrateFromBackend]);
 
+  const openGuide = () => {
+    if (activeNav === 'rig') transitionStudio(() => setGuideRequested(true));
+    else setGuideRequested(true);
+  };
+
   const finishOnboarding = (destination?: NavSection) => {
-    if (destination) setActiveNav(destination);
-    completeOnboarding();
-    setGuideRequested(false);
+    const finish = () => {
+      if (destination) useAppStore.setState({ activeNav: destination });
+      completeOnboarding();
+      setGuideRequested(false);
+    };
+    if ((destination ?? activeNav) === 'rig') transitionStudio(finish);
+    else finish();
   };
 
   return (
-    <div className="app-shell">
-      <DesktopTitlebar isOnboarding={isOnboarding} onOpenGuide={() => setGuideRequested(true)} />
+    <div className="app-shell" data-studio={!isOnboarding && activeNav === 'rig' ? 'rig' : undefined}>
+      <DesktopTitlebar isOnboarding={isOnboarding} onOpenGuide={openGuide} />
       <div className="app-body">
         {isOnboarding ? <OnboardingPage onFinish={finishOnboarding} /> : activeNav === 'workbench' ? <WorkbenchPage /> : (
           <>
