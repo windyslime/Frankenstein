@@ -1,0 +1,142 @@
+import * as THREE from 'three';
+import type { CameraShotId } from '../silhouetteMotion';
+import { jointNames, type Joint, type ModelRig } from './modelRig';
+import { copyPose, PoseBlender, type ClipData } from './pose';
+
+type Direction = [number, number, number];
+type Gesture = [upperArm: Direction, forearm: Direction, fingers: Direction];
+interface Action {
+  spine: Direction;
+  head: Direction;
+  right?: Gesture;
+  left?: Gesture;
+  stride?: boolean;
+}
+
+// Directions are relative to the chest. The sign of X is mirrored for the right arm.
+// The hand follows the elbow, so a sleeve stays attached even on a reversed switch.
+const reach: Gesture = [[.42, -.13, .9], [.36, .31, .88], [.42, .33, .82]];
+const open: Gesture = [[.57, -.8, -.18], [.68, -.72, .12], [.6, -.8, .1]];
+const cup: Gesture = [[.16, -.76, .63], [-.5, .63, .59], [-.34, .94, .08]];
+const ACTIONS: Record<CameraShotId, Action> = {
+  hub: { spine: [0, 0, 0], head: [0, 0, 0] },
+  presets: {
+    spine: [8, -12, -5], head: [-6, 7, 3],
+    right: [[.38, .04, .92], [.2, .24, .95], [.35, .18, .92]], left: open,
+  },
+  head: {
+    spine: [2, -3, 0], head: [5, -7, 5],
+    right: [[.17, -.66, .73], [-.32, .9, .29], [-.23, .92, -.32]],
+  },
+  eyes: {
+    spine: [0, -8, 0], head: [2, -7, 1],
+    right: [[.06, -.87, .49], [-.48, .83, .29], [-.31, .92, -.2]],
+  },
+  throat: {
+    spine: [3, 8, -2], head: [-6, 9, -5],
+    left: [[.16, -.82, .54], [-.39, .78, .44], [-.27, .94, -.25]],
+  },
+  chest: { spine: [2, 0, 0], head: [10, 4, -2], right: cup, left: cup },
+  right_arm: { spine: [2, -9, -3], head: [-2, -14, 2], right: reach, left: open },
+  left_arm: { spine: [2, 9, 3], head: [-2, 14, -2], left: reach, right: open },
+  torso: {
+    spine: [-3, 5, 0], head: [1, 8, -3],
+    right: [[.09, -.72, .69], [-.84, .35, .41], [-.84, .4, -.34]],
+    left: [[.07, -.84, .54], [-.9, .05, .43], [-.95, .24, -.17]],
+  },
+  legs: {
+    spine: [12, 10, -4], head: [-10, -4, 3], stride: true,
+    right: [[.32, -.72, -.61], [.15, -.97, -.22], [.06, -.94, -.33]],
+    left: [[.24, -.83, .51], [-.24, .55, .8], [-.18, .62, .78]],
+  },
+};
+
+const rotation = ([x, y, z]: Direction) => new THREE.Quaternion().setFromEuler(
+  new THREE.Euler(THREE.MathUtils.degToRad(x), THREE.MathUtils.degToRad(y), THREE.MathUtils.degToRad(z)),
+);
+
+function actionClip(id: CameraShotId, rig: ModelRig): ClipData {
+  const { spine, head, right, left, stride } = ACTIONS[id];
+  const angles: Partial<Record<Joint, THREE.Quaternion>> = { spine: rotation(spine), head: rotation(head) };
+  for (const side of ['R', 'L'] as const) {
+    const gesture = side === 'R' ? right : left;
+    if (!gesture) continue;
+    const sign = side === 'R' ? -1 : 1;
+    const arm = rig[`upperarm_${side}`];
+    const elbow = rig[`forearm_${side}`];
+    const wrist = rig[`hand_${side}`];
+    const upper = elbow.getWorldPosition(new THREE.Vector3()).sub(arm.getWorldPosition(new THREE.Vector3())).normalize();
+    const lower = wrist.getWorldPosition(new THREE.Vector3()).sub(elbow.getWorldPosition(new THREE.Vector3())).normalize();
+    const parent = new THREE.Quaternion();
+    function aim(bind: THREE.Vector3, [x, y, z]: Direction) {
+      const target = new THREE.Vector3(sign * x, y, z).normalize().applyQuaternion(parent.clone().invert());
+      const local = new THREE.Quaternion().setFromUnitVectors(bind, target);
+      parent.multiply(local);
+      return local;
+    }
+    angles[`upperarm_${side}`] = aim(upper, gesture[0]);
+    angles[`forearm_${side}`] = aim(lower, gesture[1]);
+    angles[`hand_${side}`] = aim(lower, gesture[2]);
+  }
+  if (stride) {
+    angles.hips = rotation([0, 8, 0]);
+    angles.thigh_R = rotation([-44, 0, -2]);
+    angles.shin_R = rotation([30, 0, 0]);
+    angles.foot_R = rotation([6, 0, 0]);
+    angles.thigh_L = rotation([21, 0, 2]);
+    angles.shin_L = rotation([9, 0, 0]);
+    angles.foot_L = rotation([7, 0, 0]);
+  }
+  // Blend in the same coordinate system even when the character changes mid-gesture.
+  const rotations = new Float32Array(jointNames.length * 4);
+  jointNames.forEach((name, i) => {
+    (angles[name] ?? new THREE.Quaternion()).toArray(rotations, i * 4);
+  });
+  return {
+    name: id, bones: jointNames.length, rotations, hips: new Float32Array([0, stride ? -.043 : 0, 0]),
+    frames: 1, fps: 0, duration: 0, loop: false,
+  };
+}
+
+export class ModelMotion {
+  private readonly blender = new PoseBlender(jointNames.length, jointNames);
+  private readonly clips = new Map<CameraShotId, ClipData>();
+  private readonly baseY: number;
+  private readonly bindings;
+  private readonly delta = new THREE.Quaternion();
+
+  constructor(private readonly rig: ModelRig) {
+    this.baseY = rig.hips.position.y;
+    this.bindings = jointNames.map((name) => {
+      const bone = rig[name];
+      const basis = bone.getWorldQuaternion(new THREE.Quaternion());
+      const local = bone.quaternion.clone().multiply(basis.clone().invert());
+      return { bone, basis, local };
+    });
+    for (const id of Object.keys(ACTIONS) as CameraShotId[]) this.clips.set(id, actionClip(id, rig));
+  }
+
+  play(shot: CameraShotId, immediate: boolean, previous?: ModelMotion) {
+    if (this.blender.clipName === shot && !immediate) return;
+    if (previous) copyPose(previous.blender.pose, this.blender.pose);
+    const remaining = previous ? Math.max(.12, .46 - previous.blender.clipTime) : .46;
+    this.blender.play(this.clips.get(shot)!, { blend: immediate ? 0 : remaining });
+  }
+
+  update(dt: number) {
+    const pose = this.blender.update(dt);
+    // Apply each joint in its native bind axes. Mixamo and runtime rigs differ here.
+    this.bindings.forEach(({ bone, basis, local }, i) => {
+      this.delta.fromArray(pose.rotations, i * 4);
+      bone.quaternion.copy(local).multiply(this.delta).multiply(basis);
+    });
+    if (this.rig.sleeves) {
+      for (const side of ['R', 'L'] as const) {
+        this.rig.sleeves[side].quaternion.multiplyQuaternions(
+          this.rig[`upperarm_${side}`].quaternion, this.rig[`forearm_${side}`].quaternion,
+        ).invert();
+      }
+    }
+    this.rig.hips.position.y = this.baseY + pose.hips[1];
+  }
+}
