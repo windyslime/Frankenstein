@@ -29,8 +29,17 @@
   flex-direction: column;
   overflow: hidden;
   color: var(--text-primary);
-  background:
-    radial-gradient(ellipse 74% 64% at 48% 46%, var(--bg-canvas) 0%, var(--bg-panel) 100%);
+  background: radial-gradient(ellipse 60% 75% at 44% 54%, #463421, #111014);
+}
+
+/* Labels outside the control surfaces sit directly over the dark stage. */
+.du-stage .du-hud-stage-name,
+.du-stage .du-preset-heading h2 { color: #fff1cd; }
+.du-stage .du-hud-kicker,
+.du-stage .du-preset-heading p,
+.du-stage .du-stage-hint {
+  color: #eadab8;
+  text-shadow: 0 1px 4px #170e06;
 }
 
 [data-theme="dark"] .rig-viewport.du-stage {
@@ -85,6 +94,7 @@
   height: var(--figure-height);
   max-width: var(--figure-width);
   object-fit: contain;
+  filter: brightness(.18) sepia(1) saturate(2) drop-shadow(0 0 3px #ffd272);
   transform: translate(-50%, -50%) scaleX(var(--figure-flip));
 }
 
@@ -967,6 +977,7 @@
    3-Layer Kinetic Aperture + Directional Sweep Transition
    ========================================================= */
 .du-wipe-overlay {
+  --du-accent: #ffda84;
   position: absolute;
   inset: 0;
   z-index: 2;
@@ -974,7 +985,13 @@
   place-items: center;
   pointer-events: none;
   overflow: hidden;
-  opacity: .19;
+  opacity: .5;
+}
+.du-wipe-diamond { display: none; }
+@keyframes du-wipe-expand {
+  0% { transform: scale(.22); opacity: 0; }
+  30% { opacity: .95; }
+  100% { transform: scale(2.4); opacity: 0; }
 }
 
 .du-wipe-overlay svg { width: 100%; height: 100%; }
@@ -1023,7 +1040,7 @@
   transform-origin: 400px 260px;
   stroke: var(--du-accent, var(--accent-active));
   fill: none;
-  animation: du-wipe-expand 500ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: du-wipe-expand 450ms cubic-bezier(.35, .05, .25, 1) both;
 }
 .du-wipe-ring-1 { stroke-width: 14; stroke-opacity: 0.18; }
 .du-wipe-ring-2 { stroke-width: 1.8; stroke-opacity: 0.48; stroke-dasharray: 24 12; animation-delay: 35ms; }

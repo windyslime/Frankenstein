@@ -109,6 +109,11 @@ export class ModelMotion {
   private readonly offset = new THREE.Quaternion();
   private readonly strength = [0, 0];
   private action = ACTIONS.hub;
+  private turn = 0;
+  private startTurn = 0;
+  private follow = 0;
+  private startFollow = 0;
+  private age = 0;
 
   constructor(private readonly rig: ModelRig) {
     this.baseY = rig.hips.position.y;
@@ -116,9 +121,9 @@ export class ModelMotion {
       const bone = rig[name];
       const basis = bone.getWorldQuaternion(new THREE.Quaternion());
       const local = bone.quaternion.clone().multiply(basis.clone().invert());
-      const side = name === 'hand_R' || name === 'forearm_R' ? 0
-        : name === 'hand_L' || name === 'forearm_L' ? 1 : null;
-      return { bone, basis, local, side, wrist: name.startsWith('hand_') };
+      const side = name.startsWith('hand_') || name.startsWith('forearm_') || name.startsWith('upperarm_')
+        ? (name.endsWith('_R') ? 0 : 1) : null;
+      return { bone, basis, local, name, side, wrist: name.startsWith('hand_'), upper: name.startsWith('upperarm_') };
     });
     for (const id of Object.keys(ACTIONS) as CameraShotId[]) this.clips.set(id, actionClip(id, rig));
   }
@@ -126,8 +131,14 @@ export class ModelMotion {
   play(shot: CameraShotId, immediate: boolean, previous?: ModelMotion) {
     if (this.blender.clipName === shot && !immediate) return;
     this.action = ACTIONS[shot];
+    this.age = 0;
+    this.startTurn = this.turn;
+    this.startFollow = this.follow;
     if (previous) {
       copyPose(previous.blender.pose, this.blender.pose);
+      this.startTurn = previous.startTurn;
+      this.startFollow = previous.startFollow;
+      this.age = previous.age;
       this.strength[0] = previous.strength[0];
       this.strength[1] = previous.strength[1];
     }
@@ -137,22 +148,40 @@ export class ModelMotion {
 
   update(dt: number, time: number | null) {
     const pose = this.blender.update(dt);
+    this.age = time === null ? 1 : this.age + dt;
+    const { smoothstep } = THREE.MathUtils;
+    const lead = smoothstep(this.age, 0, .24);
+    const settle = smoothstep(this.age, .24, .67);
+    const direction = Math.sign(this.action.spine[1] || this.action.head[1] || 1);
+    this.turn = this.startTurn * (1 - lead) + direction * lead * (1 - settle);
+    this.follow = this.startFollow * (1 - lead)
+      + smoothstep(this.age, .28, .49) * (1 - smoothstep(this.age, .49, .8));
+    const breath = time === null ? 0 : Math.sin(time * 1.48);
     const ease = 1 - Math.exp(-8 * dt);
     for (let i = 0; i < 2; i++) {
       this.strength[i] = time === null ? 0 : THREE.MathUtils.lerp(this.strength[i], this.action.sway?.[i] ?? .6, ease);
     }
     // Apply each joint in its native bind axes. Mixamo and runtime rigs differ here.
-    this.bindings.forEach(({ bone, basis, local, side, wrist }, i) => {
+    this.bindings.forEach(({ bone, basis, local, name, side, wrist, upper }, i) => {
       this.delta.fromArray(pose.rotations, i * 4);
+      // The shoulders trace a larger arc than their final orientation. The
+      // head counter-turns and the hand follows through after the elbow stops.
+      if (time !== null && (name === 'spine' || name === 'head')) {
+        if (name === 'spine') this.tilt.set(.042 * Math.abs(this.turn) + .003 * breath, .185 * this.turn, .047 * this.turn);
+        else this.tilt.set(.018 * breath + .064 * Math.abs(this.turn), -.106 * this.turn + .026 * Math.sin(time * .93), -.03 * this.turn);
+        this.delta.premultiply(this.offset.setFromEuler(this.tilt));
+      }
       // Let the wrist follow the forearm a fraction of a second later. Always
       // start from the blended gesture so the offset cannot accumulate.
       if (side !== null && time !== null) {
         const t = time + side * 1.17 - (wrist ? .14 : 0);
-        const amount = this.strength[side] * (wrist ? .055 : .03);
+        const amount = this.strength[side] * (wrist ? .044 : upper ? .006 : .024);
+        const sign = side ? 1 : -1;
+        const arc = Math.abs(this.turn);
         this.tilt.set(
-          amount * (.74 * Math.sin(1.65 * t) + .26 * Math.sin(2.81 * t)),
-          amount * .4 * Math.sin(1.18 * t + .8),
-          amount * .66 * Math.sin(1.41 * t + .3),
+          amount * (.74 * Math.sin(1.65 * t) + .26 * Math.sin(2.81 * t)) + arc * (wrist ? .23 : upper ? .08 : -.16),
+          amount * .4 * Math.sin(1.18 * t + .8) + sign * arc * (upper ? .16 : -.07),
+          amount * .66 * Math.sin(1.41 * t + .3) + sign * (upper ? .15 * arc : wrist ? -.15 * this.follow : .04 * this.follow),
         );
         this.delta.premultiply(this.offset.setFromEuler(this.tilt));
       }

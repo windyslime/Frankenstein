@@ -49,7 +49,7 @@ const faceShader = /* glsl */ `
   varying vec3 vRest;
   uniform vec3 rightEye, leftEye, lidColor, lashColor;
   uniform vec2 eyeRadii;
-  uniform float blink, chin;
+  uniform float blink, chin, forehead;
 
   // Shade the lids on the curved face itself. This remains attached through
   // head turns and is occluded by hair like the original painted eyes.
@@ -84,7 +84,7 @@ export function bindFace(root: THREE.Group, id: ModelCharacterId) {
   const face = FACES[id];
   root.updateMatrixWorld(true);
   root.traverse((mesh) => {
-    if (!(mesh instanceof THREE.SkinnedMesh)) return;
+    if (!(mesh instanceof THREE.Mesh)) return;
     const rest = mesh.matrixWorld.clone();
     for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
       if (!(material instanceof THREE.MeshStandardMaterial)) continue;
@@ -95,6 +95,7 @@ export function bindFace(root: THREE.Group, id: ModelCharacterId) {
           leftEye: { value: new THREE.Vector3(...face.left) },
           eyeRadii: { value: new THREE.Vector2(...face.radii) },
           chin: { value: face.chin },
+          forehead: { value: id === 'doubao' ? 150 : 65 },
           lidColor: { value: new THREE.Color(face.skin) },
           lashColor: { value: new THREE.Color(face.lash) },
         });
@@ -122,6 +123,33 @@ export function bindFace(root: THREE.Group, id: ModelCharacterId) {
                        * (1.0 - smoothstep(leftEye.y + 15.0, leftEye.y + 48.0, vRest.y))
                        * smoothstep(16.0, 45.0, vRest.z);
             outgoingLight = mix(outgoingLight, diffuseColor.rgb * vec3(1.0, 0.95, 0.93), 0.4 * face + 0.44 * lid);
+            // Keep bangs in the light and the face in shadow. Preserve a trace
+            // of the blinking eyes under the fringe in the closer views.
+            vec3 eye = vRest.x < 0.0 ? rightEye : leftEye;
+            float dy = vRest.y - eye.y;
+            float depth = vRest.z - eye.z + (abs(vRest.x) - abs(eye.x)) * .32;
+            float temple = abs(vRest.x) / (abs(eye.x) + 1.26 * eyeRadii.x);
+            float jaw = vRest.y - chin - 52. * temple * temple;
+            float fringe = smoothstep(13., 18., depth - .24 * max(0., dy));
+            // Separate bangs and temples using the painted skin and the
+            // recessed eye surface together. Leave the eyes inside the mask.
+            float hair = smoothstep(.26, .49, distance(lidColor, diffuseColor.rgb));
+            float brow = smoothstep(15., 21., dy) * smoothstep(4., 12., depth);
+            float hairline = dy + 43. * temple * temple;
+            float shadow = (1. - smoothstep(.96, 1.02, temple))
+                         * (1. - smoothstep(forehead - 8., forehead, hairline))
+                         * smoothstep(-3., 2., jaw)
+                         * smoothstep(.34, .52, vRest.z / eye.z)
+                         * (1. - fringe * smoothstep(-18., 5., dy))
+                         * (1. - hair * max(brow, smoothstep(.83, .99, temple)));
+            float light = dot(outgoingLight, vec3(.299, .587, .114));
+            float grazing = 1. - abs(dot(normal, normalize(vViewPosition)));
+            vec2 pupil = (vRest.xy - eye.xy) / eyeRadii;
+            float glint = (1. - smoothstep(.44, .72, abs(pupil.x)))
+                        * (1. - smoothstep(.015, .09, abs(pupil.y - .14 + .24 * pupil.x * pupil.x)));
+            shadow *= 1. - .25 * glint * (1. - blink);
+            light = max(light, glint * .44);
+            outgoingLight = vec3(light, shadow, grazing);
             #include <opaque_fragment>
           `);
       };

@@ -9,6 +9,7 @@ import type { CameraShotId } from '../features/rig-studio/silhouetteMotion';
 // Run the real loader, view changes and CPU skinning. Only the GPU, clock and network are absent.
 let scene: THREE.Scene;
 let camera: THREE.PerspectiveCamera;
+let composite: THREE.ShaderMaterial | undefined;
 vi.mock('three', async (importOriginal) => ({
   ...await importOriginal<typeof THREE>(),
   WebGLRenderer: class {
@@ -16,9 +17,14 @@ vi.mock('three', async (importOriginal) => ({
     setClearColor() {}
     clearDepth() {}
     setPixelRatio() {}
+    setRenderTarget() {}
     setSize() {}
     getContext() { return { isContextLost: () => false }; }
-    render(world: THREE.Scene, view: THREE.PerspectiveCamera) {
+    render(world: THREE.Scene, view: THREE.Camera) {
+      if (!(view instanceof THREE.PerspectiveCamera)) {
+        composite = (world.children[0] as THREE.Mesh).material as THREE.ShaderMaterial;
+        return;
+      }
       scene = world;
       camera = view;
       scene.updateMatrixWorld(true);
@@ -32,6 +38,7 @@ vi.mock('three', async (importOriginal) => ({
 let renderer: ModelCharacterRenderer;
 afterEach(() => {
   renderer?.dispose();
+  composite = undefined;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -129,6 +136,7 @@ it('briefly closes and reopens the eyes, keeping them open with reduced motion',
   const material = meshes[0].material as THREE.MeshStandardMaterial;
   const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
   material.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+  expect(shader.fragmentShader).toContain('eyelids(diffuseColor.rgb');
   const blink = shader.uniforms.blink;
   expect(blink.value).toBe(0);
   const cycle = Array.from({ length: 40 }, () => { advance(1); return blink.value; });
@@ -142,6 +150,70 @@ it('briefly closes and reopens the eyes, keeping them open with reduced motion',
     advance(1);
     expect(blink.value).toBe(0);
   }
+});
+
+it('darkens to a rim-lit silhouette during a turn and settles back into gold', async () => {
+  const { view, advance } = await stage('claude');
+  const exposure = () => composite?.uniforms.eclipse.value as number;
+  expect(exposure()).toBe(0);
+  view('head', 10);
+  expect(exposure()).toBeGreaterThan(.85);
+  const midway = exposure();
+  view('hub', 1);
+  expect(Math.abs(exposure() - midway)).toBeLessThan(.1);
+  advance(45);
+  expect(exposure()).toBe(0);
+  renderer.setReducedMotion(true);
+  view('head', 1);
+  expect(exposure()).toBe(0);
+});
+
+it('sweeps across new characters even in the same shot, but skips the sweep on pose changes', async () => {
+  const { advance, view } = await stage('claude');
+  const sweep = () => composite?.uniforms.exchange.value as number;
+  view('head', 10);
+  expect(sweep()).toBe(1);
+  await renderer.setCharacter('qwen');
+  advance(2);
+  const start = sweep();
+  expect(start).toBeLessThan(.2);
+  advance(11);
+  expect(sweep()).toBeGreaterThan(start);
+  expect(sweep()).toBeLessThan(.8);
+  await renderer.setCharacter('deepseek');
+  advance(1);
+  expect(sweep()).toBeLessThan(.2);
+  advance(40);
+  expect(sweep()).toBe(1);
+  expect(scene.children.filter((node) => node instanceof THREE.Group)).toHaveLength(1);
+  renderer.setReducedMotion(true);
+  await renderer.setCharacter('gpt');
+  advance(1);
+  expect(sweep()).toBe(1);
+  expect(scene.children.filter((node) => node instanceof THREE.Group)).toHaveLength(1);
+});
+
+it('turns the shoulders into the reach, then eases back as the wrist extends', async () => {
+  const { view, track, advance } = await stage('claude');
+  const right = track(-.4, 1.02, .07);
+  const spine = scene.getObjectByName('spine')!;
+  const rest = spine.quaternion.clone();
+  view('right_arm', 10);
+  const turn = spine.quaternion.angleTo(rest);
+  const halfway = right().z;
+  advance(35);
+  expect(turn).toBeGreaterThan(spine.quaternion.angleTo(rest) + .05);
+  expect(right().z).toBeGreaterThan(halfway + .05);
+});
+
+it('resets an interrupted replacement when the stage becomes empty', async () => {
+  const { advance } = await stage('claude');
+  await renderer.setCharacter('gpt');
+  advance(5);
+  await renderer.setCharacter(null);
+  await renderer.setCharacter('kimi');
+  advance(1);
+  expect(composite?.uniforms.exchange.value).toBe(1);
 });
 
 it('keeps the skin surface continuous at the inner corner of Gemini’s left eye', async () => {

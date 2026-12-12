@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { CameraRig, type ShotDef } from './character/cameraRig';
 import { bindFace, type Blink } from './character/modelFace';
 import { bindModelRig, BODY_ORIGINS } from './character/modelRig';
+import { SilhouettePass } from './character/silhouettePass';
 import { ModelMotion } from './character/modelMotion';
 import { MODEL_CHARACTERS, type ModelCharacterId } from './modelCharacters';
 import type { CameraShotId, TransitionDir } from './silhouetteMotion';
@@ -37,12 +38,9 @@ interface BoneMotion {
 
 interface CharacterLayer {
   root: THREE.Group;
-  materials: { material: THREE.Material; opacity: number; transparent: boolean }[];
   bones: BoneMotion[];
   motion: ModelMotion;
   blink: Blink;
-  opacity: number;
-  target: number;
   entrance: number;
   direction: number;
 }
@@ -76,14 +74,12 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
   facing.rotation.y = -Math.PI / 2;
   facing.add(model);
   const importedExtras: THREE.Object3D[] = [];
-  const materials = new Set<THREE.Material>();
   const bones: BoneMotion[] = [];
   model.traverse((object) => {
     if (object instanceof THREE.Light || object instanceof THREE.Camera) importedExtras.push(object);
     const mesh = object as THREE.Mesh;
     if (mesh.isMesh) {
       for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-        materials.add(material);
         if (material instanceof THREE.MeshStandardMaterial) {
           // Some exports put the entire painted atlas in emission over a black
           // base. Reuse the texture (including its UV channel) as lit albedo.
@@ -127,11 +123,8 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
   });
   return {
     root, bones, direction,
-    materials: [...materials].map((material) => ({ material, opacity: material.opacity, transparent: material.transparent })),
     motion: new ModelMotion(rig),
     blink: bindFace(root, id),
-    opacity: 0,
-    target: 1,
     entrance: 1,
   };
 }
@@ -141,6 +134,7 @@ export class ModelCharacterRenderer {
   private readonly scene = new THREE.Scene();
   private readonly keyLight = new THREE.DirectionalLight(0xfff6ed, 2.15);
   private readonly cameraRig = new CameraRig();
+  private readonly silhouette = new SilhouettePass();
   private readonly loader = new GLTFLoader();
   private readonly layers: CharacterLayer[] = [];
   private readonly observer: ResizeObserver;
@@ -166,11 +160,11 @@ export class ModelCharacterRenderer {
     private readonly canvas: HTMLCanvasElement,
     private readonly onReady: (ready: boolean) => void,
   ) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+    // Multisampling is applied once on the model render target.
+    this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true });
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.cameraRig.smoothTime = .24;
@@ -203,6 +197,7 @@ export class ModelCharacterRenderer {
     this.direction = direction === 'backward' || direction === 'up' ? -1 : 1;
     if (this.shotId === shotId && this.motionKey === motionKey) return;
     const initial = this.shotId === null;
+    if (this.shotId !== shotId) this.silhouette.turn(this.direction);
     this.shotId = shotId;
     this.motionKey = motionKey;
     this.view = VIEWS[shotId];
@@ -255,11 +250,11 @@ export class ModelCharacterRenderer {
         return;
       }
       const layer = prepareLayer(loadedModel, id, this.direction);
-      layer.motion.play(this.shotId ?? 'head', this.reducedMotion, this.layers.at(-1)?.motion);
-      if (!this.layers.length) layer.opacity = 1;
-      // Retain one outgoing character during the dissolve, including interrupted switches.
-      while (this.layers.length > 1) this.removeLayer(this.layers[0]);
-      this.layers.forEach((previous) => { previous.target = 0; });
+      // Keep the more visible figure when a second selection interrupts the arc.
+      if (this.layers.length === 2) this.removeLayer(this.layers[this.silhouette.exchange < .5 ? 1 : 0]);
+      const previous = this.layers[0];
+      layer.motion.play(this.shotId ?? 'head', this.reducedMotion, previous?.motion);
+      if (previous) this.silhouette.replace(this.direction);
       this.layers.push(layer);
       this.scene.add(layer.root);
       this.wake();
@@ -283,6 +278,7 @@ export class ModelCharacterRenderer {
     this.height = Math.max(1, this.canvas.clientHeight);
     this.renderer.setSize(this.width, this.height, false);
     this.cameraRig.resize(this.width / this.height);
+    this.silhouette.resize(this.canvas.width, this.canvas.height);
     this.wake();
   }
 
@@ -300,15 +296,18 @@ export class ModelCharacterRenderer {
     if (!this.reducedMotion) this.elapsed += dt;
     const ease = this.reducedMotion ? 1 : 1 - Math.exp(-9 * dt);
     this.anchorX = THREE.MathUtils.lerp(this.anchorX, this.framingX(), ease);
+    this.silhouette.update(dt, this.elapsed, this.anchorX, this.reducedMotion);
     if (this.reducedMotion) this.cameraRig.snap(() => new THREE.Vector3());
     else this.cameraRig.update(dt, () => new THREE.Vector3());
     const camera = this.cameraRig.camera;
+    // Push in as the figure goes dark, then pull back with the reveal.
+    camera.zoom = 1 + this.silhouette.eclipse * .085;
     const px = this.reducedMotion ? 0 : this.parallax.x * .45;
     const py = this.reducedMotion ? 0 : this.parallax.y * .45;
     camera.setViewOffset(this.width, this.height,
       (.5 - this.anchorX) * this.width - px, -.04 * this.height - py, this.width, this.height);
-    for (const layer of [...this.layers]) {
-      layer.opacity = THREE.MathUtils.lerp(layer.opacity, layer.target, ease);
+    if (this.layers.length === 2 && this.silhouette.exchange === 1) this.removeLayer(this.layers[0]);
+    for (const layer of this.layers) {
       layer.entrance *= this.reducedMotion ? 0 : Math.exp(-5.5 * dt);
       layer.root.position.set(layer.direction * layer.entrance * .12, Math.sin(this.elapsed * 1.3) * .006, 0);
       layer.root.rotation.set(0, -layer.direction * layer.entrance * .16 + Math.sin(this.elapsed * .7) * .012, Math.sin(this.elapsed * .9) * .003);
@@ -319,40 +318,30 @@ export class ModelCharacterRenderer {
         this.rotation.setFromAxisAngle(this.axis, Math.sin(this.elapsed * 1.5 + motion.phase) * motion.amount);
         motion.bone.quaternion.copy(motion.rest).multiply(this.rotation);
       }
-      for (const { material, opacity, transparent } of layer.materials) {
-        const fading = layer.opacity < .995;
-        const nextTransparent = transparent || fading;
-        if (material.transparent !== nextTransparent) {
-          material.transparent = nextTransparent;
-          material.needsUpdate = true;
-        }
-        material.opacity = opacity * (fading ? layer.opacity : 1);
-      }
-      if (layer.target === 0 && layer.opacity < .01) this.removeLayer(layer);
     }
     this.drawLayers(camera);
-    if (this.layers.some((layer) => layer.target === 1)) this.onReady(true);
+    if (this.layers.length) this.onReady(true);
     if (!this.reducedMotion && this.layers.length && !document.hidden) this.frame = requestAnimationFrame(this.render);
   };
 
   private drawLayers(camera: THREE.Camera) {
     const [outgoing, incoming] = this.layers;
-    if (!incoming) {
+    if (!outgoing) {
       this.renderer.render(this.scene, camera);
       return;
     }
-    // Each character needs its own depth pass. Otherwise even a nearly
-    // transparent outgoing face can punch holes through the incoming one.
+    if (!incoming) {
+      this.silhouette.draw(this.renderer, this.scene, camera);
+      return;
+    }
+    // Each figure needs independent depth while the arc crosses both poses.
     try {
       incoming.root.visible = false;
-      this.renderer.render(this.scene, camera);
+      this.silhouette.draw(this.renderer, this.scene, camera);
       outgoing.root.visible = false;
       incoming.root.visible = true;
-      this.renderer.autoClear = false;
-      this.renderer.clearDepth();
-      this.renderer.render(this.scene, camera);
+      this.silhouette.draw(this.renderer, this.scene, camera, true);
     } finally {
-      this.renderer.autoClear = true;
       outgoing.root.visible = incoming.root.visible = true;
     }
   }
@@ -364,6 +353,7 @@ export class ModelCharacterRenderer {
   }
 
   private clearLayers() {
+    this.silhouette.reset();
     for (const layer of [...this.layers]) this.removeLayer(layer);
   }
 
@@ -392,6 +382,7 @@ export class ModelCharacterRenderer {
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.clearLayers();
+    this.silhouette.dispose();
     this.keyLight.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
