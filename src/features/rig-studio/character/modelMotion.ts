@@ -11,6 +11,7 @@ interface Action {
   right?: Gesture;
   left?: Gesture;
   stride?: boolean;
+  sway?: [right: number, left: number];
 }
 
 // Directions are relative to the chest. The sign of X is mirrored for the right arm.
@@ -21,26 +22,26 @@ const cup: Gesture = [[.16, -.76, .63], [-.5, .63, .59], [-.34, .94, .08]];
 const ACTIONS: Record<CameraShotId, Action> = {
   hub: { spine: [0, 0, 0], head: [0, 0, 0] },
   presets: {
-    spine: [8, -12, -5], head: [-6, 7, 3],
+    spine: [8, -12, -5], head: [-6, 7, 3], sway: [1, .65],
     right: [[.38, .04, .92], [.2, .24, .95], [.35, .18, .92]], left: open,
   },
   head: {
-    spine: [2, -3, 0], head: [5, -7, 5],
+    spine: [2, -3, 0], head: [5, -7, 5], sway: [.16, .6],
     right: [[.17, -.66, .73], [-.32, .9, .29], [-.23, .92, -.32]],
   },
   eyes: {
-    spine: [0, -8, 0], head: [2, -7, 1],
+    spine: [0, -8, 0], head: [2, -7, 1], sway: [.16, .6],
     right: [[.06, -.87, .49], [-.48, .83, .29], [-.31, .92, -.2]],
   },
   throat: {
-    spine: [3, 8, -2], head: [-6, 9, -5],
+    spine: [3, 8, -2], head: [-6, 9, -5], sway: [.6, .16],
     left: [[.16, -.82, .54], [-.39, .78, .44], [-.27, .94, -.25]],
   },
-  chest: { spine: [2, 0, 0], head: [10, 4, -2], right: cup, left: cup },
-  right_arm: { spine: [2, -9, -3], head: [-2, -14, 2], right: reach, left: open },
-  left_arm: { spine: [2, 9, 3], head: [-2, 14, -2], left: reach, right: open },
+  chest: { spine: [2, 0, 0], head: [10, 4, -2], right: cup, left: cup, sway: [.2, .2] },
+  right_arm: { spine: [2, -9, -3], head: [-2, -14, 2], right: reach, left: open, sway: [1, .65] },
+  left_arm: { spine: [2, 9, 3], head: [-2, 14, -2], left: reach, right: open, sway: [.65, 1] },
   torso: {
-    spine: [-3, 5, 0], head: [1, 8, -3],
+    spine: [-3, 5, 0], head: [1, 8, -3], sway: [.1, .1],
     right: [[.09, -.72, .69], [-.84, .35, .41], [-.84, .4, -.34]],
     left: [[.07, -.84, .54], [-.9, .05, .43], [-.95, .24, -.17]],
   },
@@ -104,6 +105,10 @@ export class ModelMotion {
   private readonly baseY: number;
   private readonly bindings;
   private readonly delta = new THREE.Quaternion();
+  private readonly tilt = new THREE.Euler();
+  private readonly offset = new THREE.Quaternion();
+  private readonly strength = [0, 0];
+  private action = ACTIONS.hub;
 
   constructor(private readonly rig: ModelRig) {
     this.baseY = rig.hips.position.y;
@@ -111,23 +116,46 @@ export class ModelMotion {
       const bone = rig[name];
       const basis = bone.getWorldQuaternion(new THREE.Quaternion());
       const local = bone.quaternion.clone().multiply(basis.clone().invert());
-      return { bone, basis, local };
+      const side = name === 'hand_R' || name === 'forearm_R' ? 0
+        : name === 'hand_L' || name === 'forearm_L' ? 1 : null;
+      return { bone, basis, local, side, wrist: name.startsWith('hand_') };
     });
     for (const id of Object.keys(ACTIONS) as CameraShotId[]) this.clips.set(id, actionClip(id, rig));
   }
 
   play(shot: CameraShotId, immediate: boolean, previous?: ModelMotion) {
     if (this.blender.clipName === shot && !immediate) return;
-    if (previous) copyPose(previous.blender.pose, this.blender.pose);
+    this.action = ACTIONS[shot];
+    if (previous) {
+      copyPose(previous.blender.pose, this.blender.pose);
+      this.strength[0] = previous.strength[0];
+      this.strength[1] = previous.strength[1];
+    }
     const remaining = previous ? Math.max(.12, .46 - previous.blender.clipTime) : .46;
     this.blender.play(this.clips.get(shot)!, { blend: immediate ? 0 : remaining });
   }
 
-  update(dt: number) {
+  update(dt: number, time: number | null) {
     const pose = this.blender.update(dt);
+    const ease = 1 - Math.exp(-8 * dt);
+    for (let i = 0; i < 2; i++) {
+      this.strength[i] = time === null ? 0 : THREE.MathUtils.lerp(this.strength[i], this.action.sway?.[i] ?? .6, ease);
+    }
     // Apply each joint in its native bind axes. Mixamo and runtime rigs differ here.
-    this.bindings.forEach(({ bone, basis, local }, i) => {
+    this.bindings.forEach(({ bone, basis, local, side, wrist }, i) => {
       this.delta.fromArray(pose.rotations, i * 4);
+      // Let the wrist follow the forearm a fraction of a second later. Always
+      // start from the blended gesture so the offset cannot accumulate.
+      if (side !== null && time !== null) {
+        const t = time + side * 1.17 - (wrist ? .14 : 0);
+        const amount = this.strength[side] * (wrist ? .055 : .03);
+        this.tilt.set(
+          amount * (.74 * Math.sin(1.65 * t) + .26 * Math.sin(2.81 * t)),
+          amount * .4 * Math.sin(1.18 * t + .8),
+          amount * .66 * Math.sin(1.41 * t + .3),
+        );
+        this.delta.premultiply(this.offset.setFromEuler(this.tilt));
+      }
       bone.quaternion.copy(local).multiply(this.delta).multiply(basis);
     });
     if (this.rig.sleeves) {

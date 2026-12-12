@@ -12,6 +12,7 @@ let camera: THREE.PerspectiveCamera;
 vi.mock('three', async (importOriginal) => ({
   ...await importOriginal<typeof THREE>(),
   WebGLRenderer: class {
+    shadowMap = { enabled: false };
     setClearColor() {}
     clearDepth() {}
     setPixelRatio() {}
@@ -43,15 +44,16 @@ async function stage(id: ModelCharacterId) {
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { frame = fn; return 1; });
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  // Keep the real material assignments and UV channels, stub only image decoding.
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:texture'; }
+    static revokeObjectURL() {}
+  });
+  vi.stubGlobal('createImageBitmap', async () => ({ width: 1, height: 1 }));
   vi.stubGlobal('fetch', async (url: string) => {
+    if (url === 'blob:texture') return { blob: async () => new Blob() };
     const file = join(process.cwd(), decodeURIComponent(url).split('?')[0]);
     const bytes = new Uint8Array(readFileSync(file));
-    // Skip texture decoding in jsdom without modifying the mesh or skeleton.
-    const json = bytes.subarray(20, 20 + new DataView(bytes.buffer).getUint32(12, true));
-    const doc = JSON.parse(new TextDecoder().decode(json));
-    doc.materials = doc.materials.map(() => ({}));
-    json.fill(32);
-    json.set(new TextEncoder().encode(JSON.stringify(doc)));
     return { ok: true, arrayBuffer: async () => bytes.buffer };
   });
   renderer = new ModelCharacterRenderer(canvas, () => {});
@@ -80,7 +82,7 @@ async function stage(id: ModelCharacterId) {
     return () => mesh.getVertexPosition(index, new THREE.Vector3()).applyMatrix4(mesh.matrixWorld);
   }
   return {
-    track, advance,
+    track, advance, meshes,
     view(shot: CameraShotId, steps = 80) {
       renderer.setView(shot, 'forward', ++key);
       advance(steps);
@@ -107,6 +109,72 @@ it.each(Object.keys(palms) as ModelCharacterId[])('extends the selected hand on 
   expect(right().y - left().y).toBeGreaterThan(.25);
   view('left_arm');
   expect(left().y - right().y).toBeGreaterThan(.25);
+});
+
+it.each(['deepseek', 'claude', 'gpt', 'minimax'] as const)('lights the original color textures on %s', async (id) => {
+  const { meshes } = await stage(id);
+  expect(scene.children.some((node) => node instanceof THREE.DirectionalLight && node.castShadow)).toBe(true);
+  expect(meshes.every((mesh) => mesh.castShadow && mesh.receiveShadow)).toBe(true);
+  const materials = meshes.flatMap((mesh) => mesh.material) as THREE.MeshStandardMaterial[];
+  expect(materials[0].map).toBeInstanceOf(THREE.Texture);
+  for (const material of materials) {
+    expect(material.emissiveMap).toBeNull();
+    expect(material.color.r).toBeGreaterThan(0);
+  }
+  if (id === 'deepseek') expect(materials.find((m) => m.name === 'Toon face 4')?.map?.channel).toBe(1);
+});
+
+it('briefly closes and reopens the eyes, keeping them open with reduced motion', async () => {
+  const { meshes, advance, view } = await stage('minimax');
+  const material = meshes[0].material as THREE.MeshStandardMaterial;
+  const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
+  material.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+  const blink = shader.uniforms.blink;
+  expect(blink.value).toBe(0);
+  const cycle = Array.from({ length: 40 }, () => { advance(1); return blink.value; });
+  expect(Math.max(...cycle)).toBe(1);
+  expect(cycle.filter((v) => v > 0 && v < 1).length).toBeGreaterThan(3);
+  expect(cycle.filter((v) => v > 0).length).toBeLessThan(13);
+  expect(blink.value).toBe(0);
+  renderer.setReducedMotion(true);
+  view('head', 1);
+  for (let i = 0; i < 240; i++) {
+    advance(1);
+    expect(blink.value).toBe(0);
+  }
+});
+
+it('keeps the skin surface continuous at the inner corner of Gemini’s left eye', async () => {
+  const { meshes } = await stage('gemini');
+  const root = scene.children.at(-1)!;
+  const origin = root.localToWorld(new THREE.Vector3(.038, 1.651, .25));
+  const ray = new THREE.Raycaster(origin, new THREE.Vector3(0, 0, -1).transformDirection(root.matrixWorld));
+  const hit = ray.intersectObject(meshes[0])[0];
+  expect(root.worldToLocal(hit.point).z).toBeGreaterThan(.078);
+});
+
+it.each(Object.keys(palms) as ModelCharacterId[])('lets the wrist drift gently relative to the body on %s', async (id) => {
+  const { track, view, advance } = await stage(id);
+  const [x, y, z] = palms[id];
+  const hand = track(-x, y, z);
+  const root = scene.children.at(-1)!;
+  function travel() {
+    const bounds = new THREE.Box3();
+    for (let i = 0; i < 50; i++) {
+      advance(4);
+      bounds.expandByPoint(root.worldToLocal(hand()));
+    }
+    return bounds.getSize(new THREE.Vector3()).length();
+  }
+  view('right_arm');
+  const reach = travel();
+  expect(reach).toBeGreaterThan(.006);
+  expect(reach).toBeLessThan(.04);
+  view('head');
+  expect(travel()).toBeLessThan(reach * .4);
+  renderer.setReducedMotion(true);
+  view('right_arm', 1);
+  expect(travel()).toBeLessThan(1e-6);
 });
 
 it('frames the face closely for the decision and profile shots', async () => {

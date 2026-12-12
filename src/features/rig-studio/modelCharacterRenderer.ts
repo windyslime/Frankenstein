@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { CameraRig, type ShotDef } from './character/cameraRig';
+import { bindFace, type Blink } from './character/modelFace';
 import { bindModelRig, BODY_ORIGINS } from './character/modelRig';
 import { ModelMotion } from './character/modelMotion';
 import { MODEL_CHARACTERS, type ModelCharacterId } from './modelCharacters';
@@ -39,6 +40,7 @@ interface CharacterLayer {
   materials: { material: THREE.Material; opacity: number; transparent: boolean }[];
   bones: BoneMotion[];
   motion: ModelMotion;
+  blink: Blink;
   opacity: number;
   target: number;
   entrance: number;
@@ -83,7 +85,16 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
       for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
         materials.add(material);
         if (material instanceof THREE.MeshStandardMaterial) {
-          material.roughness = .92;
+          // Some exports put the entire painted atlas in emission over a black
+          // base. Reuse the texture (including its UV channel) as lit albedo.
+          if (!material.map && material.color.getHex() === 0 && material.emissive.getHex() !== 0) {
+            material.map = material.emissiveMap;
+            material.color.copy(material.emissive);
+            material.emissiveMap = null;
+            material.emissive.set(0);
+            material.vertexColors = false;
+          }
+          material.roughness = .78;
           material.metalness = 0;
         }
       }
@@ -110,10 +121,15 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
   facing.position.set(-center.x * scale - x, -bounds.min.y * scale, -center.z * scale - z);
   const root = new THREE.Group();
   root.add(facing);
+  const rig = bindModelRig(root, model, id);
+  root.traverse((node) => {
+    if (node instanceof THREE.Mesh) node.castShadow = node.receiveShadow = true;
+  });
   return {
     root, bones, direction,
     materials: [...materials].map((material) => ({ material, opacity: material.opacity, transparent: material.transparent })),
-    motion: new ModelMotion(bindModelRig(root, model, id)),
+    motion: new ModelMotion(rig),
+    blink: bindFace(root, id),
     opacity: 0,
     target: 1,
     entrance: 1,
@@ -123,6 +139,7 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
 export class ModelCharacterRenderer {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
+  private readonly keyLight = new THREE.DirectionalLight(0xfff6ed, 2.15);
   private readonly cameraRig = new CameraRig();
   private readonly loader = new GLTFLoader();
   private readonly layers: CharacterLayer[] = [];
@@ -153,15 +170,27 @@ export class ModelCharacterRenderer {
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = .86;
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.cameraRig.smoothTime = .24;
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb7bfcc, 2.05));
-    const key = new THREE.DirectionalLight(0xfff6ee, 2.7);
-    key.position.set(-3, 5, 5);
-    const fill = new THREE.DirectionalLight(0xdce7ff, 1.4);
-    fill.position.set(3, 2, -2);
-    this.scene.add(key, fill);
+    this.scene.add(new THREE.HemisphereLight(0xfffcff, 0xffddcd, 1.55));
+    const key = this.keyLight;
+    key.position.set(-4, 6, 5);
+    key.target.position.y = 1;
+    key.castShadow = true;
+    // Cover the full 1.9 m figure, including the outstretched fingers.
+    key.shadow.camera = new THREE.OrthographicCamera(-1.2, 1.2, 1.2, -1.2, 5, 11);
+    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.intensity = .38;
+    key.shadow.radius = 3;
+    key.shadow.normalBias = .003;
+    key.shadow.bias = -.00035;
+    const fill = new THREE.DirectionalLight(0xfff6f4, .62);
+    fill.position.set(3, -1, 5);
+    const rim = new THREE.DirectionalLight(0xd6e7ff, 2.15);
+    rim.position.set(3, 3, -4);
+    this.scene.add(key, key.target, fill, rim);
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(canvas);
     canvas.addEventListener('webglcontextlost', this.onContextLost);
@@ -284,7 +313,8 @@ export class ModelCharacterRenderer {
       layer.root.position.set(layer.direction * layer.entrance * .12, Math.sin(this.elapsed * 1.3) * .006, 0);
       layer.root.rotation.set(0, -layer.direction * layer.entrance * .16 + Math.sin(this.elapsed * .7) * .012, Math.sin(this.elapsed * .9) * .003);
       layer.root.scale.y = 1 + Math.sin(this.elapsed * 1.6) * .002;
-      layer.motion.update(this.reducedMotion ? 0 : dt);
+      layer.motion.update(this.reducedMotion ? 0 : dt, this.reducedMotion ? null : this.elapsed);
+      layer.blink.update(dt, this.reducedMotion);
       for (const motion of layer.bones) {
         this.rotation.setFromAxisAngle(this.axis, Math.sin(this.elapsed * 1.5 + motion.phase) * motion.amount);
         motion.bone.quaternion.copy(motion.rest).multiply(this.rotation);
@@ -362,6 +392,7 @@ export class ModelCharacterRenderer {
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.clearLayers();
+    this.keyLight.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
   }

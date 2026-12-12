@@ -138,6 +138,15 @@ function skinBody(mesh: THREE.Mesh, rig: ModelRig, id: StaticCharacter) {
       indices[end++] = b;
       indices[end++] = c;
     }
+    if (id === 'gemini') {
+      // Close a hole at the inner left eyelid. Each side of the UV seam
+      // needs its own pair of corner indices to keep the atlas continuous.
+      const patched = new Uint32Array(end + 6);
+      patched.set(indices.subarray(0, end));
+      patched.set([8091, 815, 8088, 8092, 8089, 27927], end);
+      geo.setIndex(new THREE.BufferAttribute(patched, 1));
+      end = patched.length;
+    }
     geo.setDrawRange(0, end);
   }
   geo.setAttribute('skinIndex', joints);
