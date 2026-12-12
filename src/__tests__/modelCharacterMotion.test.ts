@@ -75,13 +75,15 @@ async function stage(id: ModelCharacterId) {
   scene.traverse((node) => { if (node instanceof THREE.Mesh) meshes.push(node); });
   expect(meshes.length, MODEL_CHARACTERS[id].url).toBeGreaterThan(0);
   const mesh = meshes.sort((a, b) => b.geometry.attributes.position.count - a.geometry.attributes.position.count)[0];
+  // Select the same surface point in bind space even when the hub hand is raised.
+  const rest = scene.children.at(-1)!.matrixWorld.clone().invert().multiply(mesh.matrixWorld);
   function track(x: number, y: number, z: number) {
     const target = new THREE.Vector3(x, y, z);
     let index = 0;
     let distance = Infinity;
     const point = new THREE.Vector3();
     for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
-      mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+      point.fromBufferAttribute(mesh.geometry.attributes.position, i).applyMatrix4(rest);
       const d = point.distanceTo(target);
       if (d < distance) { distance = d; index = i; }
     }
@@ -118,8 +120,9 @@ it.each(Object.keys(palms) as ModelCharacterId[])('extends the selected hand on 
   expect(left().y - right().y).toBeGreaterThan(.25);
 });
 
-it.each(['deepseek', 'claude', 'gpt', 'minimax'] as const)('lights the original color textures on %s', async (id) => {
-  const { meshes } = await stage(id);
+it.each(['deepseek', 'claude', 'gpt', 'minimax'] as const)('preserves the original material channels for silhouette masks on %s', async (id) => {
+  const { meshes: all } = await stage(id);
+  const meshes = all.filter((mesh) => mesh instanceof THREE.SkinnedMesh);
   expect(scene.children.some((node) => node instanceof THREE.DirectionalLight && node.castShadow)).toBe(true);
   expect(meshes.every((mesh) => mesh.castShadow && mesh.receiveShadow)).toBe(true);
   const materials = meshes.flatMap((mesh) => mesh.material) as THREE.MeshStandardMaterial[];
@@ -131,25 +134,70 @@ it.each(['deepseek', 'claude', 'gpt', 'minimax'] as const)('lights the original 
   if (id === 'deepseek') expect(materials.find((m) => m.name === 'Toon face 4')?.map?.channel).toBe(1);
 });
 
-it('briefly closes and reopens the eyes, keeping them open with reduced motion', async () => {
-  const { meshes, advance, view } = await stage('minimax');
+it('uses a blank face without eyelid or eye highlights in the silhouette', async () => {
+  const { meshes } = await stage('minimax');
   const material = meshes[0].material as THREE.MeshStandardMaterial;
   const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as THREE.WebGLProgramParametersWithUniforms;
   material.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
-  expect(shader.fragmentShader).toContain('eyelids(diffuseColor.rgb');
-  const blink = shader.uniforms.blink;
-  expect(blink.value).toBe(0);
-  const cycle = Array.from({ length: 40 }, () => { advance(1); return blink.value; });
-  expect(Math.max(...cycle)).toBe(1);
-  expect(cycle.filter((v) => v > 0 && v < 1).length).toBeGreaterThan(3);
-  expect(cycle.filter((v) => v > 0).length).toBeLessThan(13);
-  expect(blink.value).toBe(0);
+  expect(shader.uniforms.chin).toBeDefined();
+  expect(shader.uniforms.blink).toBeUndefined();
+  expect(shader.fragmentShader).not.toMatch(/eyelids|glint/);
+});
+
+it.each(['deepseek', 'claude', 'doubao'] as const)('floats the sphere over the active palm on %s', async (id) => {
+  const { track, view, project, advance } = await stage(id);
+  const [x, y, z] = palms[id];
+  const left = track(x, y, z);
+  const right = track(-x, y, z);
+  const orb = scene.getObjectByName('palm-orb')!;
+  expect(orb?.visible).toBe(true);
+  const position = () => orb.getWorldPosition(new THREE.Vector3());
+  for (const shot of ['hub', 'presets', 'right_arm', 'left_arm'] as const) {
+    view(shot);
+    const palm = (shot === 'hub' || shot === 'left_arm') ? left : right;
+    const p = position();
+    expect(p.y).toBeGreaterThan(palm().y);
+    expect(p.distanceTo(palm())).toBeLessThan(.26);
+    expect(Math.abs(project(p.clone()).x)).toBeLessThan(.84);
+    advance(20);
+    expect(p.distanceTo(position())).toBeGreaterThan(.0001);
+  }
   renderer.setReducedMotion(true);
   view('head', 1);
-  for (let i = 0; i < 240; i++) {
-    advance(1);
-    expect(blink.value).toBe(0);
-  }
+  expect(orb.visible).toBe(false);
+  view('hub', 1);
+  expect(orb.visible).toBe(true);
+  const still = position();
+  advance(20);
+  expect(still.distanceTo(position())).toBeLessThan(1e-6);
+});
+
+it('opens the lens from the last projected sphere position, keeping it fixed during the pan', async () => {
+  const { view, advance } = await stage('claude');
+  const origin = composite!.uniforms.orb.value.clone() as THREE.Vector3;
+  expect(origin.z).toBeGreaterThan(.05);
+  view('presets', 1);
+  const pulse = composite!.uniforms.pulse.value as THREE.Vector3;
+  expect([pulse.x, pulse.y]).toEqual([origin.x, origin.y]);
+  expect(pulse.z).toBeLessThan(.1);
+  advance(9);
+  expect([pulse.x, pulse.y]).toEqual([origin.x, origin.y]);
+  expect(pulse.z).toBeGreaterThan(.3);
+  renderer.setReducedMotion(true);
+  view('hub', 1);
+  expect(pulse.z).toBe(1);
+});
+
+it('frames the two reaching poses from opposite low angles with a wider lens', async () => {
+  const { view } = await stage('claude');
+  view('right_arm');
+  const right = camera.position.clone();
+  const tilt = camera.quaternion.z;
+  expect(camera.fov).toBeGreaterThan(38);
+  expect(right.y).toBeLessThan(.95);
+  view('left_arm');
+  expect(right.x * camera.position.x).toBeLessThan(0);
+  expect(tilt * camera.quaternion.z).toBeLessThan(-.001);
 });
 
 it('darkens to a rim-lit silhouette during a turn and settles back into gold', async () => {
@@ -252,6 +300,7 @@ it.each(Object.keys(palms) as ModelCharacterId[])('lets the wrist drift gently r
 it('frames the face closely for the decision and profile shots', async () => {
   const { view, project } = await stage('claude');
   const faceHeight = () => project(new THREE.Vector3(0, 1.85, 0)).y - project(new THREE.Vector3(0, 1.6, 0)).y;
+  view('legs');
   const full = faceHeight();
   view('head');
   expect(faceHeight()).toBeGreaterThan(full * 2.4);

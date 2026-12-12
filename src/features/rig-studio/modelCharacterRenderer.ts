@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { CameraRig, type ShotDef } from './character/cameraRig';
-import { bindFace, type Blink } from './character/modelFace';
+import { bindSilhouetteMaterials } from './character/modelFace';
+import { PalmOrb } from './character/palmOrb';
 import { bindModelRig, BODY_ORIGINS } from './character/modelRig';
 import { SilhouettePass } from './character/silhouettePass';
 import { ModelMotion } from './character/modelMotion';
@@ -14,17 +15,20 @@ interface CharacterView {
   height: number;
   yaw: number;
   x: number;
+  pitch?: number;
+  roll?: number;
+  fov?: number;
 }
 
 const VIEWS: Record<CameraShotId, CharacterView> = {
-  hub: { center: [0, .96, 0], width: 1.6, height: 2.25, yaw: -8, x: .29 },
-  presets: { center: [-.12, .96, .12], width: 1.9, height: 2.26, yaw: 18, x: .74 },
+  hub: { center: [.09, 1.47, .13], width: 1.16, height: .94, yaw: 4, pitch: 4, roll: -4, x: .30 },
+  presets: { center: [-.10, 1.34, .2], width: 1.55, height: 1.24, yaw: -3, pitch: -2, roll: 7, fov: 38, x: .675 },
   head: { center: [-.05, 1.61, .08], width: 1.06, height: .79, yaw: 14, x: .44 },
   eyes: { center: [-.05, 1.65, .065], width: .94, height: .67, yaw: 44, x: .44 },
   throat: { center: [.06, 1.61, .10], width: 1.08, height: .82, yaw: -31, x: .44 },
   chest: { center: [0, 1.45, .16], width: 1.35, height: 1.16, yaw: -14, x: .44 },
-  right_arm: { center: [-.23, 1.14, .2], width: 2.32, height: 2.1, yaw: 15, x: .44 },
-  left_arm: { center: [.23, 1.14, .2], width: 2.32, height: 2.1, yaw: -15, x: .44 },
+  right_arm: { center: [-.12, .89, .22], width: 2.14, height: 2.26, yaw: -8, pitch: -9, roll: 9, fov: 46, x: .43 },
+  left_arm: { center: [.12, .89, .22], width: 2.14, height: 2.26, yaw: 8, pitch: -9, roll: -9, fov: 46, x: .43 },
   torso: { center: [0, 1.28, .06], width: 1.7, height: 1.64, yaw: -16, x: .44 },
   legs: { center: [0, .95, .06], width: 1.8, height: 2.36, yaw: -65, x: .44 },
 };
@@ -40,7 +44,7 @@ interface CharacterLayer {
   root: THREE.Group;
   bones: BoneMotion[];
   motion: ModelMotion;
-  blink: Blink;
+  orb: PalmOrb;
   entrance: number;
   direction: number;
 }
@@ -121,10 +125,11 @@ function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: numbe
   root.traverse((node) => {
     if (node instanceof THREE.Mesh) node.castShadow = node.receiveShadow = true;
   });
+  bindSilhouetteMaterials(root, id);
   return {
     root, bones, direction,
     motion: new ModelMotion(rig),
-    blink: bindFace(root, id),
+    orb: new PalmOrb(root, rig),
     entrance: 1,
   };
 }
@@ -145,6 +150,7 @@ export class ModelCharacterRenderer {
   private shotId: CameraShotId | null = null;
   private motionKey = -1;
   private view = VIEWS.head;
+  private roll = 0;
   private anchorX = this.view.x;
   private parallax = { x: 0, y: 0 };
   private reducedMotion = false;
@@ -203,10 +209,13 @@ export class ModelCharacterRenderer {
     this.view = VIEWS[shotId];
     const shot: ShotDef = {
       center: this.view.center, width: this.view.width, height: this.view.height,
-      yaw: this.view.yaw, pitch: 1, fov: 28,
+      yaw: this.view.yaw, pitch: this.view.pitch ?? 1, fov: this.view.fov ?? 28,
     };
     this.cameraRig.setShot(shot, { delay: .09, immediate: initial || this.reducedMotion });
-    if (initial || this.reducedMotion) this.anchorX = this.framingX();
+    if (initial || this.reducedMotion) {
+      this.anchorX = this.framingX();
+      this.roll = this.view.roll ?? 0;
+    }
     const active = this.layers.at(-1);
     active?.motion.play(shotId, this.reducedMotion);
     this.wake();
@@ -268,9 +277,11 @@ export class ModelCharacterRenderer {
   }
 
   private framingX() {
-    if (this.shotId === 'hub' || this.shotId === 'presets') return this.view.x;
-    // At the desktop minimum width, the detail column hits its 280px minimum.
-    return this.view.x - .03 * (1 - THREE.MathUtils.smoothstep(this.width, 680, 850));
+    const tight = 1 - THREE.MathUtils.smoothstep(this.width, 625, 860);
+    if (this.shotId === 'hub') return this.view.x - .042 * tight;
+    if (this.shotId === 'presets') return this.view.x + .018 * tight;
+    // Keep the face and orb in the opening between the track and the paper.
+    return this.view.x - .075 * tight;
   }
 
   private resize() {
@@ -300,6 +311,8 @@ export class ModelCharacterRenderer {
     if (this.reducedMotion) this.cameraRig.snap(() => new THREE.Vector3());
     else this.cameraRig.update(dt, () => new THREE.Vector3());
     const camera = this.cameraRig.camera;
+    this.roll = THREE.MathUtils.lerp(this.roll, this.view.roll ?? 0, ease);
+    camera.rotateZ(THREE.MathUtils.degToRad(this.roll));
     // Push in as the figure goes dark, then pull back with the reveal.
     camera.zoom = 1 + this.silhouette.eclipse * .085;
     const px = this.reducedMotion ? 0 : this.parallax.x * .45;
@@ -313,7 +326,7 @@ export class ModelCharacterRenderer {
       layer.root.rotation.set(0, -layer.direction * layer.entrance * .16 + Math.sin(this.elapsed * .7) * .012, Math.sin(this.elapsed * .9) * .003);
       layer.root.scale.y = 1 + Math.sin(this.elapsed * 1.6) * .002;
       layer.motion.update(this.reducedMotion ? 0 : dt, this.reducedMotion ? null : this.elapsed);
-      layer.blink.update(dt, this.reducedMotion);
+      layer.orb.update(this.shotId ?? 'head', dt, this.reducedMotion ? null : this.elapsed);
       for (const motion of layer.bones) {
         this.rotation.setFromAxisAngle(this.axis, Math.sin(this.elapsed * 1.5 + motion.phase) * motion.amount);
         motion.bone.quaternion.copy(motion.rest).multiply(this.rotation);
@@ -331,16 +344,16 @@ export class ModelCharacterRenderer {
       return;
     }
     if (!incoming) {
-      this.silhouette.draw(this.renderer, this.scene, camera);
+      this.silhouette.draw(this.renderer, this.scene, camera, outgoing.orb.mesh);
       return;
     }
     // Each figure needs independent depth while the arc crosses both poses.
     try {
       incoming.root.visible = false;
-      this.silhouette.draw(this.renderer, this.scene, camera);
+      this.silhouette.draw(this.renderer, this.scene, camera, outgoing.orb.mesh);
       outgoing.root.visible = false;
       incoming.root.visible = true;
-      this.silhouette.draw(this.renderer, this.scene, camera, true);
+      this.silhouette.draw(this.renderer, this.scene, camera, incoming.orb.mesh, true);
     } finally {
       outgoing.root.visible = incoming.root.visible = true;
     }

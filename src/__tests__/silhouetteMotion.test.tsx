@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../App';
@@ -62,6 +62,22 @@ describe('RigStudio page continuous transition interactions', () => {
       selectedCandidateModelId: null,
       selectedSlotId: 'head',
     });
+  });
+
+  it('places click feedback at the pointer and restarts it for keyboard activation', () => {
+    const { container } = render(<App />);
+    const marker = () => container.querySelector('.du-click');
+    fireEvent.click(screen.getByTestId('hud-card-chest'), { detail: 1, clientX: 92, clientY: 165 });
+    const first = marker();
+    expect(first).toHaveStyle({ left: '92px', top: '165px' });
+    const tab = screen.getByRole('button', { name: '总览' });
+    tab.getBoundingClientRect = () => new DOMRect(360, 16, 64, 32);
+    fireEvent.click(tab);
+    expect(marker()).not.toBe(first);
+    expect(marker()).toHaveStyle({ left: '392px', top: '32px' });
+    expect(marker()).toHaveAttribute('aria-hidden', 'true');
+    fireEvent.animationEnd(marker()!);
+    expect(marker()).toBeNull();
   });
 
   it('keeps the same 3D stage and selects the assigned model with each shot', async () => {

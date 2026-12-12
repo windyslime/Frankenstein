@@ -16,14 +16,17 @@ interface Action {
 
 // Directions are relative to the chest. The sign of X is mirrored for the right arm.
 // The hand follows the elbow, so a sleeve stays attached even on a reversed switch.
-const reach: Gesture = [[.42, -.13, .9], [.36, .31, .88], [.42, .33, .82]];
+const reach: Gesture = [[.39, -.14, .9], [.24, .42, .88], [.42, .25, .88]];
 const open: Gesture = [[.57, -.8, -.18], [.68, -.72, .12], [.6, -.8, .1]];
 const cup: Gesture = [[.16, -.76, .63], [-.5, .63, .59], [-.34, .94, .08]];
 const ACTIONS: Record<CameraShotId, Action> = {
-  hub: { spine: [0, 0, 0], head: [0, 0, 0] },
+  hub: {
+    spine: [3, 8, -3], head: [9, 10, -5], sway: [.6, .45], right: open,
+    left: [[.33, -.79, .51], [-.01, .84, .57], [.25, .42, .85]],
+  },
   presets: {
-    spine: [8, -12, -5], head: [-6, 7, 3], sway: [1, .65],
-    right: [[.38, .04, .92], [.2, .24, .95], [.35, .18, .92]], left: open,
+    spine: [10, -5, -12], head: [-1, -11, -6], sway: [1, .65],
+    right: [[.32, -.29, .92], [.2, .12, .96], [.32, .14, .92]], left: open,
   },
   head: {
     spine: [2, -3, 0], head: [5, -7, 5], sway: [.16, .6],
@@ -38,8 +41,8 @@ const ACTIONS: Record<CameraShotId, Action> = {
     left: [[.16, -.82, .54], [-.39, .78, .44], [-.27, .94, -.25]],
   },
   chest: { spine: [2, 0, 0], head: [10, 4, -2], right: cup, left: cup, sway: [.2, .2] },
-  right_arm: { spine: [2, -9, -3], head: [-2, -14, 2], right: reach, left: open, sway: [1, .65] },
-  left_arm: { spine: [2, 9, 3], head: [-2, 14, -2], left: reach, right: open, sway: [.65, 1] },
+  right_arm: { spine: [5, -6, -8], head: [-2, -15, 3], right: reach, left: open, sway: [1, .65] },
+  left_arm: { spine: [5, 6, 8], head: [-2, 15, -3], left: reach, right: open, sway: [.65, 1] },
   torso: {
     spine: [-3, 5, 0], head: [1, 8, -3], sway: [.1, .1],
     right: [[.09, -.72, .69], [-.84, .35, .41], [-.84, .4, -.34]],

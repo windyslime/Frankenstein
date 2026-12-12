@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 
-// The offscreen texture carries lighting, face shadow and grazing angle in
+// The offscreen texture carries tone, material mask and relative depth in
 // RGB, plus coverage in alpha. Composite in the final sRGB palette here.
 const fragment = /* glsl */ `
   varying vec2 vUv;
   uniform sampler2D figure;
   uniform vec2 resolution;
+  uniform vec3 orb;
+  uniform vec3 pulse;
   uniform float anchor, time, eclipse, direction;
   uniform float exchange, incoming, exchangeDir;
   const vec3 amber = vec3(1., .62, .16);
@@ -38,6 +40,9 @@ const fragment = /* glsl */ `
     bg += amber * (.07 + .28 * beam) * (orbit + .4 * trim + .53 * ticks);
     bg += amber * (.16 + .2 * eclipse) * exp(-5.2 * abs(r - .24)) * (.2 + .8 * beam);
     bg += lightGold * (.55 * dust(p, 21., .25) + .32 * dust(p, 42., .18));
+    // Concentrate flecks along soft, radiating bands.
+    float trail = pow(.5 + .5 * cos(14. * a - 2. * r + time * .13), 14.);
+    bg += lightGold * trail * (.05 + .22 * pow(hash(gl_FragCoord.xy), 7.)) * exp(-3. * r);
     return bg;
   }
 
@@ -48,38 +53,42 @@ const fragment = /* glsl */ `
     vec3 data = model.rgb / max(.001, model.a);
     // Sample coverage at screen-space distances so fingers and wisps stay
     // legible at both portrait and full length framing.
-    vec2 delta = max(1., resolution.y / 780.) / resolution;
-    vec4 nearAlpha = vec4(
-      texture2D(figure, vUv + vec2(delta.x, 0.)).a,
-      texture2D(figure, vUv - vec2(delta.x, 0.)).a,
-      texture2D(figure, vUv + vec2(0., delta.y)).a,
-      texture2D(figure, vUv - vec2(0., delta.y)).a
-    );
-    vec2 slope = vec2(nearAlpha.y - nearAlpha.x, nearAlpha.w - nearAlpha.z);
+    vec2 delta = max(.78, resolution.y / 940.) / resolution;
+    vec4 l = texture2D(figure, vUv - vec2(delta.x, 0.));
+    vec4 r = texture2D(figure, vUv + vec2(delta.x, 0.));
+    vec4 t = texture2D(figure, vUv + vec2(0., delta.y));
+    vec4 b = texture2D(figure, vUv - vec2(0., delta.y));
+    vec2 slope = vec2(l.a - r.a, b.a - t.a);
     float edge = min(1., length(slope));
-    float side = clamp(.53 + .47 * dot(slope, vec2(.8, .6)), .1, 1.);
-    float glow = 0.;
-    for (int i = 0; i < 8; ++i) {
-      float angle = float(i) * .785398;
-      vec2 d = vec2(cos(angle), sin(angle)) * delta;
-      glow += abs(model.a - texture2D(figure, vUv + d * 4.).a) * .075;
-      glow += abs(model.a - texture2D(figure, vUv + d * 10.).a) * .036;
-    }
+    float side = clamp(.62 + .38 * dot(slope, vec2(.8, .6)), .2, 1.);
+    // A fine, single-sided seam between the dark inlays and pale gold.
+    float seam = max(0., max(max(l.g, r.g), max(t.g, b.g)) - model.g);
     float sweep = p.x * direction + .28 * p.y + .15 * sin(time * .73);
     float gleam = exp(-9. * abs(sweep - .1));
-    float shade = mix(.19, .4, smoothstep(.14, .22, data.r))
-                + .19 * smoothstep(.46, .59, data.r) + .18 * data.r;
-    shade *= 1. - .98 * data.g;
-    vec3 foil = mix(vec3(.105, .09, .095), vec3(.98, .82, .48), shade);
-    foil += lightGold * (.05 + .18 * gleam) * shade;
-    vec3 ink = mix(foil, vec3(.083, .076, .078), eclipse);
-    float rim = smoothstep(.55, .96, data.b) * (.32 + .56 * eclipse);
-    ink += lightGold * rim * (1. - data.g);
-    vec3 col = backdrop(p, pixel) * (1. - model.a) + ink * model.a;
-    col += amber * glow * (.45 + .85 * eclipse + .45 * gleam);
-    col = mix(col, vec3(1., .89, .56), edge * side * (.69 + .31 * eclipse));
-    col += edge * side * lightGold * (.33 * eclipse + .13 * gleam);
-    col += vec3(1., .68, .18) * (.49 + .34 * eclipse) * exp(-10. * vUv.y - 4. * p.x * p.x);
+    float shade = data.r * (1. - .98 * data.g);
+    vec3 foil = mix(vec3(.158, .136, .09), vec3(.96, .845, .524), shade);
+    foil += lightGold * (.03 + .096 * gleam) * shade;
+    vec3 ink = mix(foil, vec3(.085, .076, .068), eclipse);
+    float gap = max(max(l.b, r.b), max(t.b, b.b)) - data.b;
+    float rim = smoothstep(.012, .033, gap) * (1. - data.g);
+    ink += lightGold * rim * (.4 + .65 * eclipse);
+    ink += lightGold * (.57 + .34 * eclipse) * seam;
+    vec3 col = mix(backdrop(p, pixel), ink, model.a);
+    col = mix(col, vec3(1., .876, .48), edge * side * (.84 + .16 * eclipse));
+    col += edge * side * lightGold * (.69 * eclipse + .09 * gleam);
+    if (orb.z > 0.) {
+      vec2 pos = (vUv - orb.xy) * vec2(resolution.x / resolution.y, 1.);
+      float distanceToOrb = length(pos);
+      float d = abs(distanceToOrb - orb.z);
+      float aura = smoothstep(.001, .05, orb.z) * (1. - eclipse);
+      float disk = 1. - smoothstep(orb.z - pixel, orb.z + pixel, distanceToOrb);
+      vec3 crystal = mix(vec3(.076, .052, .019), vec3(1., .83, .34), data.r);
+      col = mix(col, crystal, disk * model.a * (1. - smoothstep(.06, .25, abs(data.g - .5))));
+      col += aura * amber * (.26 * exp(-68. * d) + .10 * exp(-9. * d));
+      col += aura * lightGold * (.82 * exp(-d / (1.55 * pixel))
+           + .12 * exp(-190. * abs(pos.y) - 6. * d) + .04 * exp(-410. * abs(d - .042)));
+    }
+    col += vec3(1., .7, .22) * (.49 + .34 * eclipse) * exp(-10. * vUv.y - 4. * p.x * p.x);
     // During a change of identity the second pose replaces the first along
     // one curved front, never a double exposure of two whole characters.
     float alpha = 1.;
@@ -98,6 +107,23 @@ const fragment = /* glsl */ `
         alpha = mix(reveal, 1., smoothstep(.88, 1., exchange));
       }
     }
+    // Expand two luminous apertures from the LAST visible position of
+    // the sphere. Their origin stays fixed as the camera changes direction.
+    if (pulse.z < 1.) {
+      vec2 lens = (vUv - pulse.xy) * vec2(resolution.x / resolution.y, 1.);
+      float radius = length(lens);
+      float angle = atan(lens.y, lens.x + .00001);
+      float phase = pulse.z;
+      float wave = radius - (phase * 1.13 + .055);
+      float echo = wave + .29;
+      float crest = .5 + .5 * cos(2. * angle + phase * 6. * direction);
+      float strength = smoothstep(0., .12, phase) * (1. - smoothstep(.58, 1., phase));
+      float band = 1. - smoothstep(.016, .018 + pixel, abs(wave));
+      float second = 1. - smoothstep(.008, .011 + pixel, abs(echo));
+      col *= 1. - strength * .58 * smoothstep(-.32, -.03, wave) * (1. - step(0., wave));
+      col += strength * vec3(1., .94, .77) * ((.52 + .78 * crest) * band
+          + (.81 - .51 * crest) * second + .27 * exp(-15. * abs(wave)));
+    }
     col += (hash(gl_FragCoord.xy) - .5) * .023;
     gl_FragColor = vec4(col, alpha);
   }
@@ -110,6 +136,8 @@ export class SilhouettePass {
   private readonly uniforms = {
     figure: { value: this.target.texture },
     resolution: { value: new THREE.Vector2(1, 1) },
+    orb: { value: new THREE.Vector3() },
+    pulse: { value: new THREE.Vector3(0, 0, 1) },
     anchor: { value: .44 }, time: { value: 0 }, eclipse: { value: 0 },
     direction: { value: 1 }, incoming: { value: 0 },
     exchange: { value: 1 }, exchangeDir: { value: 1 },
@@ -132,6 +160,13 @@ export class SilhouettePass {
   }
 
   turn(direction: number) {
+    const { pulse, orb, anchor } = this.uniforms;
+    if (orb.value.z > .001) pulse.value.set(orb.value.x, orb.value.y, 0);
+    else pulse.value.set(anchor.value, .54, 0);
+    this.close(direction);
+  }
+
+  private close(direction: number) {
     this.age = 0;
     this.hold = .29;
     this.start = this.uniforms.eclipse.value;
@@ -139,7 +174,7 @@ export class SilhouettePass {
   }
 
   replace(direction: number) {
-    this.turn(direction);
+    this.close(direction);
     this.hold = .39;
     this.uniforms.exchange.value = 0;
     this.uniforms.exchangeDir.value = direction;
@@ -151,11 +186,15 @@ export class SilhouettePass {
   reset() {
     this.age = 1;
     this.uniforms.exchange.value = 1;
+    this.uniforms.pulse.value.z = 1;
+    this.uniforms.orb.value.z = 0;
     this.uniforms.eclipse.value = 0;
   }
 
   update(dt: number, time: number, anchor: number, reduced: boolean) {
     this.age = reduced ? 1 : this.age + dt;
+    const pulse = this.uniforms.pulse.value;
+    pulse.z = reduced ? 1 : Math.min(1, pulse.z + dt / .57);
     this.uniforms.exchange.value = reduced ? 1 : Math.min(1, this.exchange + dt / .64);
     const close = THREE.MathUtils.smoothstep(this.age, 0, .21);
     const open = THREE.MathUtils.smoothstep(this.age, this.hold, .8);
@@ -169,13 +208,20 @@ export class SilhouettePass {
     this.target.setSize(width, height);
   }
 
-  draw(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, incoming = false) {
+  draw(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, orb?: THREE.Mesh, incoming = false) {
     // Composite whole, opaque poses. Fading the individual transparent meshes
     // would reveal back faces through the eyes and the folds of the sleeves.
     try {
       renderer.setRenderTarget(this.target);
       renderer.render(scene, camera);
       renderer.setRenderTarget(null);
+      const center = this.uniforms.orb.value;
+      if (orb?.visible) {
+        center.setFromMatrixPosition(orb.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
+        const radius = -.5 * orb.scale.x * camera.projectionMatrix.elements[5] / center.z;
+        center.applyMatrix4(camera.projectionMatrix).multiplyScalar(.5).addScalar(.5);
+        center.z = radius;
+      } else center.z = 0;
       this.uniforms.incoming.value = incoming ? 1 : 0;
       renderer.autoClear = !incoming;
       renderer.render(this.scene, this.camera);
