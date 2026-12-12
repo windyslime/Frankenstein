@@ -51,6 +51,10 @@ const faceShader = /* glsl */ `
   uniform vec2 eyeRadii;
   uniform float blink, chin, forehead;
 
+  float eyeDepthMask(float depth) {
+    return smoothstep(-51.0, -32.0, depth) * (1.0 - smoothstep(14.0, 21.0, depth));
+  }
+
   // Shade the lids on the curved face itself. This remains attached through
   // head turns and is occluded by hair like the original painted eyes.
   vec3 eyelids(vec3 paint, out float lid) {
@@ -63,7 +67,7 @@ const faceShader = /* glsl */ `
     float outline = length(p * vec2(0.97 - 0.17 * corner, 0.89));
     float mask = (1.0 - smoothstep(0.95, 1.23, outline))
                * (1.0 - smoothstep(0.95, 1.25, p.y + 0.36 * curve - 0.13 * p.x))
-               * smoothstep(-51.0, -32.0, depth) * (1.0 - smoothstep(14.0, 21.0, depth))
+               * eyeDepthMask(depth)
                * smoothstep(0.0, 0.22, blink);
     float closed = -0.49 + 0.32 * curve + 0.07 * p.x + 0.08 * corner;
     float upper = mix(0.68 - 0.59 * curve + 0.15 * p.x, closed, blink);
@@ -146,8 +150,9 @@ export function bindFace(root: THREE.Group, id: ModelCharacterId) {
             float grazing = 1. - abs(dot(normal, normalize(vViewPosition)));
             vec2 pupil = (vRest.xy - eye.xy) / eyeRadii;
             float glint = (1. - smoothstep(.44, .72, abs(pupil.x)))
-                        * (1. - smoothstep(.015, .09, abs(pupil.y - .14 + .24 * pupil.x * pupil.x)));
-            shadow *= 1. - .25 * glint * (1. - blink);
+                        * (1. - smoothstep(.015, .09, abs(pupil.y - .14 + .24 * pupil.x * pupil.x)))
+                        * eyeDepthMask(depth) * (1. - blink);
+            shadow *= 1. - .25 * glint;
             light = max(light, glint * .44);
             outgoingLight = vec3(light, shadow, grazing);
             #include <opaque_fragment>
