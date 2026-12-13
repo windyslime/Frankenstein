@@ -816,11 +816,10 @@ export const useAppStore = create<AppState>()(
           const error = await apiEditTaskHistory(taskId, edit);
           if (error) return error;
         }
-        // Never replace newer conversation content with a delayed HTTP snapshot.
-        set(state => {
-          const current = state.tasks.find(t => t.id === taskId);
-          return current ? applyTaskUpdate(state, { ...current, ...edit }) : state;
-        });
+        // SSE may already have delivered this edit and a subsequent undo.
+        set(state => state.tasks.includes(target)
+          ? applyTaskUpdate(state, { ...target, ...edit })
+          : state);
       },
 
       createNewTask: (title, customWorkspacePath) => {

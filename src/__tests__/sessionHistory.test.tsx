@@ -81,13 +81,20 @@ it('archives the active session, switches project, and restores from an all-arch
   expect(history().getByText('Alpha')).toBeVisible();
 });
 
-it('skips archived sessions on startup and mode change, including updates from another window', async () => {
-  const state = useAppStore.getState();
+function mockTaskEvents() {
   const events = new EventTarget();
   vi.stubGlobal('EventSource', class {
     addEventListener = events.addEventListener.bind(events);
     close() {}
   });
+  return (task: typeof first, archived: boolean) => events.dispatchEvent(
+    new MessageEvent('task_updated', { data: JSON.stringify({ ...task, archived }) }),
+  );
+}
+
+it('skips archived sessions on startup and mode change, including updates from another window', async () => {
+  const state = useAppStore.getState();
+  const update = mockTaskEvents();
   vi.stubGlobal('fetch', async () => Response.json({
     ...state, settings: { ...state, activeTaskId: first.id, workspacePath: '/default' },
     tasks: [{ ...first, archived: true, mode: 'shangyang' }, second],
@@ -95,11 +102,25 @@ it('skips archived sessions on startup and mode change, including updates from a
   await state.hydrateFromBackend();
   state.setMode('shangyang');
   expect(useAppStore.getState()).toMatchObject({ activeTaskId: second.id, activeWorkspacePath: second.workspacePath });
-  const update = (task: typeof first, archived: boolean) => events.dispatchEvent(
-    new MessageEvent('task_updated', { data: JSON.stringify({ ...task, archived }) }),
-  );
   update(second, true);
   expect(useAppStore.getState().activeTaskId).toBe('');
   update(first, false);
   expect(useAppStore.getState()).toMatchObject({ activeTaskId: first.id, activeWorkspacePath: first.workspacePath });
+});
+
+it('keeps a newer restore when an earlier archive response arrives late', async () => {
+  const state = useAppStore.getState();
+  const update = mockTaskEvents();
+  let confirmArchive!: (res: Response) => void;
+  const pending = new Promise<Response>(resolve => { confirmArchive = resolve; });
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ ...state, settings: state }))
+    .mockReturnValueOnce(pending));
+  await state.hydrateFromBackend();
+  const request = state.editTaskHistory(first.id, { archived: true });
+  update(first, true);
+  update(first, false);
+  confirmArchive(Response.json({ ok: true, task: { ...first, archived: true } }));
+  await request;
+  expect(useAppStore.getState().tasks.find(t => t.id === first.id)?.archived).toBe(false);
 });
