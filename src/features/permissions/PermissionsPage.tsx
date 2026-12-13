@@ -1,5 +1,5 @@
-import { Check, Copy, Plus, RotateCcw, ShieldAlert } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { Check, Copy, Plus, RotateCcw, ShieldAlert, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
@@ -16,12 +16,12 @@ export function PermissionsPage() {
   const policyRules = useAppStore((s) => s.policyRules);
   const updatePolicyRuleAction = useAppStore((s) => s.updatePolicyRuleAction);
   const addPolicyRulePattern = useAppStore((s) => s.addPolicyRulePattern);
+  const removePolicyRulePattern = useAppStore((s) => s.removePolicyRulePattern);
   const resetPolicyRules = useAppStore((s) => s.resetPolicyRules);
 
   const [pendingTurbo, setPendingTurbo] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [newPatternInputs, setNewPatternInputs] = useState<Record<string, string>>({});
-  const [copied, setCopied] = useState(false);
 
   const handleSelectTier = (tier: PermissionTierId) => {
     if (tier === 'turbo') {
@@ -46,10 +46,6 @@ export function PermissionsPage() {
       ].join('\n');
     }).join('\n');
 
-    const rulesYaml = policyRules
-      .map((r) => `    ${r.id}: ${r.action}`)
-      .join('\n');
-
     return [
       `mode: ${mode}`,
       '',
@@ -59,19 +55,11 @@ export function PermissionsPage() {
       'permissions:',
       `  active_profile: ${activePermissionTier}`,
       '  approvals:',
-      rulesYaml,
+      ...policyRules.map((rule) => `    ${rule.id}: ${rule.action}`),
+      '  patterns:',
+      ...policyRules.map((rule) => `    ${rule.id}: ${JSON.stringify(rule.patterns)}`),
     ].join('\n');
   }, [mode, rigSlots, models, providers, policyRules, activePermissionTier]);
-
-  const handleCopyYaml = async () => {
-    try {
-      await navigator.clipboard.writeText(generatedYaml);
-    } catch {
-      // Clipboard may be unavailable in headless environments
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
-  };
 
   return (
     <div className="settings-workspace">
@@ -162,9 +150,17 @@ export function PermissionsPage() {
                       {rule.patterns.map((pat) => (
                         <span
                           key={pat}
-                          className="font-mono-num rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
+                          className="font-mono-num inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] pr-0.5 pl-2 text-[10.5px] text-[var(--text-secondary)]"
                         >
-                          {pat}
+                          <span className="break-all">{pat}</span>
+                          <button
+                            type="button"
+                            aria-label={`删除${rule.category}的匹配项 ${pat}`}
+                            onClick={() => removePolicyRulePattern(rule.id, pat)}
+                            className="flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--tone-danger-text)]"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
                         </span>
                       ))}
                       <div className="inline-flex items-center gap-1">
@@ -252,34 +248,7 @@ export function PermissionsPage() {
           </section>
           <details className="settings-section policy-preview">
             <summary>配置文件预览</summary>
-            <div className="flex items-center justify-between px-4 py-2">
-              <span className="font-mono-num text-xs font-medium text-[var(--text-primary)]">
-                frankenstein.yaml
-              </span>
-              <button
-                type="button"
-                onClick={handleCopyYaml}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-              >
-                {copied ? (
-                  <>
-                    <Check
-                      className="h-3 w-3 text-[var(--tone-ok-text)]"
-                      aria-hidden="true"
-                    />
-                    已复制
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden="true" />
-                    复制
-                  </>
-                )}
-              </button>
-            </div>
-            <pre className="font-mono-num max-h-80 overflow-auto px-4 pb-4 text-[11px] leading-5 text-[var(--text-secondary)] select-text">
-              {generatedYaml}
-            </pre>
+            <YamlPreview key={generatedYaml} yaml={generatedYaml} />
           </details>
 
         </div>
@@ -309,5 +278,78 @@ export function PermissionsPage() {
         onCancel={() => setConfirmReset(false)}
       />
     </div>
+  );
+}
+
+function YamlPreview({ yaml }: { yaml: string }) {
+  const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const manualText = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (status === 'failed') {
+      manualText.current?.focus();
+      manualText.current?.select();
+    }
+    if (status === 'copied') {
+      const timer = window.setTimeout(() => setStatus('idle'), 1500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [status]);
+
+  const copyYaml = async () => {
+    setStatus('copying');
+    try {
+      await navigator.clipboard.writeText(yaml);
+      setStatus('copied');
+    } catch {
+      setStatus('failed');
+    }
+  };
+
+  return (
+    <>
+      <div className="flex items-center justify-between px-4 py-2">
+        <span className="font-mono-num text-xs font-medium text-[var(--text-primary)]">
+          frankenstein.yaml
+        </span>
+        <button
+          type="button"
+          onClick={copyYaml}
+          disabled={status === 'copying'}
+          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+        >
+          {status === 'copied' ? (
+            <>
+              <Check className="h-3 w-3 text-[var(--tone-ok-text)]" aria-hidden="true" />
+              已复制
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3" aria-hidden="true" />
+              {status === 'copying' ? '复制中…' : '复制'}
+            </>
+          )}
+        </button>
+      </div>
+      {status === 'failed' ? (
+        <>
+          <p role="status" className="px-4 pb-2 text-xs text-[var(--tone-warn-text)]">
+            无法写入剪贴板，请手动复制下方配置。
+          </p>
+          <textarea
+            ref={manualText}
+            aria-label="手动复制配置"
+            readOnly
+            value={yaml}
+            wrap="off"
+            className="font-mono-num block h-80 w-full bg-[var(--bg-panel)] px-4 py-2 text-[11px] leading-5 text-[var(--text-secondary)] select-text"
+          />
+        </>
+      ) : (
+        <pre className="font-mono-num max-h-80 overflow-auto px-4 pb-4 text-[11px] leading-5 text-[var(--text-secondary)] select-text">
+          {yaml}
+        </pre>
+      )}
+    </>
   );
 }

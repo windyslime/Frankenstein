@@ -170,6 +170,7 @@ export interface AppState {
   setActivePermissionTier: (tier: PermissionTierId) => void;
   updatePolicyRuleAction: (ruleId: string, action: ApprovalAction) => void;
   addPolicyRulePattern: (ruleId: string, pattern: string) => void;
+  removePolicyRulePattern: (ruleId: string, pattern: string) => void;
   resetPolicyRules: () => void;
 }
 
@@ -1268,6 +1269,15 @@ export const useAppStore = create<AppState>()(
             ),
           };
         }),
+
+      removePolicyRulePattern: (ruleId, pattern) =>
+        set((state) => ({
+          policyRules: state.policyRules.map((r) =>
+            r.id === ruleId
+              ? { ...r, patterns: r.patterns.filter((item) => item !== pattern) }
+              : r,
+          ),
+        })),
 
       resetPolicyRules: () => set({ policyRules: INITIAL_POLICY_RULES }),
     }),
