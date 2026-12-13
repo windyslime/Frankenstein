@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { transitionStudio } from '../services/studioTransition';
+import { transitionWorkspace } from '../services/workspaceTransition';
 import { persist } from 'zustand/middleware';
 import {
   ANATOMICAL_SLOTS,
@@ -267,12 +267,7 @@ export const useAppStore = create<AppState>()(
 
       setActiveNav: (nav) => {
         const { activeNav, onboardingCompleted } = get();
-        const navigate = () => set({ activeNav: nav });
-        if (onboardingCompleted && (activeNav === 'rig') !== (nav === 'rig')) {
-          transitionStudio(navigate);
-        } else {
-          navigate();
-        }
+        transitionWorkspace(() => set({ activeNav: nav }), onboardingCompleted && activeNav !== nav);
       },
 
       setMode: (mode) =>

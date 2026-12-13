@@ -7,7 +7,7 @@ import { PermissionsPage } from './features/permissions/PermissionsPage';
 import { ProvidersPage } from './features/providers/ProvidersPage';
 import { RigStudioPage } from './features/rig-studio/RigStudioPage';
 import { WorkbenchPage } from './features/workbench/WorkbenchPage';
-import { transitionStudio } from './services/studioTransition';
+import { transitionWorkspace } from './services/workspaceTransition';
 import { useAppStore } from './store/useAppStore';
 import type { NavSection } from './types/domain';
 
@@ -29,19 +29,14 @@ export function App() {
     void hydrateFromBackend();
   }, [hydrateFromBackend]);
 
-  const openGuide = () => {
-    if (activeNav === 'rig') transitionStudio(() => setGuideRequested(true));
-    else setGuideRequested(true);
-  };
+  const openGuide = () => transitionWorkspace(() => setGuideRequested(true));
 
   const finishOnboarding = (destination?: NavSection) => {
-    const finish = () => {
+    transitionWorkspace(() => {
       if (destination) useAppStore.setState({ activeNav: destination });
       completeOnboarding();
       setGuideRequested(false);
-    };
-    if ((destination ?? activeNav) === 'rig') transitionStudio(finish);
-    else finish();
+    });
   };
 
   return (
