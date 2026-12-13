@@ -11,6 +11,7 @@ import {
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { cleanBenchmarks, cleanCatalog, cleanModels, cleanSlots, cleanTask } from '../data/legacyData';
 import { availableModels } from '../data/availableModels';
+import { isWorkBuddy, modelAllowed, workBuddyModelError } from '../services/workbuddy';
 import { useMemo } from 'react';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
 import {
@@ -76,6 +77,7 @@ export interface AppState {
   onboardingCompleted: boolean;
   backendConnected: boolean;
   supportsModelEdits: boolean;
+  workBuddyModelIds?: readonly string[];
   activeWorkspacePath: string;
   providerTestFeedback: Record<string, { ok: boolean; detail: string }>;
 
@@ -221,7 +223,7 @@ const selectPersistedSettings = (state: AppState) => ({
   theme: state.theme,
   onboardingCompleted: state.onboardingCompleted,
   mode: state.mode,
-  providers: state.providers,
+  providers: state.providers.map(({ allowedModelIds: _, ...provider }) => provider),
   models: state.models,
   activePresetId: state.activePresetId,
   rigSlots: state.rigSlots,
@@ -306,6 +308,7 @@ export const useAppStore = create<AppState>()(
         set((state) => ({
           backendConnected: true,
           supportsModelEdits: Boolean(data.supportsModelEdits),
+          workBuddyModelIds: data.workBuddyModelIds,
           activeWorkspacePath: active?.workspacePath || data.settings.workspacePath || state.activeWorkspacePath,
           mode: data.settings.mode,
           activePermissionTier: data.settings.activePermissionTier,
@@ -660,6 +663,7 @@ export const useAppStore = create<AppState>()(
             notes: '用户自定义接入端点',
           },
         };
+        if (isWorkBuddy(created)) created.allowedModelIds = get().workBuddyModelIds;
         editCatalog((state) => ({ providers: [...state.providers, created] }));
         return created;
       },
@@ -724,6 +728,7 @@ export const useAppStore = create<AppState>()(
 
       addModel: (input) => {
         const provider = get().providers.find((p) => p.id === input.providerId);
+        if (!modelAllowed(provider, input.modelId)) throw new Error(workBuddyModelError);
         const created: ModelConfig = {
           id: `model-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           providerId: input.providerId,

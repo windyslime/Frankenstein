@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ModelConfig, ProviderConfig } from '../src/types/domain';
-import { isWorkBuddy, workBuddyConfigError } from '../src/services/workbuddy';
+import { isWorkBuddy, modelAllowed, workBuddyConfigError, workBuddyModelError } from '../src/services/workbuddy';
 import { inferModelCapabilities } from './db';
 import type { SecretVault } from './keychain';
 import type { ModelToolCall, ToolDefinition } from './tools';
@@ -235,11 +235,14 @@ export async function testProviderConnection(
     const catalog = res.ok ? await readModelCatalog(res) : null;
     const latencyMs = Math.max(1, Date.now() - t0);
     if (catalog && (catalog.length || !isWorkBuddy(provider))) {
+      const count = catalog.filter(entry => modelAllowed(provider, entry.id)).length;
       return {
         ok: true,
         status: 'connected',
         latencyMs,
-        detail: `模型目录可用（${catalog.length} 个模型 · ${latencyMs}ms），对话权限需通过实际请求验证。`,
+        detail: provider.allowedModelIds
+          ? `网关已连接（${latencyMs}ms），远端目录中有 ${count} 个模型符合本机白名单。`
+          : `模型目录可用（${catalog.length} 个模型 · ${latencyMs}ms），对话权限需通过实际请求验证。`,
       };
     }
     return {
@@ -456,13 +459,16 @@ export async function syncModelsFromProviderEndpoint(
         detail: `同步失败（HTTP ${res.status}）`,
       };
     }
-    const remoteItems = await readModelCatalog(res);
+    const remote = await readModelCatalog(res);
+    const remoteItems = remote?.filter(entry => modelAllowed(provider, entry.id));
     if (!remoteItems || (!remoteItems.length && isWorkBuddy(provider))) {
       return {
         ok: false,
         models: getModels(),
         addedCount: 0,
-        detail: remoteItems ? '远端模型目录为空，请检查模型权限。' : invalidCatalog,
+        detail: !remote ? invalidCatalog : remote.length
+          ? '远端目录没有符合本机 WorkBuddy 白名单的模型，请检查模型 ID 和权限。'
+          : '远端模型目录为空，请检查模型权限。',
       };
     }
     // Merge only after the upstream response, so concurrent edits survive.
@@ -852,7 +858,8 @@ export async function streamModelCompletion(
     maxOutputTokens = 16384,
   } = opts;
 
-  const configError = workBuddyConfigError(provider);
+  const configError = workBuddyConfigError(provider) ??
+    (modelAllowed(provider, model.modelId) ? null : workBuddyModelError);
   if (configError) {
     return {
       usedRealApi: false, source: 'local-engine', text: '', reasoning: '',

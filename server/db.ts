@@ -9,6 +9,7 @@ import {
 import { INITIAL_POLICY_RULES } from '../src/data/initialPolicies';
 import { cleanBenchmarks, cleanCatalog, cleanTask } from '../src/data/legacyData';
 import { INITIAL_PROVIDERS } from '../src/data/initialProviders';
+import { isWorkBuddy, modelAllowed } from '../src/services/workbuddy';
 import type {
   AnatomicalSlotId,
   BenchmarkRow,
@@ -66,7 +67,7 @@ export class FrankensteinDatabase {
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
 
-  constructor(dataDir?: string, defaultWorkspace?: string) {
+  constructor(dataDir?: string, defaultWorkspace?: string, private readonly workBuddyModelIds?: readonly string[]) {
     this.dataDir =
       dataDir ||
       process.env.FRANKENSTEIN_DATA_DIR ||
@@ -185,7 +186,7 @@ export class FrankensteinDatabase {
     if (this.getKv<boolean>('starter_data_removed_v2')) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const models = this.getModels();
+      const models = this.getStoredModels();
       const catalog = cleanCatalog({ models, providers: this.getProviders(), rigSlots: this.getRigSlots() });
       this.saveProviders(catalog.providers);
       this.saveModels(catalog.models);
@@ -222,7 +223,7 @@ export class FrankensteinDatabase {
     if (this.getKv<boolean>('migration_model_capabilities_v2')) return;
     const providers = this.getProviders();
     const providerMap = new Map(providers.map((p) => [p.id, p]));
-    const models = this.getModels();
+    const models = this.getStoredModels();
     let changed = false;
     const updated = models.map((m) => {
       const provider = providerMap.get(m.providerId);
@@ -260,19 +261,47 @@ export class FrankensteinDatabase {
   }
 
   getProviders(): ProviderConfig[] {
-    return this.getKv<ProviderConfig[]>('providers') ?? INITIAL_PROVIDERS;
+    return this.withModelPolicy(this.getKv<ProviderConfig[]>('providers') ?? INITIAL_PROVIDERS);
+  }
+
+  withModelPolicy(providers: ProviderConfig[]): ProviderConfig[] {
+    return providers.map(({ allowedModelIds: _, ...p }) =>
+      this.workBuddyModelIds && isWorkBuddy(p) ? { ...p, allowedModelIds: this.workBuddyModelIds } : p,
+    );
   }
 
   saveProviders(providers: ProviderConfig[]): void {
-    this.setKv('providers', providers);
+    this.setKv('providers', providers.map(({ allowedModelIds: _, ...provider }) => provider));
+  }
+
+  private getStoredModels(): ModelConfig[] {
+    return this.getKv<ModelConfig[]>('models') ?? [];
   }
 
   getModels(): ModelConfig[] {
-    return this.getKv<ModelConfig[]>('models') ?? [];
+    const models = this.getStoredModels();
+    if (!this.workBuddyModelIds) return models;
+    const providers = new Map(this.getProviders().map(p => [p.id, p]));
+    return models.filter(m => modelAllowed(providers.get(m.providerId), m.modelId));
   }
 
   saveModels(models: ModelConfig[]): void {
     this.setKv('models', models);
+  }
+
+  // The client only sees the filtered catalog. Keep the rest unless its provider was removed.
+  saveVisibleModels(models: ModelConfig[]): void {
+    if (!this.workBuddyModelIds) return this.saveModels(models);
+    const providers = new Map(this.getProviders().map(p => [p.id, p]));
+    const updates = new Map(models.map(m => [m.id, m]));
+    const merged: ModelConfig[] = [];
+    for (const old of this.getStoredModels()) {
+      const edited = updates.get(old.id);
+      if (!modelAllowed(providers.get(old.providerId), old.modelId)) merged.push(old);
+      else if (edited) merged.push(edited);
+      updates.delete(old.id);
+    }
+    this.saveModels([...merged, ...updates.values()]);
   }
 
   getRigSlots(): Record<AnatomicalSlotId, RigSlotAssignment> {

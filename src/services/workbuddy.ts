@@ -6,6 +6,12 @@ export function isWorkBuddy(provider: Pick<Endpoint, 'name' | 'id'>): boolean {
   return provider.id === 'workbuddy-gateway' || /work[\s_-]*buddy/i.test(provider.name);
 }
 
+export function modelAllowed(provider: ProviderConfig | undefined, modelId: string): boolean {
+  return provider?.allowedModelIds?.includes(modelId) ?? true;
+}
+
+export const workBuddyModelError = '模型 ID 不在本机 WorkBuddy 白名单内。';
+
 export function workBuddyConfigError(provider: Endpoint): string | null {
   if (!isWorkBuddy(provider)) return null;
   if (provider.protocol !== 'openai-compatible') {

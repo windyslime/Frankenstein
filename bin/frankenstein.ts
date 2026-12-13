@@ -6,12 +6,13 @@ import readline from 'node:readline';
 import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
 import type { PermissionTierId, TaskRecord, WorkMode } from '../src/types/domain';
 import { FrankensteinDatabase } from '../server/db';
+import { loadWorkBuddyModelIds } from '../server/localWorkBuddy';
 import { SecretVault } from '../server/keychain';
 import { FrankensteinOrchestrator } from '../server/orchestrator';
 import { inspectWorkspace } from '../server/workspace';
 
 const args = process.argv.slice(2);
-const db = new FrankensteinDatabase();
+const db = new FrankensteinDatabase(undefined, undefined, loadWorkBuddyModelIds());
 const vault = new SecretVault(db.dataDir);
 
 function printHelp() {

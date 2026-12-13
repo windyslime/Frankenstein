@@ -19,15 +19,18 @@ import {
   type ProviderTestResult,
 } from './adapters';
 import { FrankensteinDatabase } from './db';
+import { loadWorkBuddyModelIds } from './localWorkBuddy';
 import { SecretVault } from './keychain';
 import { FrankensteinOrchestrator } from './orchestrator';
 import { inspectWorkspace } from './workspace';
+import { modelAllowed, workBuddyModelError } from '../src/services/workbuddy';
 
 export interface CreateServerOptions {
   dataDir?: string;
   defaultWorkspace?: string;
   port?: number;
   serveDist?: boolean;
+  workBuddyModelIds?: readonly string[];
 }
 
 function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
@@ -69,7 +72,9 @@ const MIME_MAP: Record<string, string> = {
 };
 
 export function createFrankensteinServer(options: CreateServerOptions = {}) {
-  const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace);
+  const workBuddyModelIds = options.serveDist || process.env.NODE_ENV === 'production'
+    ? undefined : options.workBuddyModelIds;
+  const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace, workBuddyModelIds);
   const vault = new SecretVault(db.dataDir);
   const orchestrator = new FrankensteinOrchestrator(db, vault);
   const sseClients = new Set<http.ServerResponse>();
@@ -178,6 +183,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           settings,
           workspace,
           supportsModelEdits: true,
+          workBuddyModelIds,
           providers: enrichProviders(db.getProviders()),
           models: db.getModels(),
           rigSlots: db.getRigSlots(),
@@ -202,6 +208,15 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           activeTaskId?: string;
         }>(req);
 
+        const edits = body.modelEdits ?? body.models;
+        if (edits?.length) {
+          const providers = body.providers ? db.withModelPolicy(body.providers) : db.getProviders();
+          const byId = new Map(providers.map(p => [p.id, p]));
+          if (edits.some(m => !modelAllowed(byId.get(m.providerId), m.modelId))) {
+            sendJson(res, 422, { ok: false, error: workBuddyModelError });
+            return;
+          }
+        }
         if (body.providers) {
           // Strip transient secret preview before saving to SQLite
           db.saveProviders(
@@ -216,10 +231,10 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           }
           // Removing a provider also removes its models, without replacing other catalogs.
           const updated = [...models.values()].filter(m => !body.providers || providers.has(m.providerId));
-          db.saveModels(updated);
+          db.saveVisibleModels(updated);
           orchestrator.events.emit('sse', { type: 'models_updated', payload: updated });
         } else if (body.models) {
-          db.saveModels(body.models);
+          db.saveVisibleModels(body.models);
         }
         if (body.rigSlots && !orchestrator.hasRunningTasks()) {
           db.saveRigSlots(body.rigSlots);
@@ -329,7 +344,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           return;
         }
         if (result.ok) {
-          db.saveModels(result.models);
+          db.saveVisibleModels(result.models);
           orchestrator.events.emit('sse', { type: 'models_updated', payload: result.models });
         }
         sendJson(res, result.ok ? 200 : 422, result);
@@ -589,6 +604,7 @@ if (isMain) {
   const port = Number(process.env.FRANKENSTEIN_PORT || 8787);
   const { server, db } = createFrankensteinServer({
     port,
+    workBuddyModelIds: loadWorkBuddyModelIds(),
     serveDist: process.env.NODE_ENV === 'production',
   });
   server.listen(port, '127.0.0.1', () => {

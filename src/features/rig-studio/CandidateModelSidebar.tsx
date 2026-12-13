@@ -1,6 +1,7 @@
 import { ChevronDown, GripVertical, Plus, Search, X } from 'lucide-react';
 import { DragEvent, type Ref, useEffect, useMemo, useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
+import { ModelIdField } from '../../components/ui/ModelIdField';
 import { providerReady } from '../../data/availableModels';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
@@ -282,11 +283,11 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                 >
                   Model ID
                 </label>
-                <input
+                <ModelIdField
                   id="qa-model-id"
-                  required
+                  provider={provider}
                   value={newModelId}
-                  onChange={(e) => setNewModelId(e.target.value)}
+                  onChange={setNewModelId}
                   placeholder="例如：MiniMax-M4"
                   className="font-mono-num w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />

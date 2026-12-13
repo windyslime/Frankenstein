@@ -1,8 +1,10 @@
 import { createFrankensteinServer } from './index';
+import { loadWorkBuddyModelIds } from './localWorkBuddy';
 
 const port = Number(process.env.FRANKENSTEIN_PORT || 8787);
 const { server, db } = createFrankensteinServer({
   port,
+  workBuddyModelIds: loadWorkBuddyModelIds(),
   serveDist: process.env.NODE_ENV === 'production',
 });
 

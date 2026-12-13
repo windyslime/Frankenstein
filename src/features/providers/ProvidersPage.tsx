@@ -12,6 +12,7 @@ import {
 import { useMemo, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
+import { ModelIdField } from '../../components/ui/ModelIdField';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { workBuddyConfigError } from '../../services/workbuddy';
 import { useAppStore } from '../../store/useAppStore';
@@ -349,6 +350,7 @@ export function ProvidersPage() {
                 <div className="flex items-center gap-1.5">
                   <h3 className="text-xs font-semibold text-[var(--text-primary)]">
                     已配置的模型
+                    {activeProvider.allowedModelIds && ' · 仅显示本机白名单'}
                   </h3>
                   <InfoTooltip
                     label="上下文阈值说明"
@@ -721,11 +723,11 @@ export function ProvidersPage() {
                 <label htmlFor="am-id" className="mb-1 block text-[var(--text-secondary)]">
                   Model ID
                 </label>
-                <input
+                <ModelIdField
                   id="am-id"
-                  required
+                  provider={activeProvider}
                   value={mId}
-                  onChange={(e) => setMId(e.target.value)}
+                  onChange={setMId}
                   placeholder="例如：glm-5-turbo"
                   className="font-mono-num w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-[var(--text-primary)] focus:outline-none"
                 />

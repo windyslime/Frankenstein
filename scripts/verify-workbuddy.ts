@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createFrankensteinServer } from '../server/index';
 import { createEmptyRig } from '../src/data/anatomicalSlots';
-import { isWorkBuddy, workBuddyConfigError } from '../src/services/workbuddy';
+import { isWorkBuddy, modelAllowed, workBuddyConfigError } from '../src/services/workbuddy';
 import type { ModelConfig, ProviderConfig, TaskRecord } from '../src/types/domain';
 
 const marker = 'WORKBUDDY_OK';
@@ -39,7 +39,9 @@ async function check() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workbuddy-check-'));
   const workspace = path.join(dir, 'workspace');
   fs.mkdirSync(workspace);
-  const app = createFrankensteinServer({ dataDir: path.join(dir, 'db'), defaultWorkspace: workspace });
+  const app = createFrankensteinServer({
+    dataDir: path.join(dir, 'db'), defaultWorkspace: workspace, workBuddyModelIds: provider.allowedModelIds,
+  });
   const { db, orchestrator, server } = app;
   const deadline = setTimeout(() => orchestrator.abortTaskRun(taskId), 180_000);
   try {
@@ -79,7 +81,8 @@ async function check() {
       return model;
     }
     const head = select(process.env.WORKBUDDY_HEAD || 'minimax-m4');
-    const executor = select(process.env.WORKBUDDY_EXECUTOR || 'deepseek-v4-pro');
+    const defaultExecutor = modelAllowed(provider, 'deepseek-v4-pro') ? 'deepseek-v4-pro' : 'deepseek-v4.1-flash';
+    const executor = select(process.env.WORKBUDDY_EXECUTOR || defaultExecutor);
     const reviewer = select(process.env.WORKBUDDY_REVIEWER || 'glm-5.4');
     if (head.id === executor.id) throw new Error('主控和主执行需使用不同模型。');
     const slots = createEmptyRig();

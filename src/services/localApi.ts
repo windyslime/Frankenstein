@@ -14,6 +14,7 @@ import type {
 
 export interface BootstrapPayload {
   supportsModelEdits?: boolean;
+  workBuddyModelIds?: readonly string[];
   settings: {
     mode: WorkMode;
     activePermissionTier: PermissionTierId;

@@ -79,6 +79,8 @@ export interface ModelConfig {
 export interface ProviderConfig {
   id: string;
   name: string;
+  /** Runtime only. The daemon supplies this for locally restricted gateways. */
+  allowedModelIds?: readonly string[];
   protocol: ProviderProtocol;
   baseUrl: string;
   apiKeyRef: string;

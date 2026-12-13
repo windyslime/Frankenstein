@@ -1,6 +1,7 @@
 import { INITIAL_MODELS } from './models';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { ProvidersPage } from '../features/providers/ProvidersPage';
+import { CandidateModelSidebar } from '../features/rig-studio/CandidateModelSidebar';
 import { afterEach, expect, it, vi } from 'vitest';
 import { useAppStore } from '../store/useAppStore';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
@@ -14,6 +15,32 @@ afterEach(() => {
   act(() => useAppStore.setState(useAppStore.getInitialState(), true));
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it.each(['providers', 'rig'])('only offers allowed upstream IDs when adding a WorkBuddy model in %s', page => {
+  const provider = { ...workbuddy, hasSecret: true, allowedModelIds: ['model-a', 'model-b'] };
+  useAppStore.setState({ providers: [provider], models: [], backendConnected: false });
+  render(page === 'providers' ? <ProvidersPage /> :
+    <CandidateModelSidebar open onSelectModel={() => {}} searchRef={null} />);
+  fireEvent.click(screen.getByRole('button', { name: page === 'providers' ? '添加模型' : '添加可用模型' }));
+  const dialog = within(screen.getByRole('dialog'));
+  const select = dialog.getByRole('combobox', { name: 'Model ID' });
+  expect(Array.from((select as HTMLSelectElement).options, o => o.value)).toEqual(['', 'model-a', 'model-b']);
+  fireEvent.change(dialog.getByLabelText(page === 'providers' ? '显示名称' : '模型名称'), { target: { value: 'A' } });
+  fireEvent.change(select, { target: { value: 'model-a' } });
+  fireEvent.click(dialog.getByRole('button', { name: page === 'providers' ? '添加模型' : '保存' }));
+  expect(useAppStore.getState().models).toMatchObject([{ modelId: 'model-a' }]);
+});
+
+it('applies the local list to a newly added WorkBuddy gateway before the first connection check', async () => {
+  const state = useAppStore.getState();
+  vi.stubGlobal('fetch', async () => Response.json({
+    ...state, settings: state, providers: [], workBuddyModelIds: ['model-a'],
+  }));
+  await state.hydrateFromBackend();
+  const created = state.addProvider(workbuddy);
+  expect(created.allowedModelIds).toEqual(['model-a']);
+  expect(state.addProvider(INITIAL_PROVIDERS[2]).allowedModelIds).toBeUndefined();
 });
 
 it('never writes a stale model list back after a connection check or permission update', async () => {
