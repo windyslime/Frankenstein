@@ -35,6 +35,8 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
 
   return (
     <header className="app-titlebar app-drag-region" data-mac={hasMacTitlebar}>
+      {/* Electron applies draggable regions in DOM order. Keep both gradients before the controls. */}
+      <span className="titlebar-tint" aria-hidden="true" />
       <div className="app-identity">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M4 10V5l4-2h8l4 2v5l-3 2v6l-5 3-5-3v-6z" stroke="currentColor" strokeWidth="1.45" strokeLinejoin="round" />

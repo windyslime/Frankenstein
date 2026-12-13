@@ -590,8 +590,7 @@
   color-scheme: dark;
   color: var(--text-primary);
 }
-.app-titlebar::before, .app-titlebar::after {
-  content: "";
+.app-titlebar::before, .titlebar-tint {
   position: absolute;
   inset: 0;
   z-index: -1;
@@ -599,10 +598,10 @@
   opacity: 0;
   transition: opacity 180ms var(--switch-ease);
 }
-.app-titlebar::before { background: linear-gradient(105deg, #19181a, #221f1d 55%, #1e1d1f); }
-.app-titlebar::after { background: linear-gradient(105deg, #080f25, #162b56 55%, #0a142c); }
+.app-titlebar::before { content: ""; background: linear-gradient(105deg, #19181a, #221f1d 55%, #1e1d1f); }
+.titlebar-tint { background: linear-gradient(105deg, #080f25, #162b56 55%, #0a142c); }
 .app-shell[data-studio="rig"] .app-titlebar::before,
-.app-shell[data-studio="rig"][data-mode="shangyang"] .app-titlebar::after { opacity: 1; }
+.app-shell[data-studio="rig"][data-mode="shangyang"] .titlebar-tint { opacity: 1; }
 .app-shell[data-studio="rig"] :is(.app-titlebar, .app-sidebar) :is(button, .chrome-button) {
   border-radius: 2px;
 }
