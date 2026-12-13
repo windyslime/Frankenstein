@@ -368,7 +368,30 @@ it('keeps a raised hand when switching from the native skeleton to a runtime rig
   expect(Math.min(...heights)).toBeGreaterThan(1.3);
 });
 
-it.each(Object.keys(palms) as ModelCharacterId[])('gathers, opens and holds both palms around the seal on %s', async id => {
+it('reveals the code sphere between the opening hands and keeps the rain moving after they settle', async () => {
+  const { view, advance } = await stage('kimi');
+  view('legs', 18);
+  const sphere = composite!.uniforms.codeSphere.value as THREE.Vector4;
+  expect(sphere.z).toBe(0);
+  advance(8);
+  const opening = sphere.z;
+  expect(opening).toBeGreaterThan(0);
+  advance(40);
+  expect(sphere.z).toBeGreaterThan(opening);
+  expect(sphere.z).toBeGreaterThan(.08);
+  const flow = sphere.w;
+  advance(40);
+  expect(sphere.w - flow).toBeCloseTo(1);
+  renderer.setReducedMotion(true);
+  view('legs', 1);
+  const paused = sphere.clone();
+  advance(40);
+  expect(sphere.toArray()).toEqual(paused.toArray());
+  view('torso', 1);
+  expect(sphere.z).toBe(0);
+});
+
+it.each(Object.keys(palms) as ModelCharacterId[])('gathers, opens and holds both palms around the code sphere on %s', async id => {
   const { view, track, advance, project, meshes } = await stage(id);
   const [x, y, z] = palms[id];
   const left = track(x, y, z);
@@ -410,11 +433,15 @@ it.each(Object.keys(palms) as ModelCharacterId[])('gathers, opens and holds both
     expect(screenX).toBeLessThan(.62);
   }
   expect(Math.abs(camera.position.x)).toBeLessThan(.03);
-  expect(composite!.uniforms.seal.value.z).toBeGreaterThan(.045);
+  const sphere = composite!.uniforms.codeSphere.value as THREE.Vector4;
+  expect(sphere.z).toBeGreaterThan(.045);
+  const radiusX = sphere.z * 760 / 1100;
+  expect(sphere.x - radiusX).toBeGreaterThan((project(right()).x + 1) / 2);
+  expect(sphere.x + radiusX).toBeLessThan((project(left()).x + 1) / 2);
   advance(150);
   expect(left().x - right().x).toBeGreaterThan(gathered + .32);
   view('head', 20);
-  expect(composite!.uniforms.seal.value.z).toBe(0);
+  expect(composite!.uniforms.codeSphere.value.z).toBe(0);
 });
 
 it('switches the palette on the same character and snaps to the open pose with reduced motion', async () => {
@@ -427,7 +454,7 @@ it('switches the palette on the same character and snaps to the open pose with r
   expect(scene.children.at(-1)).toBe(root);
   renderer.setReducedMotion(true);
   view('legs', 1);
-  expect(composite!.uniforms.seal.value.z).toBeGreaterThan(.045);
+  expect(composite!.uniforms.codeSphere.value.z).toBeGreaterThan(.045);
   const still = hand();
   expect(still.x).toBeGreaterThan(.25);
   renderer.setMode('frankenstein');
