@@ -1,4 +1,5 @@
 import { CircleHelp, Moon, Shield, Sun } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { useAppStore } from '../../store/useAppStore';
 import { InfoTooltip } from '../ui/InfoTooltip';
@@ -13,6 +14,18 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
   const setMode = useAppStore((s) => s.setMode);
   const theme = useAppStore((s) => s.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const inStudio = useAppStore(s => s.activeNav === 'rig') && !isOnboarding;
+  const nextTheme = theme === 'dark' ? '浅色' : '深色';
+  const themeHint = inStudio ? `将会话等其他页面切到${nextTheme}，分工页外观固定` : `切到${nextTheme}`;
+  const [feedback, setFeedback] = useState('');
+  useEffect(() => {
+    if (!inStudio || !feedback) {
+      setFeedback('');
+      return;
+    }
+    const timer = window.setTimeout(() => setFeedback(''), 2500);
+    return () => window.clearTimeout(timer);
+  }, [feedback, inStudio]);
   const activePermissionTier = useAppStore((s) => s.activePermissionTier);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
 
@@ -67,12 +80,16 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
         <button
           type="button"
           className="chrome-button icon-button"
-          onClick={toggleTheme}
-          aria-label={theme === 'dark' ? '切到浅色' : '切到深色'}
-          title={theme === 'dark' ? '切到浅色' : '切到深色'}
+          onClick={() => {
+            toggleTheme();
+            if (inStudio) setFeedback(`会话等页面已切到${nextTheme}，分工页外观保持不变`);
+          }}
+          aria-label={themeHint}
+          title={themeHint}
         >
           {theme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
         </button>
+        {inStudio && feedback && <span role="status" className="theme-feedback">{feedback}</span>}
       </div>
     </header>
   );

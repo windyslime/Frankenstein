@@ -6,6 +6,7 @@ import type {
   PolicyRuleItem,
   ProviderConfig,
   RigSlotAssignment,
+  TaskHistoryEdit,
   TaskRecord,
   WorkMode,
   WorkspaceInspection,
@@ -164,6 +165,23 @@ export async function apiCreateWorkspace(input: {
     return { ok: true, workspace: data.workspace };
   } catch {
     return { ok: false, error: '本地引擎未连接' };
+  }
+}
+
+export async function apiEditTaskHistory(taskId: string, edit: TaskHistoryEdit): Promise<string | undefined> {
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(edit),
+    });
+    const { ok, task, error } = await res.json() as { ok?: boolean; task?: TaskRecord; error?: string };
+    if (!res.ok || !ok || task?.id !== taskId ||
+        ('title' in edit ? task.title !== edit.title : task.archived !== edit.archived)) {
+      return error || '本地引擎未确认会话修改';
+    }
+  } catch {
+    return '无法保存会话修改，请检查本地引擎连接';
   }
 }
 

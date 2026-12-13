@@ -127,7 +127,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
 
     // Allow local dev origins cleanly
     res.setHeader('access-control-allow-origin', '*');
-    res.setHeader('access-control-allow-methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
     res.setHeader('access-control-allow-headers', 'content-type');
     if (method === 'OPTIONS') {
       res.writeHead(204);
@@ -423,6 +423,37 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         db.saveTask(saved);
         db.saveSettings({ activeTaskId: saved.id });
         sendJson(res, 200, { ok: true, task: saved });
+        return;
+      }
+
+      const historyMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+      if (method === 'PATCH' && historyMatch) {
+        const edit = await readJsonBody<{ title?: unknown; archived?: unknown }>(req);
+        const task = db.getTask(decodeURIComponent(historyMatch[1]));
+        if (!task) {
+          sendJson(res, 404, { error: '会话不存在' });
+          return;
+        }
+        // The executor holds its own copy of the record until the turn ends.
+        if (task.running || orchestrator.isTaskRunning(task.id)) {
+          sendJson(res, 409, { error: '请在任务结束后管理会话' });
+          return;
+        }
+        const singleField = edit && Object.keys(edit).length === 1;
+        if (singleField && typeof edit.title === 'string' && edit.title.trim()) {
+          task.title = edit.title.trim();
+        } else if (singleField && typeof edit.archived === 'boolean') {
+          task.archived = edit.archived;
+        } else {
+          sendJson(res, 400, { error: '请提供非空会话标题或有效的归档状态' });
+          return;
+        }
+        db.saveTask(task);
+        if (task.archived && db.getSettings().activeTaskId === task.id) {
+          db.saveSettings({ activeTaskId: '' });
+        }
+        orchestrator.events.emit('sse', { type: 'task_updated', payload: task });
+        sendJson(res, 200, { ok: true, task });
         return;
       }
 

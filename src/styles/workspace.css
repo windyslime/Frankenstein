@@ -57,6 +57,19 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .app-modes > button[aria-pressed="true"] { background: var(--bg-elevated); color: var(--text-primary); }
 .mode-help { margin-left: 4px; }
 .app-titlebar-actions { justify-self: end; gap: 5px; }
+.theme-feedback {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 12px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-size: 12px;
+  pointer-events: none;
+}
 
 .chrome-button {
   display: inline-flex;
@@ -206,6 +219,7 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   display: flex;
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
   flex-direction: column;
   margin-top: 17px;
   border-top: 1px solid var(--border-hairline);
@@ -221,24 +235,63 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   font-size: 11px;
 }
 .session-sidebar-heading h2 { font-weight: 600; }
-.session-history { min-height: 32px; overflow-y: auto; }
+.session-history {
+  display: flex;
+  flex-direction: column;
+  min-height: 122px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.history-search {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 0 7px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-surface);
+}
+.history-search input { flex: 1; min-width: 0; height: 29px; color: var(--text-primary); outline: none; }
+.history-search:focus-within { border-color: var(--accent-active); }
+.history-tabs, .history-actions { display: flex; flex-shrink: 0; gap: 3px; padding-block: 4px; }
+.history-tabs button, .history-actions button { flex: 1; }
+.session-history button { border-radius: 5px; min-height: 26px; }
+.session-history button:focus-visible { outline-offset: -2px; }
+.session-history button:disabled { opacity: .5; }
+.history-tabs button[aria-pressed="true"] { background: var(--bg-elevated); color: var(--text-primary); font-weight: 600; }
+.history-results { overflow-y: auto; min-height: 48px; }
+.history-results p { padding: 6px; overflow-wrap: anywhere; }
+.history-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  border-radius: 6px;
+}
+.history-item[data-active="true"], .history-item:hover { background: var(--bg-elevated); }
+.history-item .history-action { display: grid; place-items: center; min-width: 26px; margin-right: 3px; padding-inline: 3px; }
+.history-rename, .history-actions, .history-item p { grid-column: 1 / -1; }
+.history-rename input { color: var(--text-primary); }
+.history-rename button { display: grid; place-items: center; flex: 0 0 24px; }
+.history-item p { color: var(--tone-danger-text); }
+.session-history button:not(.session-row):enabled:hover { background: var(--bg-hover); color: var(--text-primary); }
 .session-row {
   display: grid;
   width: 100%;
   gap: 3px;
-  padding: 8px 9px;
+  padding: 7px 3px 7px 8px;
   border-radius: 5px;
   text-align: left;
 }
-.session-row:hover, .session-row[aria-pressed="true"] { background: var(--bg-elevated); }
-.session-row-title, .workspace-folder span, .session-roles dd > span:last-child {
+.session-row-meta { display: flex; min-width: 0; align-items: center; gap: 6px; font-size: 10px; }
+.session-project, .session-row-title, .workspace-folder span, .session-roles dd > span:last-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .session-row-title { color: var(--text-primary); font-size: 12px; }
-.session-row-state { color: var(--text-muted); font-size: 10px; }
+.session-row-state { flex-shrink: 0; }
 .session-row-state[data-running="true"], .session-roles [data-running="true"] dd { color: var(--accent-active); }
 
 .session-roles {
@@ -483,6 +536,16 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   :root { --sidebar-width: 126px; }
   .navigation-row { padding-inline: 9px; }
   .provider-field { grid-template-columns: minmax(110px, 26%) minmax(0, 1fr); }
+}
+
+@media (min-width: 701px) {
+  .app-sidebar:has(.session-sidebar) { min-width: 170px; }
+}
+
+@media (max-height: 660px) {
+  .app-sidebar:has(.session-sidebar) .navigation-row { min-height: 29px; }
+  .session-sidebar { margin-top: 6px; }
+  .session-sidebar-heading { padding-block: 2px; }
 }
 
 @media (max-width: 700px) {

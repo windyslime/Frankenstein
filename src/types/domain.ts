@@ -331,9 +331,12 @@ export interface WorkspaceInspection {
   diffFiles: DiffFileEvidence[];
 }
 
+export type TaskHistoryEdit = { title: string } | { archived: boolean };
+
 export interface TaskRecord {
   id: string;
   title: string;
+  archived?: boolean;
   mode: WorkMode;
   state: TaskState;
   paused: boolean;

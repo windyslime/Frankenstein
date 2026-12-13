@@ -3,10 +3,11 @@ import { ActivityRail } from '../../components/layout/ActivityRail';
 import { useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { findActiveTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { ComposerBar } from './ComposerBar';
 import { ConversationStream } from './ConversationStream';
 import { RightInspectorPane } from './RightInspectorPane';
+import { initialHistoryFilter, SessionHistory } from './SessionHistory';
 import { ShangyangTakeoverBar } from './ShangyangTakeoverBar';
 import { TaskStateStepper } from './TaskStateStepper';
 
@@ -14,7 +15,7 @@ export function WorkbenchPage() {
   const mode = useAppStore((s) => s.mode);
   const tasks = useAppStore((s) => s.tasks);
   const activeTaskId = useAppStore((s) => s.activeTaskId);
-  const setActiveTaskId = useAppStore((s) => s.setActiveTaskId);
+  const [historyFilter, setHistoryFilter] = useState(initialHistoryFilter);
   const createNewTask = useAppStore((s) => s.createNewTask);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const models = useAvailableModels();
@@ -32,7 +33,7 @@ export function WorkbenchPage() {
   const [wsInput, setWsInput] = useState('');
   const [wsError, setWsError] = useState<string | null>(null);
 
-  const activeTask = tasks.find((t) => t.id === activeTaskId) ?? tasks[0];
+  const activeTask = findActiveTask(tasks, activeTaskId);
 
   const workspaceLabel = activeTask?.workspaceLabel || activeWorkspacePath.split('/').filter(Boolean).at(-1) || '选择工作区';
 
@@ -47,6 +48,7 @@ export function WorkbenchPage() {
       }
     }
     createNewTask(newTitle, customPath);
+    setHistoryFilter(initialHistoryFilter);
     setNewTitle('');
     setCreateIsolatedDir(false);
     setCreating(false);
@@ -119,20 +121,8 @@ export function WorkbenchPage() {
             </button>
           </div>
           {activeTask && creating && createForm}
-          <div className="session-history" aria-label="会话记录">
-            {tasks.map((task) => (
-              <button
-                key={task.id}
-                type="button"
-                className="session-row"
-                aria-pressed={task.id === activeTask?.id}
-                onClick={() => setActiveTaskId(task.id)}
-              >
-                <span className="session-row-title" title={task.title}>{task.title}</span>
-                <span className="session-row-state" data-running={task.running}>{task.state}</span>
-              </button>
-            ))}
-          </div>
+          {tasks.length > 0 && <SessionHistory tasks={tasks} activeId={activeTask?.id}
+            filter={historyFilter} onFilter={setHistoryFilter} />}
 
           <details className="session-roles">
             <summary>当前分工</summary>
@@ -206,14 +196,15 @@ export function WorkbenchPage() {
 
       {!activeTask ? (
         <main className="app-content empty-workspace">
-          <h1>还没有会话</h1>
+          <h1>{tasks.length ? '所有会话均已归档' : '还没有会话'}</h1>
+          {tasks.length > 0 && <p>在会话记录中选择「已归档」即可恢复会话。</p>}
           {creating ? (
             createForm
           ) : models.length ? (
-            <button type="button" className="chrome-button primary-button" onClick={() => setCreating(true)}>创建第一条会话</button>
+            <button type="button" className="chrome-button primary-button" onClick={() => setCreating(true)}>{tasks.length ? '创建会话' : '创建第一条会话'}</button>
           ) : (
             <>
-              <p>先连接模型服务商，再开始第一条会话。</p>
+              {!tasks.length && <p>先连接模型服务商，再开始第一条会话。</p>}
               <button type="button" className="chrome-button primary-button" onClick={() => setActiveNav('providers')}>前往模型设置</button>
             </>
           )}

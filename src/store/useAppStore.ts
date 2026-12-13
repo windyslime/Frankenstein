@@ -19,6 +19,7 @@ import {
   apiCompressTask,
   apiCreateTask,
   apiCreateWorkspace,
+  apiEditTaskHistory,
   apiInspectWorkspace,
   apiMergePatch,
   apiResolvePermission,
@@ -42,6 +43,7 @@ import {
   RigSlotAssignment,
   RoleContextProfile,
   StreamItem,
+  TaskHistoryEdit,
   TaskRecord,
   TaskState,
   ThemeMode,
@@ -139,6 +141,7 @@ export interface AppState {
   clearRoleMemory: (taskId: string, roleKey?: string) => Promise<void>;
 
   setActiveTaskId: (taskId: string) => void;
+  editTaskHistory: (taskId: string, edit: TaskHistoryEdit) => Promise<string | undefined>;
   createNewTask: (title: string, customWorkspacePath?: string) => void;
   rerunLastTurn: (taskId: string) => void;
   setTaskState: (taskId: string, state: TaskState) => void;
@@ -177,6 +180,23 @@ export interface AppState {
 function nowTimeStr(): string {
   const d = new Date();
   return d.toTimeString().slice(0, 8);
+}
+
+export function findActiveTask(tasks: TaskRecord[], id: string) {
+  return tasks.find(t => t.id === id && !t.archived) ?? tasks.find(t => !t.archived);
+}
+
+// Local edits and updates from another window must choose the same fallback.
+function applyTaskUpdate(state: AppState, updated: TaskRecord) {
+  const tasks = state.tasks.some(t => t.id === updated.id)
+    ? state.tasks.map(t => t.id === updated.id ? updated : t)
+    : [updated, ...state.tasks];
+  const active = findActiveTask(tasks, state.activeTaskId);
+  return {
+    tasks,
+    activeTaskId: active?.id ?? '',
+    activeWorkspacePath: active?.workspacePath || state.activeWorkspacePath,
+  };
 }
 
 let activeEventSource: EventSource | null = null;
@@ -256,7 +276,7 @@ export const useAppStore = create<AppState>()(
       setMode: (mode) =>
         set((state) => {
           if (state.mode === mode) return state;
-          const matchingTask = state.tasks.find((task) => task.mode === mode);
+          const matchingTask = state.tasks.find((task) => !task.archived && task.mode === mode);
           const preset = state.activePresetId === ASSEMBLY_PRESET_ID
             ? undefined
             : availablePresets(availableModels(state)).find((item) => item.mode === mode);
@@ -282,10 +302,11 @@ export const useAppStore = create<AppState>()(
         const catalog = cleanCatalog(data);
         const tasks = data.tasks.map(cleanTask).filter((t): t is TaskRecord => t !== null);
 
+        const active = findActiveTask(tasks, data.settings.activeTaskId);
         set((state) => ({
           backendConnected: true,
           supportsModelEdits: Boolean(data.supportsModelEdits),
-          activeWorkspacePath: data.settings.workspacePath || state.activeWorkspacePath,
+          activeWorkspacePath: active?.workspacePath || data.settings.workspacePath || state.activeWorkspacePath,
           mode: data.settings.mode,
           activePermissionTier: data.settings.activePermissionTier,
           activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
@@ -293,7 +314,7 @@ export const useAppStore = create<AppState>()(
           policyRules: data.policyRules,
           benchmarks: cleanBenchmarks(data.benchmarks),
           tasks,
-          activeTaskId: tasks.find(t => t.id === data.settings.activeTaskId)?.id ?? tasks[0]?.id ?? '',
+          activeTaskId: active?.id ?? '',
         }));
 
         if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
@@ -305,14 +326,7 @@ export const useAppStore = create<AppState>()(
             try {
               const updated = cleanTask(JSON.parse((ev as MessageEvent).data) as TaskRecord);
               if (!updated) return;
-              set((state) => {
-                const exists = state.tasks.some((t) => t.id === updated.id);
-                return {
-                  tasks: exists
-                    ? state.tasks.map((t) => (t.id === updated.id ? updated : t))
-                    : [updated, ...state.tasks],
-                };
-              });
+              set(state => applyTaskUpdate(state, updated));
             } catch {
               // Ignore malformed SSE event
             }
@@ -781,7 +795,33 @@ export const useAppStore = create<AppState>()(
         }));
       },
 
-      setActiveTaskId: (taskId) => set({ activeTaskId: taskId }),
+      setActiveTaskId: (taskId) => set(state => {
+        const task = state.tasks.find(t => t.id === taskId && !t.archived);
+        return task ? {
+          activeTaskId: task.id,
+          activeWorkspacePath: task.workspacePath || state.activeWorkspacePath,
+        } : state;
+      }),
+
+      editTaskHistory: async (taskId, edit) => {
+        const { tasks, backendConnected } = get();
+        const target = tasks.find(t => t.id === taskId);
+        if (!target) return '会话不存在';
+        if (target.running) return '请在任务结束后管理会话';
+        if ('title' in edit) {
+          if (!edit.title.trim()) return '会话标题不能为空';
+          edit = { title: edit.title.trim() };
+        }
+        if (backendConnected) {
+          const error = await apiEditTaskHistory(taskId, edit);
+          if (error) return error;
+        }
+        // Never replace newer conversation content with a delayed HTTP snapshot.
+        set(state => {
+          const current = state.tasks.find(t => t.id === taskId);
+          return current ? applyTaskUpdate(state, { ...current, ...edit }) : state;
+        });
+      },
 
       createNewTask: (title, customWorkspacePath) => {
         const state = get();
@@ -1297,7 +1337,7 @@ export const useAppStore = create<AppState>()(
           ...catalog,
           activePresetId: ASSEMBLY_PRESET_ID,
           tasks,
-          activeTaskId: tasks.find(t => t.id === saved.activeTaskId)?.id ?? tasks[0]?.id ?? '',
+          activeTaskId: findActiveTask(tasks, saved.activeTaskId ?? '')?.id ?? '',
           benchmarks: cleanBenchmarks(saved.benchmarks ?? []),
           ...(version === 0 ? { theme: 'light' as const, onboardingCompleted: false } : {}),
         };
