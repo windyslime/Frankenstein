@@ -19,6 +19,7 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
   const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState('');
   const [connectedProvider, setConnectedProvider] = useState('');
+  const [catalogNotice, setCatalogNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
 
   const cloudProviders = providers.filter((provider) => provider.protocol !== 'local-cli');
@@ -37,6 +38,10 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
       const result = await saveProviderSecret(provider.id, secret.trim(), true);
       if (result.ok) {
         setSecret('');
+        if (provider.id === 'deepseek') {
+          const sync = useAppStore.getState().providerTestFeedback[provider.id];
+          setCatalogNotice(sync?.ok ? sync.detail : '模型目录未同步，请打开模型设置重试。');
+        }
         setConnectedProvider(provider.name);
       } else {
         setError(result.detail ?? '无法保存密钥。请检查本地引擎是否在线，再试一次。');
@@ -64,7 +69,7 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
           <>
             <div className="onboarding-intro">
               <h1 id="onboarding-title" ref={heading} tabIndex={-1}>服务商已连接</h1>
-              <p>{connectedProvider} 连接测试通过，API Key 已保存。请在模型设置中同步目录或手动添加模型。</p>
+              <p>{connectedProvider} 连接测试通过，API Key 已保存。{catalogNotice || '请在模型设置中同步目录或手动添加模型。'}</p>
             </div>
             <div className="onboarding-destinations">
               <button type="button" onClick={() => onFinish('providers')}>
