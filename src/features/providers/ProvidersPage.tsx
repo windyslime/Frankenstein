@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { ModelIdField } from '../../components/ui/ModelIdField';
@@ -65,6 +65,12 @@ export function ProvidersPage() {
 
   const activeProvider =
     providers.find((p) => p.id === selectedId) ?? providers[0];
+  const [savingSecret, setSavingSecret] = useState(false);
+  useEffect(() => {
+    setSecretInput('');
+    setEditingSecret(false);
+    setSecretNotice(null);
+  }, [activeProvider?.id]);
   const providerModels = models.filter(
     (m) => m.providerId === activeProvider?.id,
   );
@@ -147,6 +153,7 @@ export function ProvidersPage() {
               <button
                 key={p.id}
                 type="button"
+                disabled={savingSecret}
                 onClick={() => setSelectedId(p.id)}
                 className="provider-tab"
                 aria-pressed={active}
@@ -284,42 +291,46 @@ export function ProvidersPage() {
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
+                        if (savingSecret) return;
+                        setSavingSecret(true);
+                        setSecretNotice(null);
                         const res = await saveProviderSecret(
                           activeProvider.id,
                           secretInput,
                         );
+                        setSavingSecret(false);
+                        if (!res.ok) {
+                          setSecretNotice(res.detail || (backendConnected ? '保存失败' : '本地引擎未连接'));
+                          return;
+                        }
                         setSecretInput('');
                         setEditingSecret(false);
                         setSecretNotice(
-                          res.ok
-                            ? res.storedInKeychain
-                              ? '已写入系统钥匙串'
-                              : '已保存到本机受保护密钥文件'
-                            : backendConnected
-                              ? '保存失败'
-                              : '本地引擎未连接',
+                          !secretInput.trim() ? '已清除本机保存的密钥' : res.storedInKeychain ? '已写入系统钥匙串' : '已保存到本机受保护密钥文件',
                         );
                       }}
                       className="mt-2 flex gap-1.5"
                     >
                       <input
+                        disabled={savingSecret}
                         type="password"
                         aria-label={`输入 ${activeProvider.name} API Key`}
                         value={secretInput}
                         onChange={(e) => setSecretInput(e.target.value)}
-                        placeholder="粘贴 API Key（不落明文配置）"
+                        placeholder={activeProvider.id === 'deepseek' ? '粘贴官方 API Key，保存后验证并同步模型' : '粘贴 API Key'}
                         className="font-mono-num min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none"
                       />
                       <button
+                        disabled={savingSecret || (!activeProvider.hasSecret && !secretInput.trim())}
                         type="submit"
                         className="shrink-0 rounded bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)]"
                       >
-                        保存
+                        {savingSecret ? '连接中…' : activeProvider.hasSecret && !secretInput.trim() ? '清除密钥' : '保存'}
                       </button>
                     </form>
                   )}
                   {secretNotice && (
-                    <div className="mt-1.5 text-[10.5px] text-[var(--tone-ok-text)]">
+                    <div className="mt-1.5 text-[10.5px] text-[var(--text-secondary)]">
                       {secretNotice}
                     </div>
                   )}

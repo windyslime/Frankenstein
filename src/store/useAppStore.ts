@@ -482,7 +482,8 @@ export const useAppStore = create<AppState>()(
 
       saveProviderSecret: async (providerId, secret, verify) => {
         await catalogWrites;
-        const res = await apiSaveProviderSecret(providerId, secret, verify);
+        const connectDeepSeek = providerId === 'deepseek' && Boolean(secret.trim());
+        const res = await apiSaveProviderSecret(providerId, secret, connectDeepSeek || verify);
         if (!res) return { ok: false, storedInKeychain: false };
         if (res.provider) {
           set((state) => ({
@@ -491,6 +492,7 @@ export const useAppStore = create<AppState>()(
             ),
           }));
         }
+        if (res.ok && connectDeepSeek) await get().syncProviderModels(providerId);
         return { ok: res.ok, storedInKeychain: res.storedInKeychain, detail: res.detail };
       },
 

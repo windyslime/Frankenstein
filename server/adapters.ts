@@ -491,6 +491,12 @@ export async function syncModelsFromProviderEndpoint(
       const modelId = entry.id;
       const key = `${provider.id}:${modelId}`;
       const inferred = inferModelCapabilities(modelId, provider.protocol);
+      const officialDeepSeek = /^https:\/\/api\.deepseek\.com(?:\/v1)?$/.test(base) &&
+        (modelId === 'deepseek-flash' || modelId === 'deepseek-v4-pro');
+      if (officialDeepSeek) {
+        inferred.reasoning = true;
+        inferred.vision = modelId === 'deepseek-flash';
+      }
       const existing = byKey.get(key);
       // A provider's unqualified pricing fields may be per token or in USD.
       const quote = entry.currency === 'CNY' ? entry : undefined;
@@ -510,6 +516,7 @@ export async function syncModelsFromProviderEndpoint(
             ...(refreshPrices && prices),
             capabilities: {
               ...existing.capabilities,
+              ...(officialDeepSeek && { vision: inferred.vision }),
               toolCalls: existing.capabilities.toolCalls || inferred.toolCalls,
               reasoning: existing.capabilities.reasoning || inferred.reasoning,
             },
@@ -517,7 +524,7 @@ export async function syncModelsFromProviderEndpoint(
         }
       } else {
         const ctx =
-          Number(entry.context_length ?? entry.max_context_tokens) || 128000;
+          Number(entry.context_length ?? entry.max_context_tokens) || (officialDeepSeek ? 1_000_000 : 128000);
         const created: ModelConfig = {
           id: `${provider.id}:${modelId}`,
           providerId: provider.id,

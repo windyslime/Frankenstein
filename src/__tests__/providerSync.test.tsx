@@ -163,3 +163,19 @@ it('guides WorkBuddy setup away from the web console, and tests the new provider
   expect(await screen.findByText('目录已连接')).toBeInTheDocument();
   expect(writes).toEqual(['/api/state/sync', expect.stringMatching(/^\/api\/providers\/custom-\d+\/test$/)]);
 });
+
+it('verifies the DeepSeek key before syncing its catalog', async () => {
+  const provider = INITIAL_PROVIDERS.find(p => p.id === 'deepseek')!;
+  useAppStore.setState({ providers: [provider], models: [], backendConnected: true });
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json({ ok: true, storedInKeychain: true, provider }))
+    .mockResolvedValueOnce(Response.json({ ok: true, models: [], detail: '已同步官方目录' }));
+  vi.stubGlobal('fetch', request);
+  render(<ProvidersPage />);
+  fireEvent.click(screen.getByText('设置密钥'));
+  fireEvent.change(screen.getByLabelText('输入 DeepSeek API Key'), { target: { value: 'fixture' } });
+  fireEvent.click(screen.getByText('保存'));
+  await screen.findByText('已同步官方目录');
+  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ secret: 'fixture', verify: true });
+  expect(request.mock.calls[1][0]).toBe('/api/providers/deepseek/sync-models');
+});
