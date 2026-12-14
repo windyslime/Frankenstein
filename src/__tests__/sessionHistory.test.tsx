@@ -100,12 +100,18 @@ it('skips archived sessions on startup and mode change, including updates from a
     tasks: [{ ...first, archived: true, mode: 'shangyang' }, second],
   }));
   await state.hydrateFromBackend();
-  state.setMode('shangyang');
   expect(useAppStore.getState()).toMatchObject({ activeTaskId: second.id, activeWorkspacePath: second.workspacePath });
+  state.setMode('shangyang');
+  expect(useAppStore.getState()).toMatchObject({ activeTaskId: '', activeWorkspacePath: '/default' });
+  state.setActiveTaskId(first.id);
+  expect(useAppStore.getState().activeTaskId).toBe('');
   update(second, true);
   expect(useAppStore.getState().activeTaskId).toBe('');
-  update(first, false);
+  update({ ...first, mode: 'shangyang' }, false);
   expect(useAppStore.getState()).toMatchObject({ activeTaskId: first.id, activeWorkspacePath: first.workspacePath });
+  update(second, false);
+  update({ ...first, mode: 'shangyang' }, true);
+  expect(useAppStore.getState().activeTaskId).toBe('');
 });
 
 it('keeps a newer restore when an earlier archive response arrives late', async () => {

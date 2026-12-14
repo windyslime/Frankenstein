@@ -2,8 +2,9 @@ import { Archive, ArrowUp, Check, ChevronDown, FolderGit2, Shield, Square } from
 import { KeyboardEvent, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
-import { useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { coordinatorForTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { PermissionTierId, TaskRecord } from '../../types/domain';
+import { costCoverage, formatCost, taskCosts } from '../../services/pricing';
 
 interface ComposerBarProps {
   task: TaskRecord;
@@ -11,30 +12,36 @@ interface ComposerBarProps {
 
 export function ComposerBar({ task }: ComposerBarProps) {
   const mode = useAppStore((s) => s.mode);
+  const estimate = taskCosts([task]);
   const activePermissionTier = useAppStore((s) => s.activePermissionTier);
   const setActivePermissionTier = useAppStore((s) => s.setActivePermissionTier);
   const sendUserMessage = useAppStore((s) => s.sendUserMessage);
-  const abortActiveTask = useAppStore((s) => s.abortActiveTask);
-  const compressTaskHistory = useAppStore((s) => s.compressTaskHistory);
+  const send = useAppStore(s => s.sends[task.id]);
+  const controlTask = useAppStore(s => s.controlTask);
+  const control = useAppStore(s => s.taskControls[task.id]);
+  const summarizeTask = useAppStore(s => s.summarizeTask);
+  const summary = useAppStore(s => s.summaryRequests[task.id]);
+  const hasMessages = task.stream.some(item => item.kind === 'user' && item.content?.trim());
   const models = useAvailableModels();
-  const configuredCoordinatorModelId = useAppStore((s) => s.rigSlots.head.modelId);
+  const selectedId = useAppStore(s => coordinatorForTask(s, task));
+  const currentId = useAppStore(s => task.coordinatorModelId || s.rigSlots.head.modelId);
   const selectNextCoordinatorModel = useAppStore((s) => s.selectNextCoordinatorModel);
 
-  const [input, setInput] = useState('');
+  const input = useAppStore(s => s.drafts[task.id]?.text ?? '');
+  const setDraft = useAppStore(s => s.setDraft);
   const [pendingTurboConfirm, setPendingTurboConfirm] = useState(false);
   const permissionMenuRef = useRef<HTMLDetailsElement>(null);
   const activeTier = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier)!;
 
   const connected = useAppStore(s => s.backendConnected);
   const setActiveNav = useAppStore(s => s.setActiveNav);
-  const coordinatorId = [task.pendingCoordinatorModelId, configuredCoordinatorModelId, task.coordinatorModelId]
-    .find(id => models.some(m => m.id === id));
-  const canSend = connected && Boolean(coordinatorId) && !task.running;
+  const coordinator = models.find(m => m.id === selectedId);
+  const switching = coordinator && selectedId !== currentId;
+  const canSend = connected && coordinator && !task.running && !send?.pending;
 
   const handleSend = () => {
     if (!input.trim() || !canSend) return;
-    sendUserMessage(task.id, input);
-    setInput('');
+    void sendUserMessage(task.id);
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -81,40 +88,44 @@ export function ComposerBar({ task }: ComposerBarProps) {
 
             <button
               type="button"
-              disabled={!connected || !models.length}
-              onClick={() => compressTaskHistory(task.id)}
+              disabled={!connected || !hasMessages || task.running || send?.pending || summary?.pending}
+              title="保存任务简报中的目标、决策和待办，不调用模型，也不压缩上下文"
+              onClick={() => void summarizeTask(task.id)}
               className="chrome-button compress-button"
             >
               <Archive
                 className="h-3 w-3"
                 aria-hidden="true"
               />
-              压缩上下文
+              {summary?.pending ? '正在生成摘要…' : '生成本地摘要'}
             </button>
           </div>
 
-          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-            花费 ¥{task.spentCny.toFixed(2)} / ¥{task.budgetCny.toFixed(2)}
+          <span className="tabular-nums text-[11px] text-[var(--text-muted)]" title={costCoverage(estimate)}>
+            {formatCost(estimate)}　/　预算 ¥{task.budgetCny.toFixed(2)}
           </span>
         </div>
 
-        {(!connected || !coordinatorId) && (
+        {summary?.error && <p className="composer-notice" role="alert">生成摘要失败，{summary.error}</p>}
+        {(!connected || !coordinator) && (
           <p className="composer-notice" role="status">
-            {!connected ? '本地引擎未连接，暂时无法发送。' : models.length ? '请选择主控模型。' : '暂无可用模型。'}
+            {!connected ? '本地引擎未连接，暂时无法发送。' : selectedId ? '所选主控模型不可用，请重新选择。' : models.length ? '请选择主控模型。' : '暂无可用模型。'}
             {!models.length && <button type="button" onClick={() => setActiveNav('providers')}>前往模型设置</button>}
           </p>
         )}
+        {switching && !send && <p className="composer-notice" role="status">已选 {coordinator.name}，下一条消息起生效</p>}
+        {send?.error && <p className="composer-notice" role="alert">发送失败，{send.error}</p>}
         <div className="composer-input">
           <textarea
-            rows={3}
+            rows={2}
             aria-label="输入任务或回复"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => setDraft(task.id, e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={
               mode === 'frankenstein'
-                ? '描述任务或继续追问（⌘ + Enter 发送）'
-                : '描述调研、整理或电脑操作任务（⌘ + Enter 发送）'
+                ? '输入任务或追问…'
+                : '描述要调研或整理的内容…'
             }
             className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none select-text"
           />
@@ -161,16 +172,17 @@ export function ComposerBar({ task }: ComposerBarProps) {
             </details>
 
             <div className="composer-send-controls">
-              {task.pendingCoordinatorModelId && <span className="pending-switch">下轮生效</span>}
+              {send?.pending ? <span className="pending-switch">等待发送确认</span>
+                : switching && <span className="pending-switch">下轮生效</span>}
               <label className="toolbar-select coordinator-select" title="切换主控模型，下一条消息起生效">
                 <select
                   aria-label="切换主控模型"
                   className="select-clean"
-                  value={coordinatorId ?? ''}
-                  disabled={!models.length}
+                  value={coordinator?.id ?? ''}
+                  disabled={!models.length || send?.pending}
                   onChange={(event) => selectNextCoordinatorModel(task.id, event.target.value)}
                 >
-                  {!coordinatorId && <option value="" disabled>{models.length ? '选择主控' : '暂无模型'}</option>}
+                  {!coordinator && <option value="" disabled>{models.length ? '选择主控' : '暂无模型'}</option>}
                   {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
                 </select>
                 <ChevronDown size={13} aria-hidden="true" />
@@ -178,7 +190,8 @@ export function ComposerBar({ task }: ComposerBarProps) {
               {task.running ? (
                 <button
                   type="button"
-                  onClick={() => void abortActiveTask(task.id)}
+                  disabled={control?.action === 'abort' && !control.error}
+                  onClick={() => void controlTask(task.id, 'abort')}
                   className="composer-send-button"
                   aria-label="停止"
                   title="停止"
@@ -192,7 +205,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
                   disabled={!input.trim() || !canSend}
                   className="composer-send-button"
                   aria-label="发送"
-                  title="发送"
+                  title="发送（⌘ / Ctrl + Enter）"
                 >
                   <ArrowUp size={18} aria-hidden="true" />
                 </button>

@@ -1,20 +1,21 @@
 import { FolderGit2, PanelRight, Plus, SlidersHorizontal } from 'lucide-react';
 import { ActivityRail } from '../../components/layout/ActivityRail';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { modeNames, useTaskNavigation } from '../../components/layout/useTaskNavigation';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { findActiveTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { type SessionReservation, findActiveTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { ComposerBar } from './ComposerBar';
 import { ConversationStream } from './ConversationStream';
 import { RightInspectorPane } from './RightInspectorPane';
 import { initialHistoryFilter, SessionHistory } from './SessionHistory';
-import { ShangyangTakeoverBar } from './ShangyangTakeoverBar';
 import { TaskStateStepper } from './TaskStateStepper';
 
 export function WorkbenchPage() {
   const mode = useAppStore((s) => s.mode);
-  const tasks = useAppStore((s) => s.tasks);
+  const tasks = useAppStore(s => s.tasks);
   const activeTaskId = useAppStore((s) => s.activeTaskId);
+  const { openTask, notice } = useTaskNavigation();
   const [historyFilter, setHistoryFilter] = useState(initialHistoryFilter);
   const createNewTask = useAppStore((s) => s.createNewTask);
   const rigSlots = useAppStore((s) => s.rigSlots);
@@ -23,31 +24,50 @@ export function WorkbenchPage() {
   const setInspectorTab = useAppStore((s) => s.setInspectorTab);
   const activeWorkspacePath = useAppStore((s) => s.activeWorkspacePath);
   const switchWorkspacePath = useAppStore((s) => s.switchWorkspacePath);
-  const createWorkspaceForTask = useAppStore((s) => s.createWorkspaceForTask);
+  const createAndSwitchWorkspace = useAppStore((s) => s.createAndSwitchWorkspace);
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [createIsolatedDir, setCreateIsolatedDir] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [reservation, setReservation] = useState<SessionReservation>();
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
   const [wsError, setWsError] = useState<string | null>(null);
 
-  const activeTask = findActiveTask(tasks, activeTaskId);
+  const activeTask = findActiveTask(tasks, activeTaskId, mode);
+  const hasModeTasks = tasks.some(t => t.mode === mode);
+
+  // Keep the shared list mounted so keyboard focus, scroll and search survive.
+  useEffect(() => {
+    setCreating(false);
+    setSubmitting(false);
+    setNewTitle('');
+    setCreateIsolatedDir(false);
+    setReservation(undefined);
+    setCreateError(null);
+    setEditingWs(false);
+    setWsError(null);
+  }, [mode]);
 
   const workspaceLabel = activeTask?.workspaceLabel || activeWorkspacePath.split('/').filter(Boolean).at(-1) || '选择工作区';
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
-    let customPath: string | undefined;
-    if (createIsolatedDir) {
-      const created = await createWorkspaceForTask(newTitle.trim(), true);
-      if (created.ok && created.path) {
-        customPath = created.path;
-      }
+    if (submitting || !newTitle.trim()) return;
+    setSubmitting(true);
+    const result = await createNewTask(newTitle, createIsolatedDir, reservation);
+    if (useAppStore.getState().mode !== mode) return;
+    setSubmitting(false);
+    if (!result.ok) {
+      setCreateError(result.error);
+      setReservation(result.retry);
+      return;
     }
-    createNewTask(newTitle, customPath);
+    setCreateError(null);
+    setReservation(undefined);
     setHistoryFilter(initialHistoryFilter);
     setNewTitle('');
     setCreateIsolatedDir(false);
@@ -57,6 +77,7 @@ export function WorkbenchPage() {
   const handlePickWorkspace = async () => {
     if (window.frankensteinDesktop?.pickDirectory) {
       const picked = await window.frankensteinDesktop.pickDirectory();
+      if (useAppStore.getState().activeTaskId !== activeTaskId || useAppStore.getState().mode !== mode) return;
       if (picked) {
         setWsError(null);
         const res = await switchWorkspacePath(picked);
@@ -83,7 +104,7 @@ export function WorkbenchPage() {
 
   const handleCreateAndSwitchWorkspace = async () => {
     if (!wsInput.trim()) return;
-    const res = await createWorkspaceForTask(wsInput.trim(), false);
+    const res = await createAndSwitchWorkspace(wsInput.trim());
     if (res.ok) {
       setEditingWs(false);
       setWsError(null);
@@ -94,12 +115,26 @@ export function WorkbenchPage() {
 
   const createForm = (
     <form onSubmit={handleCreate} className="sidebar-form session-create-form">
-      <input autoFocus required aria-label="新会话标题" value={newTitle} onChange={e => setNewTitle(e.target.value)} placeholder="任务标题" />
+      <input autoFocus required disabled={submitting} aria-label="新会话标题" value={newTitle} onChange={e => {
+        setNewTitle(e.target.value);
+        setReservation(undefined);
+      }} placeholder="任务标题" />
       <label>
-        <input type="checkbox" checked={createIsolatedDir} onChange={e => setCreateIsolatedDir(e.target.checked)} />
+        <input type="checkbox" disabled={submitting} checked={createIsolatedDir} onChange={e => {
+          setCreateIsolatedDir(e.target.checked);
+          setReservation(undefined);
+        }} />
         同时新建独立工作区目录
       </label>
-      <button type="submit" className="chrome-button primary-button">新建</button>
+      {createError && <p role="alert" className="text-xs text-[var(--tone-danger-text)] [overflow-wrap:anywhere]">
+        {createError}。{reservation?.workspacePath ? `重试将使用目录 ${reservation.workspacePath}`
+          : createIsolatedDir ? '请修改标题或重试。' : `确认使用当前目录 ${activeWorkspacePath || '（尚未选择）'}？`}
+      </p>}
+      <button type="submit" className="chrome-button primary-button"
+        disabled={submitting || !newTitle.trim() || Boolean(createError && !reservation && !createIsolatedDir && !activeWorkspacePath)}>
+        {submitting ? '创建中…' : !createError ? '新建' : reservation ? '重试保存会话'
+          : createIsolatedDir ? '重试创建独立目录' : '确认使用当前目录并新建'}
+      </button>
     </form>
   );
 
@@ -121,7 +156,7 @@ export function WorkbenchPage() {
             </button>
           </div>
           {activeTask && creating && createForm}
-          {tasks.length > 0 && <SessionHistory tasks={tasks} activeId={activeTask?.id}
+          {tasks.length > 0 && <SessionHistory tasks={tasks} activeId={activeTask?.id} onOpen={openTask}
             filter={historyFilter} onFilter={setHistoryFilter} />}
 
           <details className="session-roles">
@@ -129,10 +164,12 @@ export function WorkbenchPage() {
             <dl>
               {ANATOMICAL_SLOTS.map((slot) => {
                 const assignment = rigSlots[slot.id];
-                const model = models.find((item) => item.id === assignment.modelId);
+                const modelId = slot.id === 'head' && activeTask?.coordinatorModelId
+                  ? activeTask.coordinatorModelId : assignment.modelId;
+                const model = models.find((item) => item.id === modelId);
                 const role = (activeTask?.mode ?? mode) === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
                 return (
-                  <div key={slot.id} data-running={assignment.runtimeStatus === 'running' || assignment.runtimeStatus === 'reviewing'}>
+                  <div key={slot.id} data-running={activeTask?.running && !activeTask.paused && (assignment.runtimeStatus === 'running' || assignment.runtimeStatus === 'reviewing')}>
                     <dt>{role}</dt>
                     <dd title={model?.name}>
                       {model && <ProviderBrandIcon providerId={model.providerId} modelId={model.modelId} name={model.name} className="size-3 shrink-0" />}
@@ -196,12 +233,13 @@ export function WorkbenchPage() {
 
       {!activeTask ? (
         <main className="app-content empty-workspace">
-          <h1>{tasks.length ? '所有会话均已归档' : '还没有会话'}</h1>
-          {tasks.length > 0 && <p>在会话记录中选择「已归档」即可恢复会话。</p>}
+          <h1>{hasModeTasks ? `${modeNames[mode]}会话均已归档` : '还没有会话'}</h1>
+          {hasModeTasks ? <p>在会话记录中选择「已归档」即可恢复会话。</p>
+            : tasks.length > 0 && <p>在{modeNames[mode]}模式中新建会话，或从左侧打开其他模式的任务。</p>}
           {creating ? (
             createForm
-          ) : models.length ? (
-            <button type="button" className="chrome-button primary-button" onClick={() => setCreating(true)}>{tasks.length ? '创建会话' : '创建第一条会话'}</button>
+          ) : models.length || tasks.length ? (
+            <button type="button" className="chrome-button primary-button" onClick={() => setCreating(true)}>新建{modeNames[mode]}会话</button>
           ) : (
             <>
               {!tasks.length && <p>先连接模型服务商，再开始第一条会话。</p>}
@@ -213,6 +251,7 @@ export function WorkbenchPage() {
         <div className="app-content conversation-workspace">
           <header className="workspace-toolbar conversation-toolbar">
             <h1 title={activeTask.title}>{activeTask.title}</h1>
+            <TaskStateStepper task={activeTask} />
             <button
               type="button"
               className="chrome-button"
@@ -224,11 +263,9 @@ export function WorkbenchPage() {
               <PanelRight size={17} aria-hidden="true" /> <span>任务详情</span>
             </button>
           </header>
-          <div className="conversation-editor">
+          <div className="conversation-editor" key={activeTask.id}>
             <main className="conversation-document">
-              <TaskStateStepper task={activeTask} />
-              {(mode === 'shangyang' || activeTask.mode === 'shangyang') && <ShangyangTakeoverBar />}
-              <ConversationStream task={activeTask} onOpenEvidence={() => {
+              <ConversationStream task={activeTask} modeNotice={notice} onOpenEvidence={() => {
                 setInspectorTab('evidence');
                 setInspectorOpen(true);
               }} />

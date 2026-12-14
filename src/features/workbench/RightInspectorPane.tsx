@@ -2,6 +2,7 @@ import { Brain, CheckCircle2, Download, Eye, EyeOff, FileCode, Terminal, Trash2 
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { useAppStore } from '../../store/useAppStore';
 import { RoleContextProfile, TaskRecord } from '../../types/domain';
+import { costCoverage, eventCostLabel, formatCost, taskCosts } from '../../services/pricing';
 
 interface RightInspectorPaneProps {
   task: TaskRecord;
@@ -29,12 +30,13 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
   const clearRoleMemory = useAppStore((s) => s.clearRoleMemory);
 
   const activeDiff = task.diffFiles[selectedDiffFileIdx] ?? task.diffFiles[0];
+  const estimate = taskCosts([task]);
 
   const handleExportReport = () => {
     const md = [
       `# ${task.title}`,
       `- 模式：${task.mode === 'frankenstein' ? '弗兰肯斯坦' : '商鞅'}`,
-      `- 状态：${task.state}`,
+      `- 状态：${task.paused ? '已暂停' : task.state}`,
       `- 工作区：${task.workspaceLabel} (${task.branchOrCollection})`,
       '',
       '## 需求目标',
@@ -46,9 +48,10 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
       ),
       '',
       '## 执行记录',
+      `估算费用 ${formatCost(estimate)}。${costCoverage(estimate)}`,
       ...task.ledger.map(
         (e) =>
-          `- #${String(e.seq).padStart(2, '0')} [${e.time}] ${e.actor} (${e.model}): ${e.detail}`,
+          `- #${String(e.seq).padStart(2, '0')} [${e.time}] ${e.actor} (${e.model}): ${e.detail} ${eventCostLabel(e)}`,
       ),
     ].join('\n');
 
@@ -383,11 +386,22 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                         <span>{rp.roleTitle}</span>
                         {rp.isCustomRole && (
                           <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)]">
                             动态新增
+                          </span>
+                        )}
+                        {!rp.isCustomRole && task.slotAssignments?.[rp.slotId] && (
+                          <span
+                            className="font-mono-num rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[9.5px] font-normal text-[var(--text-secondary)]"
+                            title={task.slotAssignments[rp.slotId]?.reason}
+                          >
+                            本会话选配
+                            {typeof task.slotAssignments[rp.slotId]?.matchScore === 'number'
+                              ? ` · ${Math.round(task.slotAssignments[rp.slotId]!.matchScore!)}分`
+                              : ''}
                           </span>
                         )}
                       </div>
@@ -533,6 +547,9 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
               </button>
             </div>
 
+            <p className="break-words text-xs text-[var(--text-secondary)]">
+              估算费用 {formatCost(estimate)}。{costCoverage(estimate)}
+            </p>
             <div className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
               {task.ledger.map((ev) => (
                 <div key={ev.seq} className="px-3 py-2 text-[11.5px] select-text">
@@ -542,7 +559,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     </span>
                     <span>
                       {ev.time}
-                      {ev.costCny > 0 ? ` · ¥${ev.costCny.toFixed(2)}` : ''}
+                      {ev.type === 'usage' || ev.tokens || ev.costCny ? ` · ${eventCostLabel(ev)}` : ''}
                     </span>
                   </div>
                   <div className="mt-0.5 text-[var(--text-primary)]">{ev.detail}</div>

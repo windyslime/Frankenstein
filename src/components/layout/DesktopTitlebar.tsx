@@ -1,4 +1,4 @@
-import { CircleHelp, Moon, Shield, Sun } from 'lucide-react';
+import { BookOpenText, CircleHelp, CodeXml, Moon, Shield, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { useAppStore } from '../../store/useAppStore';
@@ -48,15 +48,15 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
       {isOnboarding ? <span className="onboarding-window-title">新手引导</span> : (
         <div role="group" aria-label="切换工作模式" className="app-modes app-no-drag">
           <button type="button" onClick={() => setMode('frankenstein')} aria-pressed={mode === 'frankenstein'}>
-            弗兰肯斯坦
+            {!inStudio && <CodeXml size={15} aria-hidden="true" />}弗兰肯斯坦
           </button>
           <button type="button" onClick={() => setMode('shangyang')} aria-pressed={mode === 'shangyang'}>
-            商鞅
+            {!inStudio && <BookOpenText size={14} aria-hidden="true" />}商鞅
           </button>
           <span className="mode-help">
             <InfoTooltip
               label="两个模式的区别"
-              content="弗兰肯斯坦用于写代码、改仓库和跑测试。商鞅用于查资料、整理文档以及控制浏览器和本机软件。"
+              content="弗兰肯斯坦用于开发和测试，商鞅用于调研和整理文档。打开历史会话时，会自动切换到该任务的模式。"
             />
           </span>
         </div>

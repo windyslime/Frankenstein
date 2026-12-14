@@ -9,6 +9,7 @@ import {
   FileDiff,
   GitBranch,
   Loader2,
+  Pause,
   PlusCircle,
   ShieldAlert,
   ShieldCheck,
@@ -19,18 +20,20 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
+import { ACTION_SKILL_SHORT_LABELS } from '../../data/modelCharacters';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { useAppStore } from '../../store/useAppStore';
 import { StreamItem, TaskRecord } from '../../types/domain';
 
 interface ConversationStreamProps {
   task: TaskRecord;
+  modeNotice?: string;
   onOpenEvidence: () => void;
 }
 
 type StreamFilter = 'all' | 'dialogue' | 'governance';
 
-export function ConversationStream({ task, onOpenEvidence }: ConversationStreamProps) {
+export function ConversationStream({ task, modeNotice, onOpenEvidence }: ConversationStreamProps) {
   const models = useAppStore((s) => s.models);
   const answerInterview = useAppStore((s) => s.answerInterview);
   const selectPlanCandidate = useAppStore((s) => s.selectPlanCandidate);
@@ -38,7 +41,7 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
   const mergeVerdictPatch = useAppStore((s) => s.mergeVerdictPatch);
 
   const [filter, setFilter] = useState<StreamFilter>('all');
-  const [expandedCompressionIds, setExpandedCompressionIds] = useState<
+  const [expandedSummaryIds, setExpandedSummaryIds] = useState<
     Record<string, boolean>
   >({});
   const [expandedReasoningIds, setExpandedReasoningIds] = useState<
@@ -53,22 +56,23 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
   const scrollRef = useRef<HTMLDivElement>(null);
   const followingLatest = useRef(true);
   const previousTaskId = useRef<string | null>(null);
-  const previousUserMessageId = useRef<string | undefined>(undefined);
+  const previousUserActionId = useRef<string | undefined>(undefined);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) return;
     const changedTask = previousTaskId.current !== task.id;
-    const lastUserMessageId = task.stream.filter((item) => item.kind === 'user').at(-1)?.id;
-    const sentMessage = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current;
+    const lastUserActionId = task.stream
+      .filter(item => item.kind === 'user' || item.kind === 'task_summary').at(-1)?.id;
+    const newUserAction = lastUserActionId && lastUserActionId !== previousUserActionId.current;
     previousTaskId.current = task.id;
-    previousUserMessageId.current = lastUserMessageId;
-    if (changedTask || sentMessage) followingLatest.current = true;
+    previousUserActionId.current = lastUserActionId;
+    if (changedTask || newUserAction) followingLatest.current = true;
     if (followingLatest.current) scroll.scrollTop = scroll.scrollHeight;
   }, [task.id, task.stream, filter]);
 
   const visibleItems = task.stream.filter((item) => {
-    if (filter === 'all') return true;
+    if (filter === 'all' || item.kind === 'task_summary' || item.kind === 'compression') return true;
     if (filter === 'dialogue') {
       return (
         item.kind === 'user' ||
@@ -80,15 +84,14 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
     }
     return (
       item.kind === 'permission' ||
-      item.kind === 'compression' ||
       item.kind === 'model_switch' ||
       item.kind === 'role_spawn' ||
       item.kind === 'patch'
     );
   });
 
-  const toggleCompression = (id: string) => {
-    setExpandedCompressionIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleSummary = (id: string) => {
+    setExpandedSummaryIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
   const toggleReasoning = (id: string) => {
@@ -111,8 +114,8 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
     const matchedModel = findModelByName(item.modelName);
     const srcText = sourceLabel(item.executionSource);
     return (
-      <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-2">
+      <div className="message-byline">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           {matchedModel && (
             <ProviderBrandIcon
               providerId={matchedModel.providerId}
@@ -121,25 +124,26 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
               className="h-3.5 w-3.5 shrink-0"
             />
           )}
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+          <span className="font-semibold text-[var(--text-primary)]">
             {item.roleTitle ?? '系统'}
           </span>
-          <span className="font-medium text-[var(--text-primary)]">
+          <span className="text-[var(--text-secondary)]">
             {item.modelName}
           </span>
-          {item.streaming && (
+          {item.streaming && task.paused && <span className="text-[var(--text-muted)]">已暂停</span>}
+          {item.streaming && !task.paused && (
             <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--accent-active)]">
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
               执行中
             </span>
           )}
           {!item.streaming && srcText && (
-            <span className="text-[10px] text-[var(--text-muted)]">
+            <span className="message-source">
               {srcText}
             </span>
           )}
         </div>
-        <div className="font-mono-num flex items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+        <div className="message-metrics tabular-nums">
           {item.tokens ? <span>{item.tokens} tok</span> : null}
           {item.latencyMs ? <span>{item.latencyMs}ms</span> : null}
           <span>{item.timestamp}</span>
@@ -175,9 +179,11 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
           ))}
         </div>
 
-        <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-          第 {task.turnCount} 轮 · {task.stream.length} 条记录
-        </span>
+        {modeNotice ? <div className="mode-notice" role="status">{modeNotice}</div> : (
+          <span className="tabular-nums text-xs text-[var(--text-muted)]">
+            第 {task.turnCount} 轮 · {task.stream.length} 条记录
+          </span>
+        )}
       </div>
 
       {/* Main Message Stream */}
@@ -203,7 +209,7 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                   <div className="user-message">
                     <p className="whitespace-pre-wrap">{item.content}</p>
                   </div>
-                  <span className="font-mono-num pr-1 text-[10px] text-[var(--text-muted)]">
+                  <span className="tabular-nums pr-1 text-[11px] text-[var(--text-muted)]">
                     {item.timestamp}
                   </span>
                 </div>
@@ -237,13 +243,14 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
               );
             }
 
-            if (item.kind === 'compression' && item.compression) {
-              const cmp = item.compression;
-              const expanded = Boolean(expandedCompressionIds[item.id]);
+            const summary = item.kind === 'task_summary' ? item.summary
+              : item.kind === 'compression' ? item.compression : undefined;
+            if (summary) {
+              const expanded = Boolean(expandedSummaryIds[item.id]);
               return (
                 <div
                   key={item.id}
-                  data-testid="compression-banner"
+                  data-testid="summary-banner"
                   className="stream-entry text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -253,19 +260,19 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                         aria-hidden="true"
                       />
                       <span className="font-medium text-[var(--text-primary)]">
-                        已自动压缩早期对话
+                        本地摘要
                       </span>
-                      <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                        {cmp.eventRange} · {(cmp.beforeTokens / 1000).toFixed(1)}K →{' '}
-                        {(cmp.afterTokens / 1000).toFixed(1)}K
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        来自任务简报，未调用模型，未压缩上下文
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => toggleCompression(item.id)}
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      aria-expanded={expanded}
+                      onClick={() => toggleSummary(item.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     >
-                      查看摘要
+                      {expanded ? '收起摘要' : '查看摘要'}
                       {expanded ? (
                         <ChevronUp className="h-3 w-3" aria-hidden="true" />
                       ) : (
@@ -280,16 +287,17 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                         <span className="font-medium text-[var(--text-primary)]">
                           保留需求：
                         </span>
-                        {cmp.preservedRequirements.join('；')}
+                        {summary.preservedRequirements.join('；')}
                       </div>
                       <div>
                         <span className="font-medium text-[var(--text-primary)]">
                           已定事项：
                         </span>
-                        {cmp.preservedDecisions.join('；') || '无'}
+                        {summary.preservedDecisions.join('；') || '无'}
                       </div>
-                      <div className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                        整理模型：{cmp.compressionModel} · 对应片段：{cmp.sourceRefs.join(', ')}
+                      <div>
+                        <span className="font-medium text-[var(--text-primary)]">待办事项：</span>
+                        {summary.pendingItems.join('；') || '无'}
                       </div>
                     </div>
                   )}
@@ -302,6 +310,7 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
               return (
                 <div
                   key={item.id}
+                  data-testid="role-spawn-card"
                   className="stream-entry flex items-center justify-between gap-2 text-[11.5px]"
                 >
                   <div className="flex flex-wrap items-center gap-2">
@@ -314,6 +323,21 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                         ? `分工已调整 · ${rs.newRoleTitle}`
                         : `临时增加分工：${rs.newRoleTitle}（${rs.assignedModelName}）`}
                     </span>
+                    {rs.scope === 'task' && (
+                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        仅本会话
+                      </span>
+                    )}
+                    {rs.matchedSkills && rs.matchedSkills.length > 0 && (
+                      <span className="font-mono-num rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)]">
+                        {rs.matchedSkills
+                          .map((sk) => ACTION_SKILL_SHORT_LABELS[sk] ?? sk)
+                          .join(' / ')}
+                        {typeof rs.matchScore === 'number'
+                          ? ` · 匹配 ${Math.round(rs.matchScore)}分`
+                          : ''}
+                      </span>
+                    )}
                     <span className="text-[var(--text-secondary)]">
                       {rs.previousModelName
                         ? `${rs.previousModelName} → ${rs.assignedModelName} · ${rs.reason}`
@@ -675,7 +699,9 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                         className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-[11px]"
                       >
                         <div className="flex min-w-0 items-center gap-2">
-                          {tc.status === 'running' ? (
+                          {tc.status === 'running' && task.paused ? (
+                            <Pause className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          ) : tc.status === 'running' ? (
                             <Loader2
                               className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-active)]"
                               aria-hidden="true"
@@ -700,7 +726,7 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                             {tc.label}
                           </span>
                           <span className="font-mono-num hidden truncate text-[10.5px] text-[var(--text-muted)] sm:inline">
-                            {tc.detail}
+                            {tc.status === 'running' && task.paused ? '已暂停' : tc.detail}
                           </span>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
@@ -722,6 +748,12 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                     ))}
                   </div>
                 )}
+
+                {item.requestIssues?.map((issue, index) => (
+                  <p key={index} className="mb-1.5 break-words text-[11.5px] text-[var(--tone-warn-text)]">
+                    {issue}
+                  </p>
+                ))}
 
                 {/* Collapsible Monochrome Thinking Trace */}
                 {hasReasoning && (
@@ -745,7 +777,7 @@ export function ConversationStream({ task, onOpenEvidence }: ConversationStreamP
                 )}
 
                 <MarkdownContent content={item.content} className="text-[14px] text-[var(--text-primary)]" />
-                {item.streaming && <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-[var(--text-primary)] align-middle" />}
+                {item.streaming && !task.paused && <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-[var(--text-primary)] align-middle" />}
               </div>
             );
           })}

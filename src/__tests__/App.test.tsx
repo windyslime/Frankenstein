@@ -183,10 +183,10 @@ describe('Frankenstein Desktop App', () => {
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
     await user.keyboard('{Control>}{Enter}{/Control}');
     expect(textarea).toHaveValue('补充并发超时边界测试');
-    expect(screen.getByRole('button', { name: /压缩上下文/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /生成本地摘要/ })).toBeDisabled();
     expect(useAppStore.getState().tasks).toBe(before);
 
-    const banners = screen.getAllByTestId('compression-banner');
+    const banners = screen.getAllByTestId('summary-banner');
     expect(banners.length).toBeGreaterThanOrEqual(1);
     const viewButtons = screen.getAllByRole('button', { name: /查看摘要/ });
     await user.click(viewButtons[viewButtons.length - 1]);

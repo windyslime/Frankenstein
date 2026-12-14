@@ -1,5 +1,6 @@
 import { useId, useState } from 'react';
-import { Check, Ellipsis, Search, X } from 'lucide-react';
+import { BookOpenText, Check, CodeXml, Ellipsis, Search, X } from 'lucide-react';
+import { modeNames } from '../../components/layout/useTaskNavigation';
 import { useAppStore } from '../../store/useAppStore';
 import type { TaskHistoryEdit, TaskRecord } from '../../types/domain';
 
@@ -9,20 +10,21 @@ type HistoryFilter = typeof initialHistoryFilter;
 interface SessionHistoryProps {
   tasks: TaskRecord[];
   activeId?: string;
+  onOpen: (task: TaskRecord) => void;
   filter: HistoryFilter;
   onFilter: (filter: HistoryFilter) => void;
 }
 
-export function SessionHistory({ tasks, activeId, filter, onFilter }: SessionHistoryProps) {
+export function SessionHistory({ tasks, activeId, filter, onFilter, onOpen }: SessionHistoryProps) {
   const query = filter.query.trim().toLowerCase();
   const visible = tasks.filter(task => Boolean(task.archived) === filter.archived &&
-    (!query || [task.title, task.workspaceLabel, task.workspacePath].some(value => value?.toLowerCase().includes(query))));
+    (!query || [task.title, task.workspaceLabel, task.workspacePath, modeNames[task.mode]].some(value => value?.toLowerCase().includes(query))));
 
   return (
     <section className="session-history" aria-label="会话记录">
       <label className="history-search">
         <Search size={13} aria-hidden="true" />
-        <input type="search" aria-label="按标题或项目筛选" placeholder="标题或项目" value={filter.query}
+        <input type="search" aria-label="按标题或项目筛选" placeholder="搜索会话、项目或模式" value={filter.query}
           onChange={event => onFilter({ ...filter, query: event.target.value })} />
       </label>
       <div className="history-tabs" role="group" aria-label="归档状态">
@@ -34,15 +36,14 @@ export function SessionHistory({ tasks, activeId, filter, onFilter }: SessionHis
         ))}
       </div>
       <div className="history-results">
-        {visible.map(task => <HistoryRow key={task.id} task={task} active={task.id === activeId} />)}
+        {visible.map(task => <HistoryRow key={task.id} task={task} active={task.id === activeId} onOpen={onOpen} />)}
         {!visible.length && <p role="status">{query ? '没有匹配的会话' : filter.archived ? '暂无已归档会话' : '暂无未归档会话'}</p>}
       </div>
     </section>
   );
 }
 
-function HistoryRow({ task, active }: { task: TaskRecord; active: boolean }) {
-  const select = useAppStore(s => s.setActiveTaskId);
+function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolean; onOpen: (task: TaskRecord) => void }) {
   const edit = useAppStore(s => s.editTaskHistory);
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState<string>();
@@ -50,6 +51,7 @@ function HistoryRow({ task, active }: { task: TaskRecord; active: boolean }) {
   const [error, setError] = useState<string>();
   const labelId = useId();
   const disabled = saving || task.running;
+  const ModeIcon = task.mode === 'shangyang' ? BookOpenText : CodeXml;
 
   function close() {
     setTitle(undefined);
@@ -70,6 +72,9 @@ function HistoryRow({ task, active }: { task: TaskRecord; active: boolean }) {
     <>
       <span className="session-row-title" title={task.title}>{task.title}</span>
       <span className="session-row-meta">
+        <span className="session-mode" data-mode={task.mode}>
+          <ModeIcon size={13} aria-hidden="true" />{modeNames[task.mode]}
+        </span>
         <span className="session-project" title={task.workspacePath || task.workspaceLabel}>{task.workspaceLabel}</span>
         <span className="session-row-state" data-running={task.running && !task.paused}>
           {task.paused ? '已暂停' : task.state}
@@ -104,7 +109,8 @@ function HistoryRow({ task, active }: { task: TaskRecord; active: boolean }) {
       ) : (
         <>
           <button id={labelId} type="button" className="session-row" aria-pressed={active}
-            onClick={() => select(task.id)}>{label}</button>
+            title={`${task.title} · ${modeNames[task.mode]}模式`}
+            onClick={() => onOpen(task)}>{label}</button>
           <button type="button" className="history-action" aria-label="管理会话" aria-describedby={labelId}
             title={task.running ? '任务结束后可改名或归档' : '管理会话'} aria-expanded={open}
             disabled={disabled} onClick={() => open ? close() : setOpen(true)}>

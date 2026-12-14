@@ -23,6 +23,8 @@ export function ActivityRail({ children }: { children?: ReactNode }) {
     ).length, 0,
   ));
   const [expanded, setExpanded] = useState(false);
+  const activeTaskId = useAppStore(s => s.activeTaskId);
+  useEffect(() => setExpanded(false), [activeTaskId]);
 
   useEffect(() => {
     if (!expanded) return;

@@ -2,10 +2,13 @@ import type {
   AnatomicalSlotId,
   BenchmarkRow,
   ModelConfig,
+  ModelSkillSummary,
   PermissionTierId,
   PolicyRuleItem,
   ProviderConfig,
   RigSlotAssignment,
+  TaskControlAction,
+  TaskDecision,
   TaskHistoryEdit,
   TaskRecord,
   WorkMode,
@@ -28,6 +31,7 @@ export interface BootstrapPayload {
   rigSlots: Record<AnatomicalSlotId, RigSlotAssignment>;
   policyRules: PolicyRuleItem[];
   benchmarks: BenchmarkRow[];
+  modelScores?: ModelSkillSummary[];
   tasks: TaskRecord[];
 }
 
@@ -42,15 +46,17 @@ export async function fetchBootstrap(): Promise<BootstrapPayload | null> {
   }
 }
 
-export async function syncStateToBackend(payload: Record<string, unknown>): Promise<void> {
+export async function syncStateToBackend(payload: Record<string, unknown>): Promise<string | undefined> {
   try {
-    await fetch('/api/state/sync', {
+    const res = await fetch('/api/state/sync', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    const data = await res.json();
+    if (!res.ok || data.ok !== true) return data.error || '本地引擎未确认设置同步';
   } catch {
-    // Ignore transient network errors when daemon is offline
+    return '无法同步设置，请检查本地引擎连接';
   }
 }
 
@@ -146,11 +152,9 @@ export async function apiInspectWorkspace(
   }
 }
 
-export async function apiCreateWorkspace(input: {
-  path?: string;
-  name?: string;
-  taskId?: string;
-}): Promise<{ ok: boolean; workspace?: WorkspaceInspection; error?: string }> {
+export async function apiCreateWorkspace(
+  input: { name: string; taskId?: never } | { path: string; taskId: string },
+): Promise<{ ok: boolean; workspace?: WorkspaceInspection; error?: string }> {
   try {
     const res = await fetch('/api/workspace/create', {
       method: 'POST',
@@ -162,7 +166,9 @@ export async function apiCreateWorkspace(input: {
       workspace?: WorkspaceInspection;
       error?: string;
     };
-    if (!res.ok) return { ok: false, error: data.error || '无法创建该目录' };
+    if (!res.ok || data.ok !== true || !data.workspace?.path?.trim()) {
+      return { ok: false, error: data.error || '无法确认新目录的路径' };
+    }
     return { ok: true, workspace: data.workspace };
   } catch {
     return { ok: false, error: '本地引擎未连接' };
@@ -186,54 +192,81 @@ export async function apiEditTaskHistory(taskId: string, edit: TaskHistoryEdit):
   }
 }
 
-export async function apiCreateTask(task: TaskRecord): Promise<TaskRecord | null> {
+export async function apiCreateTask(task: TaskRecord): Promise<{ task: TaskRecord } | { error: string }> {
   try {
     const res = await fetch('/api/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ task }),
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { task?: TaskRecord };
-    return data.task ?? null;
+    const data = (await res.json()) as { ok?: boolean; task?: TaskRecord; error?: string };
+    if (!res.ok || !data.ok || data.task?.id !== task.id ||
+        (task.workspacePath && task.workspacePath !== data.task.workspacePath)) {
+      return { error: data.error || '本地引擎未确认会话及目录' };
+    }
+    return { task: data.task };
   } catch {
-    return null;
+    return { error: '未收到会话创建确认，请检查本地引擎连接' };
   }
 }
 
-export async function apiSendTaskMessage(taskId: string, content: string): Promise<boolean> {
+export async function apiSendTaskMessage(
+  taskId: string, message: string | TaskDecision, selection: { coordinatorModelId: string; turnCount: number },
+): Promise<string | undefined> {
   try {
     const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ ...selection, ...(typeof message === 'string' ? { content: message } : { decision: message }) }),
     });
-    return res.ok;
+    const data = await res.json();
+    if (!res.ok || data.ok !== true || data.accepted !== true) {
+      return data.error || '本地引擎未确认发送，请检查会话后重试';
+    }
+    if (data.coordinatorModelId !== selection.coordinatorModelId || data.turnCount !== selection.turnCount + 1) {
+      return '本地引擎未确认所选主控和轮次，请刷新会话后核对';
+    }
   } catch {
-    return false;
+    return '未收到发送确认，请检查本地引擎连接';
   }
 }
 
-export async function apiAbortTask(taskId: string): Promise<void> {
+export async function apiControlTask(
+  { id, turnCount }: TaskRecord, action: TaskControlAction,
+): Promise<{ task: TaskRecord } | { error: string }> {
   try {
-    await fetch(`/api/tasks/${encodeURIComponent(taskId)}/abort`, {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/${action}`, {
       method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ turnCount }),
     });
+    const data = await res.json() as { ok?: boolean; task?: TaskRecord; aborted?: boolean; error?: string };
+    const { task } = data;
+    if (res.ok && data.ok === true && task?.id === id && task.turnCount === turnCount &&
+        (action === 'abort'
+          ? data.aborted === true && task.running === false && task.state === '已停止'
+          : task.running === true && task.paused === (action === 'pause'))) {
+      return { task };
+    }
+    return { error: data.error || '执行器未确认，请重试' };
   } catch {
-    // Ignore
+    return { error: '无法获取执行器确认，请检查本地引擎连接' };
   }
 }
 
-export async function apiCompressTask(taskId: string): Promise<TaskRecord | null> {
+export async function apiSummarizeTask(taskId: string): Promise<{ task: TaskRecord } | { error: string }> {
   try {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/compress`, {
-      method: 'POST',
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { task?: TaskRecord };
-    return data.task ?? null;
+    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/summary`, { method: 'POST' });
+    const { ok, task, error } = await res.json() as { ok: boolean; task?: TaskRecord; error?: string };
+    const snapshot = task?.stream.at(-1);
+    if (res.ok && ok === true && task?.id === taskId && snapshot?.kind === 'task_summary' &&
+        snapshot.summary && [snapshot.summary.preservedRequirements, snapshot.summary.preservedDecisions,
+          snapshot.summary.pendingItems].every(values => Array.isArray(values) && values.every(v => typeof v === 'string'))) {
+      return { task };
+    }
+    return { error: error || '本地引擎未确认生成摘要，请重试' };
   } catch {
-    return null;
+    return { error: '无法获取摘要，请检查本地引擎连接' };
   }
 }
 
@@ -291,6 +324,20 @@ export async function apiClearTaskMemories(
     if (!res.ok) return null;
     const data = (await res.json()) as { task?: TaskRecord };
     return data.task ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function apiResetModelScores(
+  modelId?: string,
+): Promise<ModelSkillSummary[] | null> {
+  try {
+    const qs = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    const res = await fetch(`/api/scores${qs}`, { method: 'DELETE' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { modelScores?: ModelSkillSummary[] };
+    return Array.isArray(data.modelScores) ? data.modelScores : null;
   } catch {
     return null;
   }

@@ -1,0 +1,204 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WorkbenchPage } from '../features/workbench/WorkbenchPage';
+import { BenchmarksPage } from '../features/benchmarks/BenchmarksPage';
+import { useAppStore } from '../store/useAppStore';
+import { INITIAL_PROVIDERS } from '../data/initialProviders';
+import { INITIAL_TASKS } from './initialTasks';
+import { INITIAL_MODELS } from './models';
+
+const [first, next] = INITIAL_MODELS;
+const task = { ...INITIAL_TASKS[0], id: 'a', title: '会话 A', stream: [], turnCount: 2, coordinatorModelId: first.id };
+const input = () => screen.getByLabelText('输入任务或回复');
+const edit = (value: string) => fireEvent.change(input(), { target: { value } });
+const open = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+
+beforeEach(() => {
+  useAppStore.setState({
+    tasks: [task, { ...task, id: 'b', title: '会话 B' }], activeTaskId: 'a', backendConnected: true,
+    models: [first, next], providers: INITIAL_PROVIDERS.map(p => ({ ...p, hasSecret: true, status: 'connected' })),
+  });
+});
+afterEach(() => {
+  act(() => useAppStore.setState(useAppStore.getInitialState(), true));
+  vi.unstubAllGlobals();
+});
+
+it('uses the active session’s confirmed coordinator for current roles and replay', () => {
+  const { tasks, rigSlots } = useAppStore.getState();
+  const event = { ...task.ledger[0], actor: '主控', model: next.name, detail: '本轮完成' };
+  const switched = { ...tasks[1], coordinatorModelId: next.id, ledger: [event] };
+  useAppStore.setState({
+    activeTaskId: switched.id, tasks: [tasks[0], switched],
+    rigSlots: { ...rigSlots, head: { ...rigSlots.head, modelId: first.id } },
+  });
+  const view = render(<WorkbenchPage />);
+  fireEvent.click(screen.getByText('当前分工'));
+  expect(screen.getByText('主控', { selector: 'dt' }).nextElementSibling).toHaveTextContent(next.name);
+  view.rerender(<BenchmarksPage />);
+  expect(screen.getByLabelText('选择回放任务')).toHaveValue(switched.id);
+  expect(screen.getByText(/本轮完成/)).toBeVisible();
+});
+
+it('locks a manually selected main executor until the user unlocks or removes it', () => {
+  const store = useAppStore.getState();
+  store.assignModelToSlot('right_arm', first.id);
+  expect(useAppStore.getState().rigSlots.right_arm).toMatchObject({ locked: true, modelId: first.id });
+  store.toggleSlotLock('right_arm');
+  expect(useAppStore.getState().rigSlots.right_arm.locked).toBe(false);
+  store.assignModelToSlot('right_arm', next.id);
+  store.clearSlot('right_arm');
+  expect(useAppStore.getState().rigSlots.right_arm.locked).toBe(false);
+});
+
+it('shows request failure details after the same card recovers', () => {
+  useAppStore.setState({ tasks: [{ ...task, stream: [{
+    id: 'attempt', seq: 1, kind: 'agent', slotId: 'legs', timestamp: '11:00',
+    roleTitle: '跑测试', content: '验证已恢复', requestIssues: ['空响应 · 400ms 后重试', 'HTTP 503 · 800ms 后重试'],
+  }] }] });
+  render(<WorkbenchPage />);
+  expect(screen.getByText(/空响应 · 400ms/)).toBeVisible();
+  expect(screen.getByText(/HTTP 503/)).toBeVisible();
+  expect(screen.getByText('验证已恢复')).toBeVisible();
+});
+
+it('keeps drafts separate through task changes and remounts', () => {
+  const page = render(<WorkbenchPage />);
+  edit('留给 A');
+  open(/会话 B/);
+  expect(input()).toHaveValue('');
+  edit('留给 B');
+  page.unmount();
+  render(<WorkbenchPage />);
+  expect(input()).toHaveValue('留给 B');
+  open(/会话 A/);
+  expect(input()).toHaveValue('留给 A');
+});
+
+function delayMessages() {
+  const messages: { url: string; body: Record<string, unknown>; reply: (value: Response) => void }[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (url === '/api/state/sync') return Response.json({ ok: true });
+    return new Promise<Response>(reply => messages.push({ url, body, reply }));
+  });
+  return messages;
+}
+
+const accepted = () => Response.json({ ok: true, accepted: true, turnCount: 3, coordinatorModelId: first.id }, { status: 202 });
+
+it('clears only the submitted draft after acknowledgement and locks out repeat sends', async () => {
+  const messages = delayMessages();
+  render(<WorkbenchPage />);
+  edit('A');
+  open(/^发送$/);
+  fireEvent.keyDown(input(), { ctrlKey: true, key: 'Enter' });
+  expect(input()).toHaveValue('A');
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  open(/会话 B/);
+  edit('B');
+  open(/^发送$/);
+  edit('新内容');
+  await act(async () => {});
+  expect(messages.map(m => m.url)).toEqual(['/api/tasks/a/messages', '/api/tasks/b/messages']);
+  await act(async () => messages[0].reply(accepted()));
+  expect(input()).toHaveValue('新内容');
+  await act(async () => messages[1].reply(accepted()));
+  expect(input()).toHaveValue('新内容');
+  open(/会话 A/);
+  expect(input()).toHaveValue('');
+});
+
+it.each([0, 2])('sends only the selected coordinator and turn, preserving input on rejection at turn %i', async turnCount => {
+  useAppStore.setState({ tasks: [{ ...task, turnCount }] });
+  const messages = delayMessages();
+  render(<WorkbenchPage />);
+  const select = screen.getByLabelText('切换主控模型');
+  edit('切换后发送');
+  fireEvent.change(select, { target: { value: next.id } });
+  // A task snapshot (e.g. SSE or an updated summary) must not discard the local selection.
+  act(() => useAppStore.setState({ tasks: [{ ...task, turnCount }] }));
+  expect(select).toHaveValue(next.id);
+  open(/^发送$/);
+  await act(async () => {});
+  expect(messages[0].body).toEqual({ content: '切换后发送', coordinatorModelId: next.id, turnCount });
+  await act(async () => messages[0].reply(Response.json({ error: '模型已停用' }, { status: 422 })));
+  expect(screen.getByRole('alert')).toHaveTextContent('模型已停用');
+  expect(input()).toHaveValue('切换后发送');
+  expect(select).toHaveValue(next.id);
+  open(/^发送$/);
+  await act(async () => {});
+  await act(async () => messages[1].reply(Response.json({ ok: true, accepted: true, coordinatorModelId: first.id, turnCount: turnCount + 1 })));
+  expect(input()).toHaveValue('切换后发送');
+  expect(screen.getByRole('alert')).toHaveTextContent('主控');
+  open(/^发送$/);
+  await act(async () => {});
+  await act(async () => messages[2].reply(Response.json({ ok: true, accepted: true, coordinatorModelId: next.id, turnCount: turnCount + 1 })));
+  expect(input()).toHaveValue('');
+  expect(select).toHaveValue(next.id);
+  expect(screen.queryByText('下轮生效')).toBeNull();
+});
+
+it('sends a plan choice with the selected coordinator without saving task snapshots or consuming a typed draft', async () => {
+  const writes: Record<string, unknown>[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    writes.push(body);
+    return url.endsWith('messages') ? accepted() : Response.json({ ok: true });
+  });
+  const plan = INITIAL_TASKS[0].stream.find(i => i.plans)!;
+  useAppStore.setState({ tasks: [{ ...task, coordinatorModelId: next.id, stream: [plan] }] });
+  render(<WorkbenchPage />);
+  edit('另一条草稿');
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: first.id } });
+  open(/^选用 方案 B/);
+  await act(async () => {});
+  expect(writes.some(w => 'tasks' in w)).toBe(false);
+  expect(writes).toContainEqual({
+    coordinatorModelId: first.id, turnCount: 2, decision: { itemId: plan.id, planId: 'plan-b' },
+  });
+  expect(input()).toHaveValue('另一条草稿');
+});
+
+it('never silently falls back if a selected model disappears', () => {
+  render(<WorkbenchPage />);
+  edit('保留输入');
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: next.id } });
+  act(() => useAppStore.setState({ models: [first] }));
+  expect(screen.getByText(/所选主控模型不可用/)).toBeVisible();
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect(input()).toHaveValue('保留输入');
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: first.id } });
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+});
+
+it('preserves a draft on sync errors, missing acknowledgements and network failures', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: '同步被拒绝' }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockRejectedValueOnce(new Error('offline'));
+  vi.stubGlobal('fetch', fetcher);
+  render(<WorkbenchPage />);
+  edit('保留输入');
+  for (const msg of ['同步被拒绝', '未确认发送', '未收到发送确认']) {
+    open(/^发送$/);
+    await act(async () => {});
+    expect(screen.getByRole('alert')).toHaveTextContent(msg);
+    expect(input()).toHaveValue('保留输入');
+  }
+});
+
+it('keeps a newer studio selection while the previous send is awaiting confirmation', async () => {
+  const messages = delayMessages();
+  render(<WorkbenchPage />);
+  edit('第一条');
+  open(/^发送$/);
+  await act(async () => {});
+  act(() => useAppStore.getState().assignModelToSlot('head', next.id));
+  expect(useAppStore.getState().tasks[0].coordinatorModelId).toBe(first.id);
+  await act(async () => messages[0].reply(accepted()));
+  expect(screen.getByLabelText('切换主控模型')).toHaveValue(next.id);
+  expect(screen.getByText('下轮生效')).toBeVisible();
+});

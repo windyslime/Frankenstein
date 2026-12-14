@@ -15,9 +15,10 @@ import { isWorkBuddy, modelAllowed, workBuddyModelError } from '../services/work
 import { useMemo } from 'react';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
 import {
-  apiAbortTask,
+  apiControlTask,
   apiClearTaskMemories,
-  apiCompressTask,
+  apiResetModelScores,
+  apiSummarizeTask,
   apiCreateTask,
   apiCreateWorkspace,
   apiEditTaskHistory,
@@ -36,6 +37,8 @@ import {
   ApprovalAction,
   BenchmarkRow,
   ModelConfig,
+  ModelPrices,
+  ModelSkillSummary,
   NavSection,
   PermissionTierId,
   PolicyRuleItem,
@@ -43,7 +46,8 @@ import {
   ProviderProtocol,
   RigSlotAssignment,
   RoleContextProfile,
-  StreamItem,
+  TaskControlAction,
+  TaskDecision,
   TaskHistoryEdit,
   TaskRecord,
   TaskState,
@@ -52,6 +56,7 @@ import {
 } from '../types/domain';
 
 interface NewModelInput {
+  prices?: ModelPrices;
   providerId: string;
   name: string;
   modelId: string;
@@ -70,6 +75,8 @@ interface NewProviderInput {
   accentColor: string;
 }
 
+export type SessionReservation = Pick<TaskRecord, 'id' | 'workspacePath'>;
+
 export interface AppState {
   activeNav: NavSection;
   mode: WorkMode;
@@ -79,6 +86,7 @@ export interface AppState {
   supportsModelEdits: boolean;
   workBuddyModelIds?: readonly string[];
   activeWorkspacePath: string;
+  defaultWorkspacePath: string;
   providerTestFeedback: Record<string, { ok: boolean; detail: string }>;
 
   providers: ProviderConfig[];
@@ -86,22 +94,26 @@ export interface AppState {
 
   activePresetId: string;
   rigSlots: Record<AnatomicalSlotId, RigSlotAssignment>;
-  diagnosticsRunning: boolean;
-  diagnosticsPhase: number;
   selectedCandidateModelId: string | null;
   selectedSlotId: AnatomicalSlotId | null;
 
   tasks: TaskRecord[];
   activeTaskId: string;
+  lastTaskByMode: Partial<Record<WorkMode, string>>;
   inspectorTab: 'brief' | 'evidence' | 'roles' | 'ledger';
   selectedDiffFileIdx: number;
 
-  shangyangStatus: 'running' | 'paused_by_user' | 'paused_manual';
-  shangyangIdleCountdown: number;
+  taskControls: Record<string, { action: TaskControlAction; error?: string } | undefined>;
+  nextCoordinators: Record<string, string | undefined>;
+  drafts: Record<string, { text: string } | undefined>;
+  sends: Record<string, { pending: boolean; error?: string } | undefined>;
+  setDraft: (taskId: string, text: string) => void;
 
   activePermissionTier: PermissionTierId;
   policyRules: PolicyRuleItem[];
   benchmarks: BenchmarkRow[];
+  modelScores: ModelSkillSummary[];
+  resetModelScores: (modelId?: string) => Promise<void>;
 
   setActiveNav: (nav: NavSection) => void;
   setMode: (mode: WorkMode) => void;
@@ -109,12 +121,9 @@ export interface AppState {
   completeOnboarding: () => void;
   hydrateFromBackend: () => Promise<void>;
   switchWorkspacePath: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
-  createWorkspaceForTask: (
-    targetPathOrName: string,
-    isNameOnly?: boolean,
-  ) => Promise<{ ok: boolean; path?: string; error?: string }>;
+  createAndSwitchWorkspace: (path: string) => Promise<{ ok: boolean; error?: string }>;
   saveProviderSecret: (providerId: string, secret: string, verify?: boolean) => Promise<{ ok: boolean; storedInKeychain: boolean; detail?: string }>;
-  abortActiveTask: (taskId: string) => Promise<void>;
+  controlTask: (taskId: string, action: TaskControlAction) => Promise<void>;
   setInspectorTab: (tab: 'brief' | 'evidence' | 'roles' | 'ledger') => void;
   setSelectedDiffFileIdx: (idx: number) => void;
 
@@ -127,14 +136,12 @@ export interface AppState {
   clearSlot: (slotId: AnatomicalSlotId) => void;
   clearAllSlots: () => void;
   applyRigPreset: (presetId: string) => void;
-  setDiagnosticsState: (running: boolean, phase: number) => void;
-  stepDiagnosticsTick: () => void;
-
   addProvider: (input: NewProviderInput) => ProviderConfig;
   deleteProvider: (providerId: string) => void;
   testProviderConnection: (providerId: string) => Promise<void>;
   syncProviderModels: (providerId: string) => Promise<{ ok: boolean; detail: string }>;
   addModel: (input: NewModelInput) => ModelConfig;
+  updateModelPrices: (modelId: string, prices: ModelPrices) => void;
   updateModelEffectiveContext: (modelId: string, effectiveContextTokens: number) => void;
   toggleModelCapability: (
     modelId: string,
@@ -144,13 +151,14 @@ export interface AppState {
 
   setActiveTaskId: (taskId: string) => void;
   editTaskHistory: (taskId: string, edit: TaskHistoryEdit) => Promise<string | undefined>;
-  createNewTask: (title: string, customWorkspacePath?: string) => void;
+  createNewTask: (title: string, isolated?: boolean, retry?: SessionReservation) =>
+    Promise<{ ok: true } | { ok: false; error: string; retry?: SessionReservation }>;
   rerunLastTurn: (taskId: string) => void;
   setTaskState: (taskId: string, state: TaskState) => void;
-  toggleTaskPause: (taskId: string) => void;
   selectNextCoordinatorModel: (taskId: string, modelId: string) => void;
-  sendUserMessage: (taskId: string, content: string) => void;
-  compressTaskHistory: (taskId: string) => void;
+  sendUserMessage: (taskId: string, content?: string | TaskDecision) => Promise<void>;
+  summaryRequests: Record<string, { pending: boolean; error?: string } | undefined>;
+  summarizeTask: (taskId: string) => Promise<void>;
   answerInterview: (taskId: string, itemId: string, optionId: string, customAnswer?: string) => void;
   selectPlanCandidate: (taskId: string, itemId: string, planId: string) => void;
   resolvePermissionRequest: (
@@ -167,11 +175,6 @@ export interface AppState {
   ) => void;
   toggleRoleIsolatedView: (taskId: string, roleId: string) => void;
 
-  simulateUserInputPause: () => void;
-  manualPauseShangyang: () => void;
-  resumeShangyang: () => void;
-  tickShangyangCountdown: () => void;
-
   setActivePermissionTier: (tier: PermissionTierId) => void;
   updatePolicyRuleAction: (ruleId: string, action: ApprovalAction) => void;
   addPolicyRulePattern: (ruleId: string, pattern: string) => void;
@@ -179,13 +182,43 @@ export interface AppState {
   resetPolicyRules: () => void;
 }
 
+export function coordinatorForTask(state: AppState, task: TaskRecord) {
+  return state.nextCoordinators[task.id] ?? task.pendingCoordinatorModelId ??
+    (task.coordinatorModelId || state.rigSlots.head.modelId);
+}
+
 function nowTimeStr(): string {
   const d = new Date();
   return d.toTimeString().slice(0, 8);
 }
 
-export function findActiveTask(tasks: TaskRecord[], id: string) {
-  return tasks.find(t => t.id === id && !t.archived) ?? tasks.find(t => !t.archived);
+export function findActiveTask(tasks: TaskRecord[], id: string, mode: WorkMode) {
+  const selectable = (task: TaskRecord) => task.mode === mode && !task.archived;
+  return tasks.find(t => t.id === id && selectable(t)) ?? tasks.find(selectable);
+}
+
+function selectTask(state: AppState, mode: WorkMode, active: TaskRecord | undefined, fallbackPath: string) {
+  const activeTaskId = active?.id ?? '';
+  return {
+    mode,
+    activeTaskId,
+    activeWorkspacePath: active?.workspacePath || fallbackPath,
+    lastTaskByMode: state.lastTaskByMode[mode] === activeTaskId
+      ? state.lastTaskByMode : { ...state.lastTaskByMode, [mode]: activeTaskId },
+  };
+}
+
+function selectMode(state: AppState, mode: WorkMode, task?: TaskRecord) {
+  if (mode === state.mode) return task ? selectTask(state, mode, task, state.activeWorkspacePath) : state;
+  const active = task ?? findActiveTask(state.tasks, state.lastTaskByMode[mode] ?? '', mode);
+  const preset = state.activePresetId === ASSEMBLY_PRESET_ID
+    ? undefined
+    : availablePresets(availableModels(state)).find(item => item.mode === mode);
+  return {
+    ...selectTask(state, mode, active, state.defaultWorkspacePath),
+    activePresetId: preset?.id ?? state.activePresetId,
+    rigSlots: preset ? buildAssignmentsFromPreset(preset) : state.rigSlots,
+  };
 }
 
 // Local edits and updates from another window must choose the same fallback.
@@ -193,19 +226,16 @@ function applyTaskUpdate(state: AppState, updated: TaskRecord) {
   const tasks = state.tasks.some(t => t.id === updated.id)
     ? state.tasks.map(t => t.id === updated.id ? updated : t)
     : [updated, ...state.tasks];
-  const active = findActiveTask(tasks, state.activeTaskId);
-  return {
-    tasks,
-    activeTaskId: active?.id ?? '',
-    activeWorkspacePath: active?.workspacePath || state.activeWorkspacePath,
-  };
+  if (updated.mode !== state.mode) return { tasks };
+  const active = findActiveTask(tasks, state.activeTaskId, state.mode);
+  return { tasks, ...selectTask(state, state.mode, active, state.activeWorkspacePath) };
 }
 
 let activeEventSource: EventSource | null = null;
 
 // Only local edits own catalog writes. Bootstrap, SSE and provider checks already
 // reflect server state and must never replay another window's stale catalog.
-let catalogWrites = Promise.resolve();
+let catalogWrites = Promise.resolve<string | undefined>(undefined);
 function editCatalog(update: (state: AppState) => Partial<Pick<AppState, 'providers' | 'models' | 'rigSlots'>>) {
   const state = useAppStore.getState();
   const patch = update(state);
@@ -220,6 +250,8 @@ function editCatalog(update: (state: AppState) => Partial<Pick<AppState, 'provid
 }
 
 const selectPersistedSettings = (state: AppState) => ({
+  activeNav: state.activeNav,
+  lastTaskByMode: state.lastTaskByMode,
   theme: state.theme,
   onboardingCompleted: state.onboardingCompleted,
   mode: state.mode,
@@ -241,6 +273,7 @@ export const useAppStore = create<AppState>()(
       backendConnected: false,
       supportsModelEdits: false,
       activeWorkspacePath: '',
+      defaultWorkspacePath: '',
       providerTestFeedback: {},
 
       providers: INITIAL_PROVIDERS,
@@ -248,42 +281,35 @@ export const useAppStore = create<AppState>()(
 
       activePresetId: ASSEMBLY_PRESET_ID,
       rigSlots: createEmptyRig(),
-      diagnosticsRunning: false,
-      diagnosticsPhase: 0,
       selectedCandidateModelId: null,
       selectedSlotId: 'head',
 
       tasks: [],
       activeTaskId: '',
+      lastTaskByMode: {},
       inspectorTab: 'evidence',
       selectedDiffFileIdx: 0,
 
-      shangyangStatus: 'running',
-      shangyangIdleCountdown: 5,
+      taskControls: {},
+      summaryRequests: {},
+      drafts: {},
+      nextCoordinators: {},
+      sends: {},
+      setDraft: (taskId, text) => set(state => ({
+        drafts: { ...state.drafts, [taskId]: { text } },
+      })),
 
       activePermissionTier: 'sandbox',
       policyRules: INITIAL_POLICY_RULES,
       benchmarks: [],
+      modelScores: [],
 
       setActiveNav: (nav) => {
         const { activeNav, onboardingCompleted } = get();
         transitionWorkspace(() => set({ activeNav: nav }), onboardingCompleted && activeNav !== nav);
       },
 
-      setMode: (mode) =>
-        set((state) => {
-          if (state.mode === mode) return state;
-          const matchingTask = state.tasks.find((task) => !task.archived && task.mode === mode);
-          const preset = state.activePresetId === ASSEMBLY_PRESET_ID
-            ? undefined
-            : availablePresets(availableModels(state)).find((item) => item.mode === mode);
-          return {
-            mode,
-            activeTaskId: matchingTask?.id ?? state.activeTaskId,
-            activePresetId: preset?.id ?? state.activePresetId,
-            rigSlots: preset ? buildAssignmentsFromPreset(preset) : state.rigSlots,
-          };
-        }),
+      setMode: mode => set(state => selectMode(state, mode)),
 
       toggleTheme: () =>
         set((state) => ({
@@ -297,22 +323,29 @@ export const useAppStore = create<AppState>()(
         if (!data) return;
         // Older running daemons may still send starter data until restarted.
         const catalog = cleanCatalog(data);
-        const tasks = data.tasks.map(cleanTask).filter((t): t is TaskRecord => t !== null);
+        // Older sessions used the daemon default. Resolve it before another
+        // session's workspace can become the active path.
+        const tasks = data.tasks.map(cleanTask).filter((t): t is TaskRecord => t !== null)
+          .map(task => task.workspacePath ? task : { ...task, workspacePath: data.settings.workspacePath });
+        // The engine has one global selection. Use it only until this client has
+        // selected a mode, including an explicitly empty one.
+        const { mode: localMode, lastTaskByMode } = get();
+        const mode = lastTaskByMode[localMode] === undefined ? data.settings.mode : localMode;
+        const active = findActiveTask(tasks, lastTaskByMode[mode] ?? data.settings.activeTaskId, mode);
 
-        const active = findActiveTask(tasks, data.settings.activeTaskId);
         set((state) => ({
           backendConnected: true,
           supportsModelEdits: Boolean(data.supportsModelEdits),
           workBuddyModelIds: data.workBuddyModelIds,
-          activeWorkspacePath: active?.workspacePath || data.settings.workspacePath || state.activeWorkspacePath,
-          mode: data.settings.mode,
+          defaultWorkspacePath: data.settings.workspacePath,
+          ...selectTask(state, mode, active, data.settings.workspacePath),
           activePermissionTier: data.settings.activePermissionTier,
           activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
           ...catalog,
           policyRules: data.policyRules,
           benchmarks: cleanBenchmarks(data.benchmarks),
+          modelScores: Array.isArray(data.modelScores) ? data.modelScores : [],
           tasks,
-          activeTaskId: active?.id ?? '',
         }));
 
         if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
@@ -324,7 +357,17 @@ export const useAppStore = create<AppState>()(
             try {
               const updated = cleanTask(JSON.parse((ev as MessageEvent).data) as TaskRecord);
               if (!updated) return;
-              set(state => applyTaskUpdate(state, updated));
+              set((state) => {
+                const previous = state.tasks.find(t => t.id === updated.id);
+                if (!updated.workspacePath) updated.workspacePath = previous?.workspacePath || data.settings.workspacePath;
+                const control = state.taskControls[updated.id];
+                const confirmed = control && (!updated.running || updated.turnCount !== previous?.turnCount ||
+                  (control.action !== 'abort' && updated.paused === (control.action === 'pause')));
+                return {
+                  ...(confirmed ? { taskControls: { ...state.taskControls, [updated.id]: undefined } } : {}),
+                  ...applyTaskUpdate(state, updated),
+                };
+              });
             } catch {
               // Ignore malformed SSE event
             }
@@ -373,6 +416,17 @@ export const useAppStore = create<AppState>()(
               // Ignore
             }
           });
+
+          es.addEventListener('scores_updated', (ev) => {
+            try {
+              const nextScores = JSON.parse(
+                (ev as MessageEvent).data,
+              ) as ModelSkillSummary[];
+              if (Array.isArray(nextScores)) set({ modelScores: nextScores });
+            } catch {
+              // Ignore
+            }
+          });
         }
       },
 
@@ -384,7 +438,7 @@ export const useAppStore = create<AppState>()(
         }
         const ws = res.workspace;
         set((state) => ({
-          activeWorkspacePath: ws.path,
+          activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
           tasks: state.tasks.map((t) =>
             t.id === activeTaskId
               ? {
@@ -401,19 +455,15 @@ export const useAppStore = create<AppState>()(
         return { ok: true };
       },
 
-      createWorkspaceForTask: async (targetPathOrName, isNameOnly = false) => {
+      createAndSwitchWorkspace: async (path) => {
         const activeTaskId = get().activeTaskId;
-        const res = await apiCreateWorkspace(
-          isNameOnly
-            ? { name: targetPathOrName, taskId: activeTaskId }
-            : { path: targetPathOrName, taskId: activeTaskId },
-        );
+        const res = await apiCreateWorkspace({ path, taskId: activeTaskId });
         if (!res.ok || !res.workspace) {
           return { ok: false, error: res.error || '无法创建该目录' };
         }
         const ws = res.workspace;
         set((state) => ({
-          activeWorkspacePath: ws.path,
+          activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
           tasks: state.tasks.map((t) =>
             t.id === activeTaskId
               ? {
@@ -444,15 +494,34 @@ export const useAppStore = create<AppState>()(
         return { ok: res.ok, storedInKeychain: res.storedInKeychain, detail: res.detail };
       },
 
-      abortActiveTask: async (taskId) => {
-        if (get().backendConnected) {
-          await apiAbortTask(taskId);
-        }
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === taskId ? { ...t, running: false, state: '已停止' } : t,
-          ),
-        }));
+      controlTask: async (taskId, action) => {
+        const { tasks, taskControls, backendConnected } = get();
+        const task = tasks.find(t => t.id === taskId);
+        if (!task?.running) return;
+        const current = taskControls[taskId];
+        // Stop may supersede a pending pause while the current tool finishes.
+        if (current && !current.error && (action !== 'abort' || current.action === 'abort')) return;
+        const request = { action };
+        set({ taskControls: { ...taskControls, [taskId]: request } });
+        const result = backendConnected
+          ? await apiControlTask(task, action)
+          : { error: '本地引擎未连接' };
+        set(state => {
+          if (state.taskControls[taskId] !== request) return state;
+          const controls = { ...state.taskControls };
+          delete controls[taskId];
+          const latest = state.tasks.find(t => t.id === taskId);
+          if (!latest?.running || latest.turnCount !== task.turnCount) return { taskControls: controls };
+          if ('error' in result) {
+            controls[taskId] = { action, error: result.error };
+            return { taskControls: controls };
+          }
+          return {
+            taskControls: controls,
+            tasks: state.tasks.map(t => t.id !== taskId ? t : action === 'abort'
+              ? result.task : { ...t, paused: result.task.paused }),
+          };
+        });
       },
 
       setInspectorTab: (tab) => set({ inspectorTab: tab }),
@@ -473,25 +542,20 @@ export const useAppStore = create<AppState>()(
             [slotId]: {
               ...prevSlot,
               modelId,
-              runtimeStatus: slotId === 'head' ? 'standby' : 'running',
-              liveTokPerSec: model.benchTokPerSec,
-              liveLatencyMs: model.benchLatencyMs,
-              usedContextTokens: prevSlot.usedContextTokens || 12400,
+              locked: slotId === 'right_arm' || prevSlot.locked,
+              runtimeStatus: 'standby',
+              liveTokPerSec: 0,
+              liveLatencyMs: 0,
+              usedContextTokens: prevSlot.modelId === modelId ? prevSlot.usedContextTokens : 0,
             },
           };
-          const nextTasks =
-            slotId === 'head'
-              ? state.tasks.map((t) =>
-                  t.id === state.activeTaskId
-                    ? { ...t, coordinatorModelId: modelId, pendingCoordinatorModelId: null }
-                    : t,
-                )
-              : state.tasks;
           return {
             rigSlots: nextRigSlots,
             selectedCandidateModelId: null,
             selectedSlotId: slotId,
-            tasks: nextTasks,
+            ...(slotId === 'head' && state.activeTaskId ? {
+              nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: modelId },
+            } : {}),
           };
         }),
 
@@ -528,6 +592,7 @@ export const useAppStore = create<AppState>()(
               [fromSlot]: {
                 ...from,
                 modelId: to.modelId,
+                locked: Boolean(to.modelId) && (fromSlot === 'right_arm' || from.locked),
                 backupModelId: to.backupModelId,
                 liveTokPerSec: to.liveTokPerSec,
                 liveLatencyMs: to.liveLatencyMs,
@@ -535,6 +600,7 @@ export const useAppStore = create<AppState>()(
               [toSlot]: {
                 ...to,
                 modelId: from.modelId,
+                locked: Boolean(from.modelId) && (toSlot === 'right_arm' || to.locked),
                 backupModelId: from.backupModelId,
                 liveTokPerSec: from.liveTokPerSec,
                 liveLatencyMs: from.liveLatencyMs,
@@ -551,6 +617,7 @@ export const useAppStore = create<AppState>()(
             [slotId]: {
               ...state.rigSlots[slotId],
               modelId: null,
+              locked: false,
               backupModelId: null,
               runtimeStatus: 'idle',
               liveTokPerSec: 0,
@@ -564,8 +631,6 @@ export const useAppStore = create<AppState>()(
         rigSlots: createEmptyRig(),
         selectedCandidateModelId: null,
         selectedSlotId: 'head',
-        diagnosticsRunning: false,
-        diagnosticsPhase: 0,
       }),
 
       applyRigPreset: (presetId) => {
@@ -575,69 +640,12 @@ export const useAppStore = create<AppState>()(
         }
         const preset = availablePresets(availableModels(get())).find((item) => item.id === presetId);
         if (!preset) return;
-        set({
+        set(state => ({
+          ...selectMode(state, preset.mode),
           activePresetId: preset.id,
-          mode: preset.mode,
           rigSlots: buildAssignmentsFromPreset(preset),
-        });
+        }));
       },
-
-      setDiagnosticsState: (running, phase) =>
-        set({ diagnosticsRunning: running, diagnosticsPhase: phase }),
-
-      stepDiagnosticsTick: () =>
-        set((state) => {
-          if (!state.diagnosticsRunning) return state;
-          const nextPhase = state.diagnosticsPhase + 1;
-          if (nextPhase > 8) {
-            const finalized = { ...state.rigSlots };
-            for (const slot of ANATOMICAL_SLOTS) {
-              const m = state.models.find((item) => item.id === finalized[slot.id].modelId);
-              finalized[slot.id] = {
-                ...finalized[slot.id],
-                runtimeStatus: m ? (slot.id === 'head' ? 'standby' : 'idle') : 'idle',
-                liveTokPerSec: m ? m.benchTokPerSec : 0,
-                liveLatencyMs: m ? m.benchLatencyMs : 0,
-              };
-            }
-            return {
-              diagnosticsRunning: false,
-              diagnosticsPhase: 0,
-              rigSlots: finalized,
-            };
-          }
-          const order: AnatomicalSlotId[] = [
-            'head',
-            'eyes',
-            'throat',
-            'chest',
-            'right_arm',
-            'left_arm',
-            'torso',
-            'legs',
-          ];
-          const activeIdx = nextPhase - 1;
-          const updated = { ...state.rigSlots };
-          order.forEach((slotId, idx) => {
-            const m = state.models.find((item) => item.id === updated[slotId].modelId);
-            if (!m) return;
-            const jitter = ((idx * 7 + nextPhase * 11) % 15) - 7;
-            updated[slotId] = {
-              ...updated[slotId],
-              runtimeStatus:
-                idx === activeIdx
-                  ? slotId === 'torso' || slotId === 'eyes'
-                    ? 'reviewing'
-                    : 'running'
-                  : idx < activeIdx
-                    ? 'standby'
-                    : 'idle',
-              liveTokPerSec: Math.max(20, m.benchTokPerSec + jitter),
-              liveLatencyMs: Math.max(40, m.benchLatencyMs - jitter * 2),
-            };
-          });
-          return { diagnosticsPhase: nextPhase, rigSlots: updated };
-        }),
 
       addProvider: (input) => {
         const id = `custom-${Date.now()}`;
@@ -741,16 +749,23 @@ export const useAppStore = create<AppState>()(
           maxContextTokens: input.maxContextTokens,
           effectiveContextTokens: input.effectiveContextTokens,
           maxConcurrency: 4,
-          inputPricePer1M: 10,
-          cachedInputPricePer1M: 2,
-          outputPricePer1M: 30,
-          benchTokPerSec: 88,
-          benchLatencyMs: 210,
+          inputPricePer1M: null,
+          cachedInputPricePer1M: null,
+          outputPricePer1M: null,
+          ...(input.prices && Object.values(input.prices).some(price => price !== null) &&
+            { ...input.prices, priceSource: 'manual' }),
+          benchTokPerSec: 0,
+          benchLatencyMs: 0,
           tierLabel: '自定义',
         };
         editCatalog((state) => ({ models: [...state.models, created] }));
         return created;
       },
+
+      updateModelPrices: (modelId, prices) =>
+        editCatalog(state => ({
+          models: state.models.map(m => m.id === modelId ? { ...m, ...prices, priceSource: 'manual' } : m),
+        })),
 
       updateModelEffectiveContext: (modelId, effectiveContextTokens) =>
         editCatalog((state) => ({
@@ -797,10 +812,7 @@ export const useAppStore = create<AppState>()(
 
       setActiveTaskId: (taskId) => set(state => {
         const task = state.tasks.find(t => t.id === taskId && !t.archived);
-        return task ? {
-          activeTaskId: task.id,
-          activeWorkspacePath: task.workspacePath || state.activeWorkspacePath,
-        } : state;
+        return task ? selectMode(state, task.mode, task) : state;
       }),
 
       editTaskHistory: async (taskId, edit) => {
@@ -822,8 +834,17 @@ export const useAppStore = create<AppState>()(
           : state);
       },
 
-      createNewTask: (title, customWorkspacePath) => {
+      createNewTask: async (title, isolated, retry) => {
         const state = get();
+        const active = findActiveTask(state.tasks, state.activeTaskId, state.mode);
+        let wsPath = retry?.workspacePath || active?.workspacePath || state.activeWorkspacePath || undefined;
+        if (isolated && !retry?.workspacePath) {
+          const created = await apiCreateWorkspace({ name: title.trim() });
+          if (!created.ok || !created.workspace?.path) {
+            return { ok: false, error: created.error || '无法创建独立目录' };
+          }
+          wsPath = created.workspace.path;
+        }
         const models = availableModels(state);
         const headModel = models.find(m => m.id === state.rigSlots.head.modelId) ?? models[0];
         const headModelId = headModel?.id ?? '';
@@ -836,8 +857,7 @@ export const useAppStore = create<AppState>()(
         const verifyModel =
           state.models.find((m) => m.id === state.rigSlots.legs.modelId) ??
           execModel;
-        const id = `task-${Date.now()}`;
-        const wsPath = customWorkspacePath || state.activeWorkspacePath || undefined;
+        const id = retry?.id ?? `task-${crypto.randomUUID()}`;
         const wsLabel = wsPath
           ? wsPath.split('/').filter(Boolean).pop() ?? wsPath
           : '未选择工作区';
@@ -957,19 +977,18 @@ export const useAppStore = create<AppState>()(
             },
           ],
         };
-        set((prev) => ({
-          tasks: [newTask, ...prev.tasks],
-          activeTaskId: id,
-          ...(wsPath ? { activeWorkspacePath: wsPath } : {}),
-        }));
-        if (state.backendConnected) {
-          void apiCreateTask(newTask).then((saved) => {
-            if (!saved) return;
-            set((prev) => ({
-              tasks: prev.tasks.map((t) => (t.id === saved.id ? saved : t)),
-            }));
-          });
+        const saved = state.backendConnected || isolated || retry
+          ? await apiCreateTask(newTask) : { task: newTask };
+        if ('error' in saved) {
+          return { ok: false, error: saved.error, retry: { id, workspacePath: wsPath } };
         }
+        set((prev) => ({
+          tasks: [saved.task, ...prev.tasks.filter(t => t.id !== id)],
+          ...(prev.mode === saved.task.mode
+            ? selectTask(prev, prev.mode, saved.task, prev.activeWorkspacePath)
+            : { lastTaskByMode: { ...prev.lastTaskByMode, [saved.task.mode]: id } }),
+        }));
+        return { ok: true };
       },
 
       rerunLastTurn: (taskId) => {
@@ -979,10 +998,7 @@ export const useAppStore = create<AppState>()(
         const lastUserMsg = task.stream
           .filter((item) => item.kind === 'user' && item.content?.trim())
           .at(-1)?.content;
-        state.sendUserMessage(
-          taskId,
-          lastUserMsg || '请继续完成当前任务并验证结果',
-        );
+        if (lastUserMsg) void state.sendUserMessage(taskId, lastUserMsg);
       },
 
       setTaskState: (taskId, nextState) =>
@@ -1010,191 +1026,75 @@ export const useAppStore = create<AppState>()(
           ),
         })),
 
-      toggleTaskPause: (taskId) =>
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === taskId ? { ...t, paused: !t.paused } : t,
-          ),
-        })),
-
       selectNextCoordinatorModel: (taskId, modelId) =>
-        set((state) => {
-          const task = state.tasks.find((t) => t.id === taskId);
-          if (!task) return state;
-          const currentModelId = state.rigSlots.head.modelId ?? task.coordinatorModelId;
-          const oldModel = state.models.find((m) => m.id === currentModelId);
-          const newModel = state.models.find((m) => m.id === modelId);
-          if (!newModel || modelId === (task.pendingCoordinatorModelId ?? currentModelId)) return state;
-          if (modelId === currentModelId) {
-            return {
-              tasks: state.tasks.map((t) => t.id !== taskId ? t : {
-                ...t,
-                pendingCoordinatorModelId: null,
-                stream: t.stream.filter((item) =>
-                  item.modelSwitch?.kind !== 'pending' || item.modelSwitch.effectiveTurn !== t.turnCount + 1,
-                ),
-              }),
-            };
-          }
-
-          const ts = nowTimeStr();
-          const pendingItem: StreamItem = {
-            id: `m-switch-pending-${Date.now()}`,
-            seq: task.stream.length + 1,
-            kind: 'model_switch',
-            timestamp: ts,
-            modelSwitch: {
-              kind: 'pending',
-              oldModelName: oldModel?.name ?? currentModelId,
-              newModelName: newModel.name,
-              effectiveTurn: task.turnCount + 1,
-              timestamp: ts,
-            },
-          };
-
+        set(state => {
+          const task = state.tasks.find(t => t.id === taskId);
+          if (!task || state.sends[taskId]?.pending) return state;
+          const current = task.coordinatorModelId || state.rigSlots.head.modelId;
           return {
-            tasks: state.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    pendingCoordinatorModelId: modelId,
-                    stream: [...t.stream, pendingItem],
-                    ledger: [
-                      ...t.ledger,
-                      {
-                        seq: t.ledger.length + 1,
-                        time: ts,
-                        actor: '用户',
-                        model: newModel.name,
-                        type: 'config',
-                        detail: `预约下一轮切换决策者模型为 ${newModel.name}`,
-                        tokens: 0,
-                        costCny: 0,
-                      },
-                    ],
-                  }
-                : t,
-            ),
+            nextCoordinators: {
+              ...state.nextCoordinators,
+              [taskId]: modelId === current && !task.pendingCoordinatorModelId ? undefined : modelId,
+            },
+            sends: { ...state.sends, [taskId]: undefined },
           };
         }),
 
-      sendUserMessage: (taskId, content) => {
-        const trimmed = content.trim();
-        if (!trimmed) return;
-
-        if (!get().backendConnected) return;
+      sendUserMessage: async (taskId, content) => {
         const snap = get();
-        const targetTask = snap.tasks.find((t) => t.id === taskId);
-        if (!targetTask || !availableModels(snap).length) return;
-        void catalogWrites.then(() => syncStateToBackend({
+        const draft = content === undefined ? snap.drafts[taskId] : undefined;
+        const trimmed = typeof content === 'object' ? content : (content ?? draft?.text ?? '').trim();
+        if (!trimmed || !snap.backendConnected || snap.sends[taskId]?.pending) return;
+        const task = snap.tasks.find(t => t.id === taskId);
+        if (!task || task.running) return;
+        const coordinatorModelId = coordinatorForTask(snap, task);
+        if (!coordinatorModelId || !availableModels(snap).some(m => m.id === coordinatorModelId)) return;
+        set({ sends: { ...snap.sends, [taskId]: { pending: true } } });
+        await catalogWrites;
+        const error = await syncStateToBackend({
           mode: snap.mode,
           activePermissionTier: snap.activePermissionTier,
           rigSlots: snap.rigSlots,
           policyRules: snap.policyRules,
-          ...(targetTask.turnCount === 0 ? { tasks: [targetTask] } : {}),
-        })).then(() => apiSendTaskMessage(taskId, trimmed));
-      },
-
-      compressTaskHistory: (taskId) => {
-        if (!get().backendConnected) return;
-        void apiCompressTask(taskId).then((updated) => {
-          if (!updated) return;
-          set((state) => ({
-            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-          }));
+        }) || await apiSendTaskMessage(taskId, trimmed, { coordinatorModelId, turnCount: task.turnCount });
+        set(state => {
+          if (error) return { sends: { ...state.sends, [taskId]: { pending: false, error } } };
+          return {
+            sends: { ...state.sends, [taskId]: undefined },
+            ...(state.nextCoordinators[taskId] === snap.nextCoordinators[taskId]
+              ? { nextCoordinators: { ...state.nextCoordinators, [taskId]: undefined } } : {}),
+            // The acknowledgement can arrive before or after the task stream.
+            tasks: state.tasks.map(t => t.id === taskId && t.turnCount === task.turnCount
+              ? { ...t, coordinatorModelId, pendingCoordinatorModelId: null } : t),
+            // A response belongs to this exact edit, even if the user retyped identical text.
+            ...(draft && state.drafts[taskId] === draft
+              ? { drafts: { ...state.drafts, [taskId]: undefined } } : {}),
+          };
         });
       },
 
-      answerInterview: (taskId, itemId, optionId, customAnswer) => {
-        let decisionText = customAnswer?.trim() || optionId;
-        set((state) => ({
-          tasks: state.tasks.map((t) => {
-            if (t.id !== taskId) return t;
-            const targetItem = t.stream.find((m) => m.id === itemId);
-            const selectedOption = targetItem?.interview?.options.find(
-              (o) => o.id === optionId,
-            );
-            decisionText = customAnswer?.trim() || selectedOption?.label || optionId;
-            return {
-              ...t,
-              brief: {
-                ...t.brief,
-                confirmedDecisions: [
-                  ...t.brief.confirmedDecisions,
-                  {
-                    id: `dec-${Date.now()}`,
-                    text: decisionText,
-                    source: '意图访谈 · 用户确认',
-                    time: nowTimeStr(),
-                  },
-                ],
-              },
-              stream: t.stream.map((m) =>
-                m.id === itemId && m.interview
-                  ? {
-                      ...m,
-                      interview: {
-                        ...m.interview,
-                        answeredOptionId: optionId,
-                        customAnswer,
-                      },
-                    }
-                  : m,
-              ),
-            };
-          }),
+      summarizeTask: async (taskId) => {
+        const { backendConnected, tasks, summaryRequests } = get();
+        const target = tasks.find(t => t.id === taskId);
+        if (!backendConnected || !target || target.running || summaryRequests[taskId]?.pending) return;
+        set({ summaryRequests: { ...summaryRequests, [taskId]: { pending: true } } });
+        const result = await apiSummarizeTask(taskId);
+        set(state => ({
+          summaryRequests: {
+            ...state.summaryRequests,
+            [taskId]: 'error' in result ? { pending: false, error: result.error } : undefined,
+          },
+          // A newer SSE update may have already delivered this snapshot or started the next turn.
+          ...('task' in result ? { tasks: state.tasks.map(t => t === target ? result.task : t) } : {}),
         }));
-        if (get().backendConnected) {
-          const snap = get();
-          void syncStateToBackend({ tasks: snap.tasks }).then(() =>
-            apiSendTaskMessage(taskId, `已确认：${decisionText}。请按此继续执行。`),
-          );
-        }
+      },
+
+      answerInterview: (taskId, itemId, optionId, customAnswer) => {
+        void get().sendUserMessage(taskId, { itemId, optionId, customAnswer });
       },
 
       selectPlanCandidate: (taskId, itemId, planId) => {
-        let chosenTitle = planId;
-        set((state) => ({
-          tasks: state.tasks.map((t) => {
-            if (t.id !== taskId) return t;
-            const target = t.stream.find((m) => m.id === itemId);
-            const chosen = target?.plans?.find((p) => p.id === planId);
-            if (chosen) chosenTitle = chosen.title;
-            return {
-              ...t,
-              state: '执行中',
-              brief: {
-                ...t.brief,
-                confirmedDecisions: [
-                  ...t.brief.confirmedDecisions,
-                  {
-                    id: `dec-plan-${Date.now()}`,
-                    text: `选用方案：${chosenTitle}`,
-                    source: '方案选择 · 用户确认',
-                    time: nowTimeStr(),
-                  },
-                ],
-              },
-              stream: t.stream.map((m) =>
-                m.id === itemId && m.plans
-                  ? {
-                      ...m,
-                      plans: m.plans.map((p) => ({
-                        ...p,
-                        selected: p.id === planId,
-                      })),
-                    }
-                  : m,
-              ),
-            };
-          }),
-        }));
-        if (get().backendConnected) {
-          const snap = get();
-          void syncStateToBackend({ tasks: snap.tasks }).then(() =>
-            apiSendTaskMessage(taskId, `已选用方案「${chosenTitle}」，请开始执行。`),
-          );
-        }
+        void get().sendUserMessage(taskId, { itemId, planId });
       },
 
       resolvePermissionRequest: (taskId, itemId, decision, scope) => {
@@ -1269,24 +1169,6 @@ export const useAppStore = create<AppState>()(
           ),
         })),
 
-      simulateUserInputPause: () =>
-        set({ shangyangStatus: 'paused_by_user', shangyangIdleCountdown: 5 }),
-
-      manualPauseShangyang: () =>
-        set({ shangyangStatus: 'paused_manual', shangyangIdleCountdown: 0 }),
-
-      resumeShangyang: () =>
-        set({ shangyangStatus: 'running', shangyangIdleCountdown: 5 }),
-
-      tickShangyangCountdown: () =>
-        set((state) => {
-          if (state.shangyangStatus !== 'paused_by_user') return state;
-          if (state.shangyangIdleCountdown <= 1) {
-            return { shangyangStatus: 'running', shangyangIdleCountdown: 5 };
-          }
-          return { shangyangIdleCountdown: state.shangyangIdleCountdown - 1 };
-        }),
-
       setActivePermissionTier: (tier) => set({ activePermissionTier: tier }),
 
       updatePolicyRuleAction: (ruleId, action) =>
@@ -1319,13 +1201,42 @@ export const useAppStore = create<AppState>()(
         })),
 
       resetPolicyRules: () => set({ policyRules: INITIAL_POLICY_RULES }),
+
+      resetModelScores: async (modelId) => {
+        if (get().backendConnected) {
+          const updated = await apiResetModelScores(modelId);
+          if (updated) {
+            set({ modelScores: updated });
+            return;
+          }
+        }
+        set((state) => ({
+          modelScores: state.modelScores.map((summary) => {
+            if (modelId && summary.modelId !== modelId) return summary;
+            const clearedSkills = Object.fromEntries(
+              Object.entries(summary.skills).map(([k, v]) => [
+                k,
+                v ? { ...v, sampleCount: 0, effectiveWeight: 0, updatedAt: '' } : v,
+              ]),
+            );
+            return {
+              ...summary,
+              totalSamples: 0,
+              avgToolSuccess: 1,
+              skills: clearedSkills,
+              topSkills: summary.topSkills.map((t) => ({ ...t, sampleCount: 0 })),
+            };
+          }),
+        }));
+      },
     }),
     {
       name: 'frankenstein-desktop-v2',
-      version: 3,
+      version: 4,
       migrate: (state, version) => {
         const saved = state as ReturnType<typeof selectPersistedSettings> &
           Partial<Pick<AppState, 'tasks' | 'activeTaskId' | 'benchmarks'>>;
+        if (version === 3) return { ...saved, models: cleanModels(saved.models ?? []) };
         const tasks = (saved.tasks ?? []).map(cleanTask).filter((t): t is TaskRecord => t !== null);
         const catalog = cleanCatalog({
           models: saved.models ?? [], providers: saved.providers ?? INITIAL_PROVIDERS,
@@ -1336,7 +1247,7 @@ export const useAppStore = create<AppState>()(
           ...catalog,
           activePresetId: ASSEMBLY_PRESET_ID,
           tasks,
-          activeTaskId: findActiveTask(tasks, saved.activeTaskId ?? '')?.id ?? '',
+          activeTaskId: findActiveTask(tasks, saved.activeTaskId ?? '', saved.mode)?.id ?? '',
           benchmarks: cleanBenchmarks(saved.benchmarks ?? []),
           ...(version === 0 ? { theme: 'light' as const, onboardingCompleted: false } : {}),
         };
@@ -1348,6 +1259,11 @@ export const useAppStore = create<AppState>()(
 
 // Persist configuration mutations back to local SQLite daemon when connected
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
+import.meta.hot?.dispose(() => {
+  activeEventSource?.close();
+  if (syncTimer) clearTimeout(syncTimer);
+});
+
 useAppStore.subscribe((state, prev) => {
   if (!state.backendConnected) return;
   const changed =
