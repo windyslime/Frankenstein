@@ -10,6 +10,7 @@ import type {
   PolicyRuleItem,
   ProviderConfig,
   RigSlotAssignment,
+  TaskDecision,
   TaskRecord,
   WorkMode,
 } from '../src/types/domain';
@@ -22,6 +23,7 @@ import { FrankensteinDatabase } from './db';
 import { loadWorkBuddyModelIds } from './localWorkBuddy';
 import { SecretVault } from './keychain';
 import { FrankensteinOrchestrator } from './orchestrator';
+import { buildModelSkillSummaries } from './scoring';
 import { inspectWorkspace } from './workspace';
 import { modelAllowed, workBuddyModelError } from '../src/services/workbuddy';
 
@@ -189,8 +191,24 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           rigSlots: db.getRigSlots(),
           policyRules: db.getPolicyRules(),
           benchmarks: db.getBenchmarks(),
+          modelScores: buildModelSkillSummaries(db.getModels(), db.getRawModelSkillScores()),
           tasks: db.getTasks(),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/scores') {
+        const modelScores = buildModelSkillSummaries(db.getModels(), db.getRawModelSkillScores());
+        sendJson(res, 200, { ok: true, modelScores });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/scores') {
+        const modelId = url.searchParams.get('modelId') || undefined;
+        db.resetModelSkillScores(modelId);
+        const modelScores = buildModelSkillSummaries(db.getModels(), db.getRawModelSkillScores());
+        orchestrator.events.emit('sse', { type: 'scores_updated', payload: modelScores });
+        sendJson(res, 200, { ok: true, modelScores });
         return;
       }
 
@@ -233,8 +251,16 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           const updated = [...models.values()].filter(m => !body.providers || providers.has(m.providerId));
           db.saveVisibleModels(updated);
           orchestrator.events.emit('sse', { type: 'models_updated', payload: updated });
+          orchestrator.events.emit('sse', {
+            type: 'scores_updated',
+            payload: buildModelSkillSummaries(updated, db.getRawModelSkillScores()),
+          });
         } else if (body.models) {
           db.saveVisibleModels(body.models);
+          orchestrator.events.emit('sse', {
+            type: 'scores_updated',
+            payload: buildModelSkillSummaries(body.models, db.getRawModelSkillScores()),
+          });
         }
         if (body.rigSlots && !orchestrator.hasRunningTasks()) {
           db.saveRigSlots(body.rigSlots);
@@ -346,6 +372,10 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         if (result.ok) {
           db.saveVisibleModels(result.models);
           orchestrator.events.emit('sse', { type: 'models_updated', payload: result.models });
+          orchestrator.events.emit('sse', {
+            type: 'scores_updated',
+            payload: buildModelSkillSummaries(result.models, db.getRawModelSkillScores()),
+          });
         }
         sendJson(res, result.ok ? 200 : 422, result);
         return;
@@ -391,13 +421,28 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
             .replace(/\s+/g, '-')
             .replace(/^-+|-+$/g, '')
             .slice(0, 64);
-          const safeName = rawName || `project-${Date.now()}`;
+          if (!rawName || rawName === '.' || rawName === '..') {
+            sendJson(res, 400, { error: '请使用有效的目录名称' });
+            return;
+          }
           targetPath = path.join(
             os.homedir(),
             'Documents',
             'FrankensteinWorkspaces',
-            safeName,
+            rawName,
           );
+          // An isolated session reserves a new directory. Only an explicit path
+          // may switch an existing task or change the default workspace.
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+          try {
+            fs.mkdirSync(targetPath);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+            sendJson(res, 409, { error: `目录“${rawName}”已存在` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, workspace: inspectWorkspace(targetPath) });
+          return;
         }
         const resolved = path.resolve(targetPath);
         fs.mkdirSync(resolved, { recursive: true });
@@ -425,6 +470,17 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
 
       if (method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<{ task: TaskRecord }>(req);
+        // A lost response can prompt a retry. Never replace an existing turn.
+        const existing = db.getTask(body.task.id);
+        if (existing) {
+          if (existing.title !== body.task.title ||
+              (body.task.workspacePath && body.task.workspacePath !== existing.workspacePath)) {
+            sendJson(res, 409, { error: '会话编号已被使用，请重新新建会话' });
+          } else {
+            sendJson(res, 200, { ok: true, task: existing });
+          }
+          return;
+        }
         const settings = db.getSettings();
         const ws = inspectWorkspace(body.task.workspacePath || settings.workspacePath);
         const saved: TaskRecord = {
@@ -475,37 +531,73 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
       const msgMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages$/);
       if (method === 'POST' && msgMatch) {
         const taskId = decodeURIComponent(msgMatch[1]);
-        const body = await readJsonBody<{ content?: string; wait?: boolean }>(req);
-        const content = body.content?.trim() ?? '';
+        const body = await readJsonBody<{
+          content?: string; decision?: TaskDecision; wait?: boolean; turnCount?: number; coordinatorModelId?: string;
+        }>(req);
+        const content = body.decision ?? body.content?.trim() ?? '';
         if (!content) {
           sendJson(res, 400, { error: 'Empty message' });
           return;
         }
-        const runPromise = orchestrator.runTaskTurn(taskId, content);
-        if (body.wait) {
-          const task = await runPromise;
-          sendJson(res, 200, { ok: true, task });
-        } else {
-          // Run asynchronously so SSE streams live updates immediately
-          void runPromise;
-          sendJson(res, 202, { ok: true, accepted: true });
+        if (orchestrator.isTaskRunning(taskId)) {
+          sendJson(res, 409, { error: '当前任务尚未结束，请先继续或停止执行' });
+          return;
         }
+        const current = db.getTask(taskId);
+        if (!current || (body.turnCount !== undefined && current.turnCount !== body.turnCount)) {
+          sendJson(res, 409, { error: '会话或轮次已变更，请刷新后核对' });
+          return;
+        }
+        const coordinatorModelId = body.coordinatorModelId === undefined
+          ? current.pendingCoordinatorModelId ?? undefined : body.coordinatorModelId;
+        if (coordinatorModelId !== undefined && typeof coordinatorModelId !== 'string') {
+          sendJson(res, 400, { error: '无效的主控模型标识' });
+          return;
+        }
+        let confirm!: (error?: string) => void;
+        const admission = new Promise<string | undefined>(resolve => { confirm = resolve; });
+        const run = orchestrator.runTaskTurn(taskId, content, { coordinatorModelId, confirm });
+        const error = await Promise.race([
+          admission,
+          run.then(task => task?.state === '已停止' ? '确认发送前任务已停止' : '主控未确认发送，请检查会话'),
+        ]);
+        if (error) {
+          sendJson(res, 422, { ok: false, error });
+          return;
+        }
+        const receipt = { ok: true, accepted: true, coordinatorModelId, turnCount: current.turnCount + 1 };
+        if (body.wait) sendJson(res, 200, { ...receipt, task: await run });
+        else sendJson(res, 202, receipt);
         return;
       }
 
-      const abortMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/abort$/);
-      if (method === 'POST' && abortMatch) {
-        const taskId = decodeURIComponent(abortMatch[1]);
-        const aborted = orchestrator.abortTaskRun(taskId);
-        sendJson(res, 200, { ok: true, aborted });
+      const control = pathname.match(/^\/api\/tasks\/([^/]+)\/(pause|resume|abort)$/);
+      if (method === 'POST' && control) {
+        const taskId = decodeURIComponent(control[1]);
+        const action = control[2];
+        const { turnCount } = await readJsonBody<{ turnCount?: number }>(req);
+        const current = db.getTask(taskId);
+        if (!current || (turnCount !== undefined && current.turnCount !== turnCount)) {
+          sendJson(res, 409, { ok: false, error: '任务或轮次已变更，请刷新会话' });
+          return;
+        }
+        const ok = action === 'abort' ? await orchestrator.abortTaskRun(taskId)
+          : action === 'pause' ? await orchestrator.pauseTaskRun(taskId)
+          : orchestrator.resumeTaskRun(taskId);
+        sendJson(res, ok ? 200 : 409, {
+          ok,
+          ...(action === 'abort' ? { aborted: ok } : {}),
+          ...(ok ? { task: db.getTask(taskId) } : { error: '执行器未确认，请检查任务状态后重试' }),
+        });
         return;
       }
 
-      const compressMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/compress$/);
-      if (method === 'POST' && compressMatch) {
-        const taskId = decodeURIComponent(compressMatch[1]);
-        const task = orchestrator.compressTask(taskId);
-        sendJson(res, 200, { ok: Boolean(task), task });
+      const summaryMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/(?:summary|compress)$/);
+      if (method === 'POST' && summaryMatch) {
+        const result = orchestrator.summarizeTask(decodeURIComponent(summaryMatch[1]));
+        sendJson(res, result.status, result.task
+          ? { ok: true, task: result.task, kind: 'task_summary' }
+          : { ok: false, error: result.error });
         return;
       }
 

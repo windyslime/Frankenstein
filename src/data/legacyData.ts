@@ -14,8 +14,19 @@ const starterLatencies = new Map([
   ['bailian', 210], ['minimax', 230], ['local-cli', 65],
 ]);
 
+export function clearPlaceholderPrices(m: ModelConfig): ModelConfig {
+  if (m.priceSource) return m;
+  const manual = m.id.startsWith('model-') && m.tierLabel === '自定义' &&
+    m.inputPricePer1M === 10 && m.cachedInputPricePer1M === 2 && m.outputPricePer1M === 30;
+  const synced = m.id === `${m.providerId}:${m.modelId}` &&
+    m.inputPricePer1M === 0 && m.cachedInputPricePer1M === 0 && m.outputPricePer1M === 0;
+  return manual || synced
+    ? { ...m, inputPricePer1M: null, cachedInputPricePer1M: null, outputPricePer1M: null }
+    : m;
+}
+
 export function cleanModels(models: ModelConfig[]) {
-  return models.filter(m => starterModels.get(m.id) !== m.providerId);
+  return models.filter(m => starterModels.get(m.id) !== m.providerId).map(clearPlaceholderPrices);
 }
 
 export function cleanSlots(slots: ReturnType<typeof createEmptyRig>) {
@@ -129,11 +140,42 @@ function removeSample(task: TaskRecord): TaskRecord | null {
   };
 }
 
+// Old local summaries were billed as model calls. Match the generated snapshot
+// and its exact ledger template together. Keep the original audit log intact.
+export function cleanLocalSummaries(task: TaskRecord): TaskRecord {
+  if (!task.stream.some(item => item.kind === 'compression')) return task;
+  const snapshots = new Map<string, number>();
+  const stream = task.stream.map(item => {
+    if (item.kind !== 'compression' || !item.compression || !/^m-cmp-\d+$/.test(item.id)) return item;
+    const { compression, ...rest } = item;
+    const { beforeTokens, afterTokens, compressionModel, preservedRequirements, preservedDecisions, pendingItems } = compression;
+    const detail = `已压缩早期对话（${(beforeTokens / 1000).toFixed(1)}K → ${(afterTokens / 1000).toFixed(1)}K）`;
+    const key = JSON.stringify([item.timestamp, compressionModel, detail]);
+    snapshots.set(key, (snapshots.get(key) ?? 0) + 1);
+    return { ...rest, kind: 'task_summary' as const, summary: { preservedRequirements, preservedDecisions, pendingItems } };
+  });
+  if (!snapshots.size) return task;
+  let adjustment = 0;
+  const ledger = task.ledger.map(event => {
+    if (event.type !== 'context' || event.actor !== '上下文整理' ||
+        event.tokens !== 420 || event.costCny !== 0.01) return event;
+    const key = JSON.stringify([event.time, event.model, event.detail]);
+    const count = snapshots.get(key);
+    if (!count) return event;
+    snapshots.set(key, count - 1);
+    adjustment += event.costCny;
+    return { ...event, model: '-', tokens: 0, costCny: 0, detail: '创建本地摘要，未调用模型' };
+  });
+  const spentCny = adjustment ? Math.max(0, Number((task.spentCny - adjustment).toFixed(12))) : task.spentCny;
+  return { ...task, stream, ledger, spentCny };
+}
+
 // Early local turns were presented as three model responses, despite only
 // running a local command. Match those templates, never user or API text.
 export function cleanTask(record: TaskRecord): TaskRecord | null {
-  const task = removeSample(record);
-  if (!task) return null;
+  const remaining = removeSample(record);
+  if (!remaining) return null;
+  const task = cleanLocalSummaries(remaining);
   const stream = task.stream.flatMap(item => {
     if (item.kind !== 'agent' || item.executionSource !== 'local-engine') return [item];
     const head = item.slotId === 'head' && item.tokens === 240 && item.content?.includes('本轮分工安排');

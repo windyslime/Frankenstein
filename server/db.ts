@@ -7,10 +7,12 @@ import {
   createEmptyRig,
 } from '../src/data/anatomicalSlots';
 import { INITIAL_POLICY_RULES } from '../src/data/initialPolicies';
-import { cleanBenchmarks, cleanCatalog, cleanTask } from '../src/data/legacyData';
+import { cleanLocalSummaries, cleanBenchmarks, cleanCatalog, cleanTask, clearPlaceholderPrices } from '../src/data/legacyData';
 import { INITIAL_PROVIDERS } from '../src/data/initialProviders';
 import { isWorkBuddy, modelAllowed } from '../src/services/workbuddy';
 import type {
+  ActionSkillId,
+  ActionSkillScore,
   AnatomicalSlotId,
   BenchmarkRow,
   LedgerEvent,
@@ -116,6 +118,31 @@ export class FrankensteinDatabase {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (workspace_path, role_key)
       );
+      CREATE TABLE IF NOT EXISTS model_skill_scores (
+        model_id TEXT NOT NULL,
+        action_skill TEXT NOT NULL,
+        score_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (model_id, action_skill)
+      );
+      CREATE TABLE IF NOT EXISTS model_action_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        turn INTEGER NOT NULL,
+        model_id TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        action_skill TEXT NOT NULL,
+        objective_score REAL NOT NULL,
+        llm_review_score REAL,
+        final_score REAL NOT NULL,
+        tool_success_rate REAL NOT NULL,
+        tokens INTEGER DEFAULT 0,
+        latency_ms INTEGER DEFAULT 0,
+        cost_cny REAL DEFAULT 0,
+        detail TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_model_events_model ON model_action_events(model_id, action_skill);
     `);
   }
 
@@ -275,7 +302,7 @@ export class FrankensteinDatabase {
   }
 
   private getStoredModels(): ModelConfig[] {
-    return this.getKv<ModelConfig[]>('models') ?? [];
+    return (this.getKv<ModelConfig[]>('models') ?? []).map(clearPlaceholderPrices);
   }
 
   getModels(): ModelConfig[] {
@@ -349,14 +376,14 @@ export class FrankensteinDatabase {
     const rows = this.db
       .prepare('SELECT record_json FROM tasks ORDER BY updated_at DESC')
       .all() as { record_json: string }[];
-    return rows.map((r) => JSON.parse(r.record_json) as TaskRecord);
+    return rows.map((r) => cleanLocalSummaries(JSON.parse(r.record_json) as TaskRecord));
   }
 
   getTask(taskId: string): TaskRecord | null {
     const row = this.db
       .prepare('SELECT record_json FROM tasks WHERE id = ?')
       .get(taskId) as { record_json: string } | undefined;
-    return row ? (JSON.parse(row.record_json) as TaskRecord) : null;
+    return row ? cleanLocalSummaries(JSON.parse(row.record_json) as TaskRecord) : null;
   }
 
   saveTask(task: TaskRecord): void {
@@ -433,6 +460,167 @@ export class FrankensteinDatabase {
       this.db
         .prepare('DELETE FROM project_role_memories WHERE workspace_path = ?')
         .run(resolved);
+    }
+  }
+
+  getRawModelSkillScores(): Record<string, Partial<Record<ActionSkillId, ActionSkillScore>>> {
+    const rows = this.db
+      .prepare('SELECT model_id, action_skill, score_json FROM model_skill_scores')
+      .all() as { model_id: string; action_skill: string; score_json: string }[];
+    const result: Record<string, Partial<Record<ActionSkillId, ActionSkillScore>>> = {};
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.score_json) as ActionSkillScore;
+        // Older score JSON has no token average. Reuse the most recent measured waves.
+        if (parsed.avgTokens === undefined && parsed.sampleCount > 0) {
+          const history = this.db.prepare(
+            `SELECT AVG(tokens) AS avgTokens FROM (
+              SELECT tokens FROM model_action_events WHERE model_id = ? AND action_skill = ?
+              ORDER BY id DESC LIMIT 8
+            )`,
+          ).get(row.model_id, row.action_skill) as { avgTokens: number | null };
+          if (history.avgTokens !== null) parsed.avgTokens = Math.round(history.avgTokens);
+        }
+        if (!result[row.model_id]) result[row.model_id] = {};
+        result[row.model_id][row.action_skill as ActionSkillId] = parsed;
+      } catch {
+        // Ignore malformed score row
+      }
+    }
+    return result;
+  }
+
+  saveModelSkillScore(modelId: string, skillScore: ActionSkillScore): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO model_skill_scores (model_id, action_skill, score_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(model_id, action_skill) DO UPDATE SET
+           score_json = excluded.score_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(modelId, skillScore.skillId, JSON.stringify(skillScore), now);
+  }
+
+  appendModelActionEvent(ev: {
+    taskId: string;
+    turn: number;
+    modelId: string;
+    slotId: string;
+    actionSkill: ActionSkillId;
+    objectiveScore: number;
+    llmReviewScore: number | null;
+    finalScore: number;
+    toolSuccessRate: number;
+    tokens: number;
+    latencyMs: number;
+    costCny: number;
+    detail: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO model_action_events (
+          task_id, turn, model_id, slot_id, action_skill,
+          objective_score, llm_review_score, final_score, tool_success_rate,
+          tokens, latency_ms, cost_cny, detail, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ev.taskId,
+        ev.turn,
+        ev.modelId,
+        ev.slotId,
+        ev.actionSkill,
+        ev.objectiveScore,
+        ev.llmReviewScore,
+        ev.finalScore,
+        ev.toolSuccessRate,
+        ev.tokens,
+        ev.latencyMs,
+        ev.costCny,
+        ev.detail,
+        new Date().toISOString(),
+      );
+  }
+
+  getModelActionEvents(modelId?: string, limit = 50): {
+    id: number;
+    taskId: string;
+    turn: number;
+    modelId: string;
+    slotId: string;
+    actionSkill: ActionSkillId;
+    objectiveScore: number;
+    llmReviewScore: number | null;
+    finalScore: number;
+    toolSuccessRate: number;
+    tokens: number;
+    latencyMs: number;
+    costCny: number;
+    detail: string;
+    createdAt: string;
+  }[] {
+    const rows = (
+      modelId
+        ? this.db
+            .prepare(
+              'SELECT * FROM model_action_events WHERE model_id = ? ORDER BY id DESC LIMIT ?',
+            )
+            .all(modelId, limit)
+        : this.db
+            .prepare('SELECT * FROM model_action_events ORDER BY id DESC LIMIT ?')
+            .all(limit)
+    ) as {
+      id: number;
+      task_id: string;
+      turn: number;
+      model_id: string;
+      slot_id: string;
+      action_skill: string;
+      objective_score: number;
+      llm_review_score: number | null;
+      final_score: number;
+      tool_success_rate: number;
+      tokens: number;
+      latency_ms: number;
+      cost_cny: number;
+      detail: string;
+      created_at: string;
+    }[];
+    return rows.map((r) => ({
+      id: r.id,
+      taskId: r.task_id,
+      turn: r.turn,
+      modelId: r.model_id,
+      slotId: r.slot_id,
+      actionSkill: r.action_skill as ActionSkillId,
+      objectiveScore: r.objective_score,
+      llmReviewScore: r.llm_review_score,
+      finalScore: r.final_score,
+      toolSuccessRate: r.tool_success_rate,
+      tokens: r.tokens,
+      latencyMs: r.latency_ms,
+      costCny: r.cost_cny,
+      detail: r.detail,
+      createdAt: r.created_at,
+    }));
+  }
+
+  resetModelSkillScores(modelId?: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (modelId) {
+        this.db.prepare('DELETE FROM model_skill_scores WHERE model_id = ?').run(modelId);
+        this.db.prepare('DELETE FROM model_action_events WHERE model_id = ?').run(modelId);
+      } else {
+        this.db.prepare('DELETE FROM model_skill_scores').run();
+        this.db.prepare('DELETE FROM model_action_events').run();
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
   }
 

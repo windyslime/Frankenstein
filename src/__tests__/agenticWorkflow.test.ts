@@ -6,12 +6,20 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFrankensteinServer } from '../../server/index';
 import { evaluateFilePolicy, extractExplicitUserCommand } from '../../server/policy';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
 import type { TaskRecord } from '../types/domain';
+
+// When real Chromium is enabled these fixtures must render a nonblank image.
+const probeStyle = '<style>html{background:linear-gradient(37deg,red,lime,blue)}</style>';
+const tourFixture = `window.videoExport = {
+  runs: ["tour"],
+  begin() { return { frames: 180 }; },
+  frame(i) { document.documentElement.style.background = "linear-gradient(" + i + "deg,red,lime,blue)"; }
+};`;
 
 interface MockChatRequest {
   model: string;
@@ -130,6 +138,86 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     return { instance, boot, close, requests };
   }
 
+  it('pauses before the next tool, resumes the same turn and confirms stop only after exit', async () => {
+    const workspace = makeTempDir();
+    const target = path.join(workspace, 'after-pause.txt');
+    let release!: (res: http.ServerResponse) => void;
+    const pending = new Promise<http.ServerResponse>(resolve => { release = resolve; });
+    const env = setupMockedServer(workspace, (_req, idx, res) => {
+      if (idx === 0) sendSseDelta(res, { content: JSON.stringify({
+        message: '执行任务', executionBrief: '写入文件', continueTask: true, delegatePlanning: false, assignments: [], adjustmentRequested: false,
+      }) });
+      else if (idx === 1) release(res);
+      // Leave the follow-up model call open until the executor aborts.
+    });
+    const { baseUrl, taskId } = await env.boot();
+    const { db, orchestrator } = env.instance;
+    const control = (action: string) => fetch(`${baseUrl}/api/tasks/${taskId}/${action}`, { method: 'POST' });
+    db.saveSettings({ activePermissionTier: 'turbo' });
+    const run = orchestrator.runTaskTurn(taskId, '请创建 after-pause.txt');
+    try {
+      const modelResponse = await Promise.race([pending, run.then(task => {
+        throw new Error('Turn finished early: ' + task?.stream.at(-1)?.content);
+      })]);
+      const received = new Promise<void>(resolve => {
+        env.instance.server.once('request', request => request.once('end', () => resolve()));
+      });
+      const requested = control('pause');
+      await received;
+      expect(db.getTask(taskId)?.paused).toBe(false);
+      sendSseDelta(modelResponse, { tool_calls: [{
+        index: 0, id: 'write-once', function: { name: 'write_file', arguments: '{"path":"after-pause.txt","content":"ok"}' },
+      }] });
+      const paused = await requested;
+      expect(paused.status).toBe(200);
+      expect((await paused.json()).task).toMatchObject({ paused: true, turnCount: 1 });
+      expect(db.getTask(taskId)?.paused).toBe(true);
+      expect(fs.existsSync(target)).toBe(false);
+      expect((await control('resume')).ok).toBe(true);
+      await vi.waitFor(() => expect(fs.readFileSync(target, 'utf8')).toBe('ok'));
+      const stopped = await (await control('abort')).json();
+      expect(stopped).toMatchObject({ aborted: true, task: { running: false, paused: false, state: '已停止', turnCount: 1 } });
+      expect(orchestrator.isTaskRunning(taskId)).toBe(false);
+      await run;
+      expect(db.getTask(taskId)?.state).toBe('已停止');
+      expect((await control('abort')).ok).toBe(false);
+    } finally {
+      await orchestrator.abortTaskRun(taskId);
+      await run;
+      await env.close();
+    }
+  });
+
+  it('interrupts a running local command before acknowledging stop', async () => {
+    const workspace = makeTempDir();
+    const env = setupMockedServer(workspace, (_req, idx, res) => {
+      if (idx === 0) sendSseDelta(res, { content: JSON.stringify({
+        message: '执行任务', executionBrief: '运行命令', continueTask: true, assignments: [], adjustmentRequested: false,
+      }) });
+      else sendSseDelta(res, { tool_calls: [{
+        index: 0, id: 'slow', function: {
+          name: 'run_command', arguments: JSON.stringify({ command: 'touch started && sleep 1 && touch finished' }),
+        },
+      }] });
+    });
+    const { taskId } = await env.boot();
+    const { db, orchestrator } = env.instance;
+    db.saveSettings({ activePermissionTier: 'turbo' });
+    const run = orchestrator.runTaskTurn(taskId, '运行命令');
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(path.join(workspace, 'started'))).toBe(true));
+      const pausing = orchestrator.pauseTaskRun(taskId);
+      expect(await orchestrator.abortTaskRun(taskId)).toBe(true);
+      expect(await pausing).toBe(false);
+      expect(fs.existsSync(path.join(workspace, 'finished'))).toBe(false);
+      expect((await run)?.state).toBe('已停止');
+    } finally {
+      await orchestrator.abortTaskRun(taskId);
+      await run;
+      await env.close();
+    }
+  });
+
   it('never extracts empty commands or prose identifiers from fenced code blocks', () => {
     const promptWithFencedCode = [
       '# Three.js 微缩场景：太阳雨中的小渔港堤岸',
@@ -195,7 +283,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
                   name: 'write_file',
                   arguments: JSON.stringify({
                     path: 'index.html',
-                    content: '<!doctype html><html><body><script type="module" src="./src/harbor.js"></script></body></html>\n',
+                    content: `<!doctype html><html>${probeStyle}<body><script type="module" src="./src/harbor.js"></script></body></html>\n`,
                   }),
                 },
               },
@@ -206,7 +294,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
                   name: 'write_file',
                   arguments: JSON.stringify({
                     path: 'src/harbor.js',
-                    content: 'export const sceneName = "harbor";\nwindow.videoExport = { runs: ["tour"] };\n',
+                    content: `export const sceneName = "harbor";\n${tourFixture}\n`,
                   }),
                 },
               },
@@ -287,6 +375,13 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       expect(fs.existsSync(path.join(wsDir, 'index.html'))).toBe(true);
       const harborJs = fs.readFileSync(path.join(wsDir, 'src/harbor.js'), 'utf8');
       expect(harborJs).toContain('太阳雨中的小渔港堤岸');
+      if (process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1') {
+        const eyes = requests.find(r => r.messages[0]?.content.includes('多模态视觉监督专家'));
+        const parts = eyes?.messages[1].content as { type: string; image_url?: { url: string } }[];
+        const shots = parts.filter(part => part.type === 'image_url').map(part => part.image_url?.url);
+        expect(shots).toHaveLength(6);
+        expect(new Set(shots).size).toBe(6);
+      }
 
       // Verify diffFiles, patch, legs item, and verdict in stream
       expect(payload.task.diffFiles.map((f) => f.path)).toEqual(
@@ -489,6 +584,282 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     }
   });
 
+  it.each([true, false])('keeps completed tool effects on request failure and respects locks (locked=%s)', async (locked) => {
+    const ws = makeTempDir();
+    const calls: string[] = [];
+    const backup = INITIAL_MODELS.find(m => m.id === 'qwen3-max-coder')!;
+    const env = setupMockedServer(ws, (req, _, res) => {
+      const sys = String(req.messages[0].content);
+      if (sys.includes('工作台的主控')) return sendSseDelta(res, {
+        content: '{"message":"开始","adjustmentRequested":false,"continueTask":true,"assignments":[]}',
+      });
+      if (sys.includes('主执行工程师')) {
+        calls.push(req.model);
+        if (!req.messages.some(m => m.role === 'tool')) return sendSseDelta(res, {
+          tool_calls: [{ index: 0, id: 'once', function: { name: 'write_file', arguments: '{"path":"once.js","content":"ok"}' } }],
+        });
+        if (req.model === backup.modelId) return sendSseDelta(res, { content: '备用恢复成功' });
+        return sendSseDelta(res, {});
+      }
+      sendSseDelta(res, { content: '{"passed":true,"blockers":[],"suggestions":[]}' });
+    });
+    try {
+      const { baseUrl, taskId } = await env.boot();
+      const rig = env.instance.db.getRigSlots();
+      rig.right_arm.locked = locked;
+      env.instance.db.saveRigSlots(rig);
+      await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ content: '创建 once.js', wait: true }),
+      });
+      const task = env.instance.db.getTask(taskId)!;
+      const card = task.stream.find(i => i.slotId === 'right_arm' && i.kind === 'agent')!;
+      expect(card.toolCalls).toHaveLength(1);
+      expect(card.requestIssues).toHaveLength(3);
+      expect(card.streaming).toBe(false);
+      expect(card.tokens).toBe(180 * calls.length);
+      expect(task.diffFiles.map(f => f.path)).toContain('once.js');
+      expect(calls.filter(name => name === backup.modelId)).toHaveLength(locked ? 0 : 1);
+      expect(task.state).toBe(locked ? '等你拍板' : '已完成');
+      if (locked) {
+        expect(task.stream.some(i => i.slotId === 'legs' || i.slotId === 'torso')).toBe(false);
+        expect(card.content).toContain('空响应');
+      } else {
+        expect(card.content).toBe('备用恢复成功');
+        expect(task.ledger.filter(e => e.model === backup.name && e.type === 'usage')).toHaveLength(1);
+        expect(env.instance.db.getModelActionEvents(backup.id).some(e => e.tokens > 180)).toBe(false);
+      }
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('applies historical latency and tokens to a coordinator naming a slower executor directly', async () => {
+    const slow = 'minimax-m4';
+    const assignment = { slotId: 'right_arm', modelId: slow, requiredSkills: ['visual_webgl_ui'], reason: '擅长视觉' };
+    const env = setupMockedServer(makeTempDir(), (req, _, res) => {
+      if (String(req.messages[0].content).includes('工作台的主控')) {
+        if (!req.messages.some(m => m.role === 'tool')) return sendSseDelta(res, {
+          tool_calls: [{ index: 0, id: 'pick', function: { name: 'assign_slot_model', arguments: JSON.stringify(assignment) } }],
+        });
+        return sendSseDelta(res, { content: JSON.stringify({
+          message: '执行任务', adjustmentRequested: true, continueTask: true, assignments: [assignment],
+        }) });
+      }
+      sendSseDelta(res, { content: '{"passed":true,"blockers":[],"suggestions":[]}' });
+    });
+    try {
+      const { baseUrl, taskId, requests } = await env.boot();
+      const db = env.instance.db;
+      const current = db.getRigSlots().right_arm.modelId!;
+      const common = {
+        skillId: 'visual_webgl_ui' as const, sampleCount: 2, effectiveWeight: 1.9,
+        avgToolSuccess: 1, avgCostCny: 0, updatedAt: '2026-12-13',
+      };
+      db.saveModelSkillScore(current, { ...common, score: 65.5, avgLatencyMs: 330_000 });
+      db.saveModelSkillScore(slow, { ...common, score: 83, avgLatencyMs: 996_000 });
+      db.appendModelActionEvent({
+        taskId, turn: 0, modelId: slow, slotId: 'right_arm', actionSkill: common.skillId,
+        objectiveScore: 83, llmReviewScore: null, finalScore: 83, toolSuccessRate: 1,
+        tokens: 3_660_000, latencyMs: 996_000, costCny: 0, detail: '历史执行',
+      });
+      await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ content: '核对 WebGL 实现', wait: true }),
+      });
+      const task = db.getTask(taskId)!;
+      expect(task.state).toBe('已完成');
+      expect(task.stream.find(i => i.slotId === 'head')?.toolCalls?.at(-1)).toMatchObject({
+        status: 'blocked', detail: expect.stringContaining('耗时'),
+      });
+      const executor = requests.find(r => String(r.messages[0].content).includes('主执行工程师'));
+      expect(executor?.model).toBe(INITIAL_MODELS.find(m => m.id === current)?.modelId);
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('pins a named executor even when already selected, rejecting later coordinator or negative reassignment', async () => {
+    const env = setupMockedServer(makeTempDir(), (req, _, res) => {
+      if (!req.messages.some(m => m.role === 'tool')) {
+        const modelId = req.messages[1].content.toString().includes('首次指定') && env.requests.length === 1
+          ? 'gpt-5-2-codex' : 'minimax-m4';
+        return sendSseDelta(res, { tool_calls: [{ index: 0, id: 'assign', function: {
+          name: 'assign_slot_model', arguments: JSON.stringify({ slotId: 'right_arm', modelId, reason: '尝试调整' }),
+        } }] });
+      }
+      sendSseDelta(res, { content: '{"message":"分工完成","adjustmentRequested":false,"continueTask":false,"assignments":[]}' });
+    });
+    try {
+      const { baseUrl, taskId } = await env.boot();
+      for (const content of ['首次指定主执行用 gpt-5-2-codex', '确认下一步', '调整分工，但主执行不要换成 minimax-m4']) {
+        await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+          method: 'POST', body: JSON.stringify({ content, wait: true }),
+        });
+        const task = env.instance.db.getTask(taskId)!;
+        expect(task.slotAssignments?.right_arm).toMatchObject({ source: 'user', modelId: 'gpt-5-2-codex' });
+        expect(env.instance.db.getRigSlots().right_arm.modelId).toBe('gpt-5-2-codex');
+        if (content === '确认下一步') expect(task.stream.at(-1)?.toolCalls?.at(-1)?.status).toBe('blocked');
+      }
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('retries an empty SSE and a transient verifier failure on the same card', async () => {
+    let checks = 0;
+    const env = setupMockedServer(makeTempDir(), (req, _, res) => {
+      const sys = String(req.messages[0].content);
+      if (sys.includes('工作台的主控')) {
+        return sendSseDelta(res, { content: '{"message":"开始执行","adjustmentRequested":false,"continueTask":true,"assignments":[],"executionBrief":"创建 app.js"}' });
+      }
+      if (sys.includes('主执行工程师')) {
+        return sendSseDelta(res, req.messages.some(m => m.role === 'tool') ? { content: '完成' } : {
+          tool_calls: [{ index: 0, id: 'w', function: { name: 'write_file', arguments: '{"path":"app.js","content":"ok"}' } }],
+        });
+      }
+      if (sys.includes('客观验证角色')) {
+        checks++;
+        if (checks === 1) return void res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: [DONE]\n\n');
+        if (checks === 2) return void res.writeHead(503).end();
+        return sendSseDelta(res, { content: '验证已恢复' });
+      }
+      sendSseDelta(res, { content: '{"passed":true,"blockers":[],"suggestions":[]}' });
+    });
+    try {
+      const { baseUrl, taskId } = await env.boot();
+      await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ content: '创建 app.js', wait: true }),
+      });
+      const task = env.instance.db.getTask(taskId)!;
+      const cards = task.stream.filter(item => item.slotId === 'legs' && item.toolCalls);
+      expect(checks).toBe(3);
+      expect(cards).toHaveLength(1);
+      expect(cards[0].content).toContain('验证已恢复');
+      expect(cards[0].requestIssues).toEqual([
+        expect.stringMatching(/空响应.*400ms/), expect.stringMatching(/503.*800ms/),
+      ]);
+      expect(task.state).toBe('已完成');
+    } finally {
+      await env.close();
+    }
+  });
+
+  it.each([
+    { recover: true, large: false, outage: false },
+    { recover: false, large: false, outage: false },
+    { recover: true, large: true, outage: false },
+    { recover: false, large: false, outage: true },
+  ])('skips unchanged rework and retries within the same wave (recovery=$recover, large=$large, outage=$outage)', async ({ recover, large, outage }) => {
+    const ws = makeTempDir();
+    let attempts = 0;
+    let checks = 0;
+    const reviews: string[] = [];
+    const padding = large ? ' '.repeat(270_000) : '';
+    const env = setupMockedServer(ws, (req, _, res) => {
+      const sys = String(req.messages[0].content);
+      if (sys.includes('工作台的主控')) {
+        return sendSseDelta(res, { content: '{"message":"开始执行","adjustmentRequested":false,"continueTask":true,"assignments":[]}' });
+      }
+      if (sys.includes('主执行工程师')) {
+        if (req.messages.some(m => m.role === 'tool')) return sendSseDelta(res, { content: '已写入' });
+        attempts++;
+        if (outage && attempts > 1) return void res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: [DONE]\n\n');
+        const content = recover && attempts === 3 ? 'fixed' : 'broken';
+        return sendSseDelta(res, { tool_calls: [{ index: 0, id: `w${attempts}`, function: {
+          name: 'write_file', arguments: JSON.stringify({ path: 'a.js', content: content + padding }),
+        } }] });
+      }
+      if (sys.includes('客观验证角色')) {
+        checks++;
+        return sendSseDelta(res, { content: '已验证' });
+      }
+      if (sys.includes('复盘评估器')) return sendSseDelta(res, { content: '{"evaluations":[]}' });
+      const actual = fs.readFileSync(path.join(ws, 'a.js'), 'utf8').trim();
+      reviews.push(actual);
+      const passed = actual === 'fixed';
+      sendSseDelta(res, { content: JSON.stringify({ passed, blockers: passed ? [] : ['需修改 a.js'], suggestions: [] }) });
+    });
+    try {
+      const { baseUrl, taskId } = await env.boot();
+      if (outage) {
+        const rig = env.instance.db.getRigSlots();
+        rig.right_arm.locked = true;
+        env.instance.db.saveRigSlots(rig);
+      }
+      await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ content: '创建 a.js', wait: true }),
+      });
+      const task = env.instance.db.getTask(taskId)!;
+      expect(reviews).toEqual(recover ? ['broken', 'fixed'] : ['broken']);
+      expect(checks).toBe(reviews.length);
+      expect(attempts).toBe(outage ? 4 : 3);
+      expect(task.stream.some(item => item.roleTitle?.includes('第3波'))).toBe(false);
+      const repairCards = task.stream.filter(item => item.roleTitle?.includes('第2波返工修复'));
+      if (outage) {
+        expect(repairCards).toHaveLength(1);
+        expect(repairCards[0]).toMatchObject({ streaming: false, toolCalls: [], content: expect.stringContaining('空响应') });
+        expect(repairCards[0].requestIssues).toHaveLength(3);
+      } else {
+        expect(repairCards).toHaveLength(2);
+        expect(repairCards[0].content).toContain('未检测到文件改动');
+      }
+      expect(task.state).toBe(recover ? '已完成' : '等你拍板');
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('isolates left_arm writes and hands off actual files and conflicts without polluting blind review', async () => {
+    const ws = makeTempDir();
+    const env = setupMockedServer(ws, (req, _, res) => {
+      const sys = String(req.messages[0].content);
+      if (sys.includes('工作台的主控')) return sendSseDelta(res, {
+        content: JSON.stringify({ message: '开始', adjustmentRequested: false, continueTask: true,
+          parallelSubtask: '检查相机并补充独立测试', assignments: [] }),
+      });
+      const secondary = String(req.messages[1].content).includes('检查相机并补充独立测试');
+      if (sys.includes('主执行工程师') || secondary) {
+        if (req.messages.some(m => m.role === 'tool')) return sendSseDelta(res, {
+          content: secondary ? '副手自述' : '主执行写入了相机',
+        });
+        const calls: [string, object][] = secondary ? [
+          ['write_file', { path: './camera.js', content: 'overwrite' }],
+          ['edit_file', { path: 'camera.js', target: 'main', replacement: 'overwrite' }],
+          ['run_command', { command: 'echo overwrite > camera.js' }],
+          ['inspect_webpage', { screenshotPath: 'camera.js' }],
+          ['write_file', { path: 'camera.test.js', content: 'check' }],
+        ] : [['write_file', { path: 'camera.js', content: 'main' }]];
+        return sendSseDelta(res, { tool_calls: calls.map(([name, args], index) => ({
+          index, id: `w${index}`, function: { name, arguments: JSON.stringify(args) },
+        })) });
+      }
+      if (sys.includes('客观验证角色')) return sendSseDelta(res, { content: '验证完成' });
+      sendSseDelta(res, { content: '{"passed":true,"blockers":[],"suggestions":[]}' });
+    });
+    try {
+      const { baseUrl, taskId, requests } = await env.boot();
+      const rig = env.instance.db.getRigSlots();
+      rig.left_arm.modelId = 'glm-5';
+      env.instance.db.saveRigSlots(rig);
+      env.instance.db.saveSettings({ activePermissionTier: 'turbo' });
+      await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ content: '创建相机和独立测试', wait: true }),
+      });
+      expect(fs.readFileSync(path.join(ws, 'camera.js'), 'utf8')).toBe('main');
+      expect(fs.readFileSync(path.join(ws, 'camera.test.js'), 'utf8')).toBe('check');
+      const secondary = requests.find(r => String(r.messages[1]?.content).includes('检查相机并补充独立测试'))!;
+      expect(secondary.messages[1].content).toContain('主执行写入了相机');
+      expect(secondary.messages[1].content).toContain('camera.js');
+      const card = env.instance.db.getTask(taskId)!.stream.find(i => i.slotId === 'left_arm')!;
+      expect(card.toolCalls?.map(t => t.status)).toEqual(['blocked', 'blocked', 'blocked', 'blocked', 'done']);
+      const prompt = (term: string) => requests.find(r => String(r.messages[0].content).includes(term))?.messages[1].content;
+      expect(prompt('客观验证角色')).toContain('并行执行');
+      expect(prompt('客观验证角色')).toContain('camera.test.js');
+      expect(prompt('独立盲审模型')).not.toContain('副手自述');
+    } finally {
+      await env.close();
+    }
+  });
+
   it('automatically triggers a self-healing rework round when blind review reports blockers', async () => {
     const wsDir = makeTempDir('frankenstein-rework-');
     let execCalls = 0;
@@ -526,7 +897,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
                   name: 'write_file',
                   arguments: JSON.stringify({
                     path: 'index.html',
-                    content: '<script>console.log("init");</script>\n',
+                    content: probeStyle + '<script>console.log("init");</script>\n',
                   }),
                 },
               },
@@ -547,7 +918,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
                   arguments: JSON.stringify({
                     path: 'index.html',
                     target: 'console.log("init");',
-                    replacement: 'window.videoExport = { runs: ["tour"] };',
+                    replacement: tourFixture,
                   }),
                 },
               },
@@ -564,6 +935,14 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
         return;
       }
 
+      if (sys.includes('复盘评估器')) {
+        sendSseDelta(res, { content: '{"evaluations":[]}' });
+        return;
+      }
+
+      if (sys.includes('多模态视觉监督专家')) {
+        return sendSseDelta(res, { content: '{"passed":true,"blockers":[],"suggestions":[]}' });
+      }
       // Blind review
       reviewCalls += 1;
       if (reviewCalls === 1) {
@@ -705,6 +1084,8 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       }
       expect(pendingPermId).not.toBeNull();
 
+      // A permission decision must not bypass a manual pause.
+      expect(await env.instance.orchestrator.pauseTaskRun(taskId)).toBe(true);
       // Approve the pending write_file permission
       const approveRes = await fetch(
         `${baseUrl}/api/tasks/${taskId}/permissions/${pendingPermId}/resolve`,
@@ -715,6 +1096,8 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
         },
       );
       expect(approveRes.ok).toBe(true);
+      expect(fs.existsSync(path.join(newFolderPath, 'guarded.txt'))).toBe(false);
+      expect(env.instance.orchestrator.resumeTaskRun(taskId)).toBe(true);
 
       const finalPayload = await turnPromise;
       expect(finalPayload.ok).toBe(true);
@@ -844,7 +1227,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
                   name: 'write_file',
                   arguments: JSON.stringify({
                     path: 'index.html',
-                    content: '<!doctype html><script type="module">import { createWaterShader } from "./src/waterShader.js"; console.log(createWaterShader());</script>\n',
+                    content: '<!doctype html>' + probeStyle + '<script type="module">import { createWaterShader } from "./src/waterShader.js"; console.log(createWaterShader());</script>\n',
                   }),
                 },
               },
@@ -1092,7 +1475,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     }
   });
 
-  it('runs chest blueprint and multimodal eyes visual QA that triggers rework without leaking raw JSON', async () => {
+  it.each([false, true])('runs chest blueprint and multimodal eyes visual QA with pinned recovery (outage=%s)', async (outage) => {
     process.env.FRANKENSTEIN_TEST_EYES_IMAGES = '1';
     const wsDir = makeTempDir('frankenstein-eyes-');
     const tinyPngBuf = Buffer.from(
@@ -1212,6 +1595,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
 
       if (sys.includes('多模态视觉监督专家')) {
         eyesCalls += 1;
+        if (outage || eyesCalls === 1) return void res.writeHead(503).end();
         const userContent = req.messages[1]?.content;
         if (
           Array.isArray(userContent) &&
@@ -1224,7 +1608,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
         ) {
           eyesSawImageUrl = true;
         }
-        if (eyesCalls === 1) {
+        if (eyesCalls === 2) {
           sendSseDelta(res, {
             content:
               '总览截图中灰白水泥底座盖住了水域，看不到半透明青绿水体。\n{"passed":false,"blockers":["底座不透明水泥盖住水域，请只保留L形码头实体并挖空水域象限"],"suggestions":[]}',
@@ -1255,17 +1639,25 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           content:
-            '请自己选择规划与视觉监督模型，制作一个 Three.js 太阳雨小渔港微缩场景，包含半透明青绿水体剖面、L形码头与可见室内。' +
+            '请调整分工，规划与视觉监督模型均指定 minimax-m4，制作一个 Three.js 太阳雨小渔港微缩场景，包含半透明青绿水体剖面、L形码头与可见室内。' +
             '场景细节要求：'.repeat(40),
           wait: true,
         }),
       });
       const payload = (await res.json()) as { ok: boolean; task: TaskRecord };
       expect(payload.ok).toBe(true);
+      expect(eyesCalls).toBe(3);
+      const firstReview = payload.task.stream.find(item => item.slotId === 'eyes' && item.kind === 'agent');
+      expect(firstReview?.requestIssues?.[0]).toContain('503');
+      if (outage) {
+        expect(payload.task.state).toBe('等你拍板');
+        expect(payload.task.stream.some(item => item.slotId === 'torso')).toBe(false);
+        expect(firstReview?.streaming).toBe(false);
+        return;
+      }
       expect(payload.task.state).toBe('已完成');
       expect(chestCalled).toBe(true);
       expect(eyesSawImageUrl).toBe(true);
-      expect(eyesCalls).toBe(2);
 
       // Head message must be clean prose, NOT raw JSON
       const headMsg = payload.task.stream.find(
@@ -1285,6 +1677,91 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       // Both chest and eyes recorded persistent memories
       expect(payload.task.roleMemories?.['slot:chest']?.entries.length).toBeGreaterThan(0);
       expect(payload.task.roleMemories?.['slot:eyes']?.entries.length).toBeGreaterThan(0);
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('recovers when a deep-reasoning executor exhausts output budget inside reasoning_content', async () => {
+    const wsDir = makeTempDir('frankenstein-reasoning-nudge-');
+    let execStep = 0;
+    let sawNudgeMessage = false;
+
+    const env = setupMockedServer(wsDir, (req, _idx, res) => {
+      const sys = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+
+      if (sys.includes('工作台的主控')) {
+        sendSseDelta(res, {
+          content: JSON.stringify({
+            message: '立即由 M4 开始编写 index.html。',
+            adjustmentRequested: false,
+            continueTask: true,
+            assignments: [],
+            executionBrief: '创建 index.html。',
+          }),
+        });
+        return;
+      }
+
+      if (sys.includes('主执行工程师')) {
+        execStep += 1;
+        if (execStep === 1) {
+          // Simulate reasoning_content exhausting max_tokens with empty content & no tool calls
+          sendSseDelta(res, {
+            reasoning_content: '正在详细推演所有模块结构与坐标布局……'.repeat(20),
+          });
+          return;
+        }
+        if (execStep === 2) {
+          const allText = req.messages
+            .map((m) => (typeof m.content === 'string' ? m.content : ''))
+            .join('\n');
+          if (allText.includes('耗尽了单步输出预算')) {
+            sawNudgeMessage = true;
+          }
+          sendSseDelta(res, {
+            tool_calls: [
+              {
+                index: 0,
+                id: 'tc-after-nudge',
+                function: {
+                  name: 'write_file',
+                  arguments: JSON.stringify({
+                    path: 'index.html',
+                    content: '<!doctype html>' + probeStyle + '<title>Recovered After Reasoning Nudge</title>',
+                  }),
+                },
+              },
+            ],
+          });
+          return;
+        }
+        sendSseDelta(res, { content: '已分步落盘 index.html。' });
+        return;
+      }
+
+      if (sys.includes('独立的客观验证角色')) {
+        sendSseDelta(res, { content: '检查通过。' });
+        return;
+      }
+
+      sendSseDelta(res, {
+        content: '盲审通过。\n{"passed":true,"blockers":[],"suggestions":[]}',
+      });
+    });
+
+    try {
+      const { baseUrl, taskId } = await env.boot();
+      const res = await fetch(`${baseUrl}/api/tasks/${taskId}/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: '创建 index.html 页面', wait: true }),
+      });
+      const payload = (await res.json()) as { ok: boolean; task: TaskRecord };
+      expect(payload.ok).toBe(true);
+      expect(payload.task.state).toBe('已完成');
+      expect(sawNudgeMessage).toBe(true);
+      expect(fs.existsSync(path.join(wsDir, 'index.html'))).toBe(true);
     } finally {
       await env.close();
     }

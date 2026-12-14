@@ -1,4 +1,5 @@
 export type WorkMode = 'frankenstein' | 'shangyang';
+export type TaskControlAction = 'pause' | 'resume' | 'abort';
 
 export type ThemeMode = 'dark' | 'light';
 
@@ -18,6 +19,58 @@ export type AnatomicalSlotId =
   | 'left_arm'
   | 'torso'
   | 'legs';
+
+export type ActionSkillId =
+  | 'task_decomposition'
+  | 'greenfield_codegen'
+  | 'surgical_edit'
+  | 'visual_webgl_ui'
+  | 'cli_test_verification'
+  | 'blind_code_review'
+  | 'visual_critique'
+  | 'research_synthesis';
+
+export interface ActionSkillScore {
+  skillId: ActionSkillId;
+  score: number;
+  sampleCount: number;
+  effectiveWeight: number;
+  avgToolSuccess: number;
+  avgLatencyMs: number;
+  avgTokens?: number;
+  avgCostCny: number;
+  lastObjectiveScore?: number;
+  lastLlmReviewScore?: number | null;
+  lastReason?: string;
+  updatedAt: string;
+}
+
+export interface ModelSkillSummary {
+  modelId: string;
+  modelName: string;
+  providerName: string;
+  characterId: string | null;
+  overallScore: number;
+  totalSamples: number;
+  avgToolSuccess: number;
+  skills: Partial<Record<ActionSkillId, ActionSkillScore>>;
+  topSkills: {
+    skillId: ActionSkillId;
+    label: string;
+    score: number;
+    sampleCount: number;
+  }[];
+}
+
+export interface TaskSlotAssignment {
+  slotId: AnatomicalSlotId;
+  modelId: string;
+  reason: string;
+  matchedSkills?: ActionSkillId[];
+  matchScore?: number;
+  source: 'user' | 'coordinator' | 'auto_cold_start' | 'rework_escalation';
+  updatedAtTurn: number;
+}
 
 export type PermissionTierId = 'review' | 'sandbox' | 'auto' | 'turbo';
 
@@ -50,7 +103,14 @@ export interface ProviderCacheProfile {
   notes: string;
 }
 
-export interface ModelConfig {
+// CNY per million tokens. Only an explicit zero denotes a free rate.
+export interface ModelPrices {
+  inputPricePer1M: number | null;
+  cachedInputPricePer1M: number | null;
+  outputPricePer1M: number | null;
+}
+
+export interface ModelConfig extends ModelPrices {
   id: string;
   providerId: string;
   providerName: string;
@@ -68,9 +128,7 @@ export interface ModelConfig {
   maxContextTokens: number;
   effectiveContextTokens: number;
   maxConcurrency: number;
-  inputPricePer1M: number; // CNY / 1M tokens
-  cachedInputPricePer1M: number;
-  outputPricePer1M: number;
+  priceSource?: 'manual' | 'catalog';
   benchTokPerSec: number;
   benchLatencyMs: number;
   tierLabel: string;
@@ -122,6 +180,10 @@ export interface RigPreset {
   assignments: Record<AnatomicalSlotId, { modelId: string; backupModelId: string | null; locked: boolean }>;
 }
 
+export type TaskDecision =
+  | { itemId: string; optionId: string; customAnswer?: string }
+  | { itemId: string; planId: string };
+
 export interface InterviewOption {
   id: string;
   label: string;
@@ -150,15 +212,19 @@ export interface PermissionRequestPayload {
   decision: 'pending' | 'approved' | 'rejected';
 }
 
-export interface CompressionSnapshotPayload {
+export interface TaskSummary {
+  preservedRequirements: string[];
+  preservedDecisions: string[];
+  pendingItems: string[];
+}
+
+// Older records include unmeasured compression metadata. Only the summary is useful.
+export interface CompressionSnapshotPayload extends TaskSummary {
   id: string;
   eventRange: string;
   beforeTokens: number;
   afterTokens: number;
   compressionModel: string;
-  preservedRequirements: string[];
-  preservedDecisions: string[];
-  pendingItems: string[];
   sourceRefs: string[];
 }
 
@@ -177,6 +243,9 @@ export interface DynamicRoleSpawnPayload {
   assignedModelName: string;
   reason: string;
   previousModelName?: string;
+  matchedSkills?: ActionSkillId[];
+  matchScore?: number;
+  scope?: 'task' | 'global';
 }
 
 export interface PatchCardPayload {
@@ -201,6 +270,7 @@ export type StreamItemKind =
   | 'agent'
   | 'interview'
   | 'plans'
+  | 'task_summary'
   | 'compression'
   | 'model_switch'
   | 'role_spawn'
@@ -231,6 +301,7 @@ export interface StreamItem {
   reasoningText?: string;
   executionSource?: 'cloud-api' | 'local-cli' | 'local-engine';
   toolCalls?: AgentToolCallItem[];
+  requestIssues?: string[];
   interview?: {
     question: string;
     options: InterviewOption[];
@@ -238,6 +309,7 @@ export interface StreamItem {
     customAnswer?: string;
   };
   plans?: PlanCandidate[];
+  summary?: TaskSummary;
   compression?: CompressionSnapshotPayload;
   modelSwitch?: ModelSwitchPayload;
   roleSpawn?: DynamicRoleSpawnPayload;
@@ -308,10 +380,12 @@ export interface LedgerEvent {
   time: string;
   actor: string;
   model: string;
-  type: 'state' | 'tool' | 'policy' | 'context' | 'config' | 'verdict';
+  type: 'state' | 'tool' | 'policy' | 'context' | 'config' | 'verdict' | 'usage';
   detail: string;
   tokens: number;
-  costCny: number;
+  costCny: number | null;
+  excluded?: string[];
+  free?: boolean;
 }
 
 export interface TaskBrief {
@@ -352,6 +426,7 @@ export interface TaskRecord {
   budgetCny: number;
   coordinatorModelId: string;
   pendingCoordinatorModelId: string | null;
+  slotAssignments?: Partial<Record<AnatomicalSlotId, TaskSlotAssignment>>;
   brief: TaskBrief;
   stream: StreamItem[];
   roleProfiles: RoleContextProfile[];

@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFrankensteinServer } from '../../server/index';
 import { evaluateCommandPolicy } from '../../server/policy';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
@@ -41,6 +41,29 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
       } finally {
         await app.close();
       }
+    }
+  });
+
+  it('reserves a fresh directory without changing the current workspace or reusing a duplicate', async () => {
+    const root = makeTempDir();
+    const instance = createFrankensteinServer({ dataDir: makeTempDir(), defaultWorkspace: root });
+    const home = vi.spyOn(os, 'homedir').mockReturnValue(root);
+    try {
+      await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
+      const { port } = instance.server.address() as AddressInfo;
+      const create = (name: string) => fetch(`http://127.0.0.1:${port}/api/workspace/create`, {
+        method: 'POST', body: JSON.stringify({ name, taskId: INITIAL_TASKS[0].id }),
+      });
+      instance.db.saveTask({ ...INITIAL_TASKS[0], workspacePath: root });
+      const result = await (await create('work')).json();
+      expect(result.workspace.path).toBe(path.join(root, 'Documents', 'FrankensteinWorkspaces', 'work'));
+      expect(instance.db.getSettings().workspacePath).toBe(root);
+      expect(instance.db.getTask(INITIAL_TASKS[0].id)?.workspacePath).toBe(root);
+      expect((await create('work')).status).toBe(409);
+      expect((await create('..')).ok).toBe(false);
+    } finally {
+      home.mockRestore();
+      await instance.close();
     }
   });
 

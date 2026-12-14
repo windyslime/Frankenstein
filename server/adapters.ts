@@ -1,8 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import os from 'node:os';
 import path from 'node:path';
-import type { ModelConfig, ProviderConfig } from '../src/types/domain';
+import type { ModelConfig, ModelPrices, ProviderConfig } from '../src/types/domain';
+import { rate } from '../src/services/pricing';
 import { isWorkBuddy, modelAllowed, workBuddyConfigError, workBuddyModelError } from '../src/services/workbuddy';
 import { inferModelCapabilities } from './db';
 import type { SecretVault } from './keychain';
@@ -52,9 +54,13 @@ export interface StreamCompletionResult {
   tokens: number;
   inputTokens?: number;
   cachedInputTokens?: number;
+  cacheCreationTokens?: number;
+  estimatedOutput?: boolean;
   outputTokens?: number;
   latencyMs: number;
   error?: string;
+  truncatedInReasoning?: boolean;
+  retryable?: boolean;
 }
 
 export function resolveLocalCliBinary(baseUrl: string): string | null {
@@ -91,8 +97,9 @@ function formatCredentialError(status: number): string {
   return `连接测试失败（HTTP ${status}）。请检查服务商配置后重试。`;
 }
 
-interface RemoteModel {
+interface RemoteModel extends Partial<ModelPrices> {
   id: string;
+  currency?: string;
   context_length?: number;
   max_context_tokens?: number;
 }
@@ -485,11 +492,22 @@ export async function syncModelsFromProviderEndpoint(
       const key = `${provider.id}:${modelId}`;
       const inferred = inferModelCapabilities(modelId, provider.protocol);
       const existing = byKey.get(key);
+      // A provider's unqualified pricing fields may be per token or in USD.
+      const quote = entry.currency === 'CNY' ? entry : undefined;
+      const prices = {
+        priceSource: 'catalog' as const,
+        inputPricePer1M: rate(quote?.inputPricePer1M),
+        cachedInputPricePer1M: rate(quote?.cachedInputPricePer1M),
+        outputPricePer1M: rate(quote?.outputPricePer1M),
+      };
       if (existing) {
+        const refreshPrices = existing.priceSource === 'catalog' || (!existing.priceSource &&
+          existing.inputPricePer1M == null && existing.cachedInputPricePer1M == null && existing.outputPricePer1M == null);
         const idx = updated.findIndex((item) => item.id === existing.id);
         if (idx >= 0) {
           updated[idx] = {
             ...existing,
+            ...(refreshPrices && prices),
             capabilities: {
               ...existing.capabilities,
               toolCalls: existing.capabilities.toolCalls || inferred.toolCalls,
@@ -511,11 +529,9 @@ export async function syncModelsFromProviderEndpoint(
           maxContextTokens: ctx,
           effectiveContextTokens: Math.min(ctx, 200000),
           maxConcurrency: 4,
-          inputPricePer1M: 0,
-          cachedInputPricePer1M: 0,
-          outputPricePer1M: 0,
-          benchTokPerSec: 80,
-          benchLatencyMs: 220,
+          ...prices,
+          benchTokPerSec: 0,
+          benchLatencyMs: 0,
           tierLabel: provider.name,
         };
         updated.push(created);
@@ -779,14 +795,13 @@ async function runLocalCliCompletion(
     const child = spawn(bin, ['exec', '--skip-git-repo-check', '-C', cwd, promptText], {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: separateProcessGroup,
       env: { ...process.env, CI: '1' },
     });
 
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill('SIGTERM'), 120000);
-    const onAbort = () => child.kill('SIGTERM');
-    opts.signal.addEventListener('abort', onAbort, { once: true });
+    bindChildLifetime(child, opts.signal, 120000);
 
     child.stdout.on('data', (chunk: Buffer) => {
       const piece = opts.vault.redact(chunk.toString('utf8'));
@@ -798,8 +813,6 @@ async function runLocalCliCompletion(
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      opts.signal.removeEventListener('abort', onAbort);
       const cleanOut = stdout.trim();
       if (code === 0 && cleanOut) {
         const estTokens = Math.max(32, Math.round(cleanOut.length * 0.7));
@@ -811,6 +824,7 @@ async function runLocalCliCompletion(
           toolCalls: [],
           tokens: estTokens,
           outputTokens: estTokens,
+          estimatedOutput: true,
           latencyMs: Date.now() - started,
         });
       } else {
@@ -828,8 +842,6 @@ async function runLocalCliCompletion(
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      opts.signal.removeEventListener('abort', onAbort);
       resolve({
         usedRealApi: false,
         source: 'local-cli',
@@ -914,6 +926,7 @@ export async function streamModelCompletion(
     let fullReasoning = '';
     let inputTokens: number | undefined;
     let cachedInputTokens: number | undefined;
+    let cacheCreationTokens: number | undefined;
     let outputTokens: number | undefined;
     const nativeToolCalls: ModelToolCall[] = [];
     const sseIdleTimeoutMs = process.env.VITEST ? 30_000 : 120_000;
@@ -953,9 +966,16 @@ export async function streamModelCompletion(
 
         if (!res.ok || !res.body) {
           const errBody = vault.redact((await res.text()).slice(0, 220));
-          if (res.status === 400 && /max_tokens|max_completion_tokens/i.test(errBody) && tokenLimit > 4096) {
+          if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
             return {
-              retryLowerTokens: tokenLimit > 8192 ? 8192 : 4096,
+              retryLowerTokens:
+                tokenLimit > 32768
+                  ? 32768
+                  : tokenLimit > 16384
+                    ? 16384
+                    : tokenLimit > 8192
+                      ? 8192
+                      : 4096,
               result: {
                 usedRealApi: false,
                 source: 'local-engine',
@@ -993,6 +1013,7 @@ export async function streamModelCompletion(
               tokens: 0,
               latencyMs: Date.now() - started,
               error: `HTTP ${res.status}: ${errBody}`,
+              retryable: [408, 425, 429].includes(res.status) || res.status >= 500,
             },
           };
         }
@@ -1023,6 +1044,7 @@ export async function streamModelCompletion(
                   usage?: {
                     input_tokens?: number;
                     cache_read_input_tokens?: number;
+                    cache_creation_input_tokens?: number;
                     output_tokens?: number;
                   };
                 };
@@ -1035,9 +1057,17 @@ export async function streamModelCompletion(
                   partial_json?: string;
                 };
               };
+              if (parsed.type === 'error') {
+                void reader.cancel().catch(() => {});
+                throw new Error('对话流返回错误，请检查模型权限、配额和网关状态。');
+              }
               if (parsed.type === 'message_start' && parsed.message?.usage) {
-                inputTokens = parsed.message.usage.input_tokens;
-                cachedInputTokens = parsed.message.usage.cache_read_input_tokens;
+                const usage = parsed.message.usage;
+                cachedInputTokens = usage.cache_read_input_tokens;
+                cacheCreationTokens = usage.cache_creation_input_tokens;
+                // Normalize the disjoint counts to total input, as in Chat Completions.
+                inputTokens = usage.input_tokens === undefined ? undefined
+                  : usage.input_tokens + (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0);
                 outputTokens = parsed.message.usage.output_tokens;
               }
               if (parsed.type === 'message_delta' && parsed.usage?.output_tokens) {
@@ -1069,7 +1099,8 @@ export async function streamModelCompletion(
               ) {
                 blockTools.get(parsed.index)!.rawJson += parsed.delta.partial_json;
               }
-            } catch {
+            } catch (err) {
+              if (!(err instanceof SyntaxError)) throw err;
               // Ignore malformed keepalive SSE frames
             }
           }
@@ -1120,9 +1151,16 @@ export async function streamModelCompletion(
 
         if (!res.ok || !res.body) {
           const errBody = vault.redact((await res.text()).slice(0, 220));
-          if (res.status === 400 && /max_tokens|max_completion_tokens/i.test(errBody) && tokenLimit > 4096) {
+          if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
             return {
-              retryLowerTokens: tokenLimit > 8192 ? 8192 : 4096,
+              retryLowerTokens:
+                tokenLimit > 32768
+                  ? 32768
+                  : tokenLimit > 16384
+                    ? 16384
+                    : tokenLimit > 8192
+                      ? 8192
+                      : 4096,
               result: {
                 usedRealApi: false,
                 source: 'local-engine',
@@ -1164,6 +1202,7 @@ export async function streamModelCompletion(
               tokens: 0,
               latencyMs: Date.now() - started,
               error: `HTTP ${res.status}: ${errBody}`,
+              retryable: [408, 425, 429].includes(res.status) || res.status >= 500,
             },
           };
         }
@@ -1286,8 +1325,13 @@ export async function streamModelCompletion(
         }
       }
 
-      if (provider.protocol === 'openai-compatible' && !finalText && !finalToolCalls.length) {
-        throw new Error('对话接口未返回有效的文本或工具调用，请检查模型与流式协议。');
+      let truncatedInReasoning = false;
+      if (!finalText.trim() && !finalToolCalls.length) {
+        if (fullReasoning.trim().length > 0) {
+          truncatedInReasoning = true;
+        } else {
+          throw new Error('空响应，未收到有效文本或工具调用。');
+        }
       }
 
       const estOut =
@@ -1313,11 +1357,39 @@ export async function streamModelCompletion(
           tokens: totalTokens,
           inputTokens,
           cachedInputTokens,
+          cacheCreationTokens,
+          estimatedOutput: outputTokens === undefined,
           outputTokens: estOut,
           latencyMs: Date.now() - started,
+          ...(truncatedInReasoning ? { truncatedInReasoning: true } : {}),
         },
       };
     } catch (err) {
+      if (
+        !signal.aborted &&
+        fullReasoning.trim().length >= 200 &&
+        !fullText.trim() &&
+        nativeToolCalls.length === 0
+      ) {
+        const estOut = outputTokens ?? Math.max(64, Math.round(fullReasoning.length * 0.7));
+        return {
+          result: {
+            usedRealApi: true,
+            source: 'cloud-api',
+            text: '',
+            reasoning: fullReasoning,
+            toolCalls: [],
+            tokens: (inputTokens ?? 0) + estOut,
+            inputTokens,
+            cachedInputTokens,
+            cacheCreationTokens,
+            estimatedOutput: outputTokens === undefined,
+            outputTokens: estOut,
+            latencyMs: Date.now() - started,
+            truncatedInReasoning: true,
+          },
+        };
+      }
       return {
         result: {
           usedRealApi: false,
@@ -1325,9 +1397,11 @@ export async function streamModelCompletion(
           text: fullText,
           reasoning: fullReasoning,
           toolCalls: [],
-          tokens: 0,
+          tokens: (inputTokens ?? 0) + (outputTokens ?? 0),
+          inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens,
           latencyMs: Date.now() - started,
-          error: err instanceof Error ? err.message : String(err),
+          error: vault.redact(err instanceof Error ? err.message : String(err)),
+          retryable: !signal.aborted,
         },
       };
     }
@@ -1337,7 +1411,7 @@ export async function streamModelCompletion(
   let useNative = hasTools && !isFimCompletionModel;
   let currentTokenLimit = maxOutputTokens;
 
-  for (let attempt = 0; attempt < 3 && !signal.aborted; attempt += 1) {
+  for (let attempt = 0; attempt < 5 && !signal.aborted; attempt += 1) {
     const res = await runAttempt(useNative, currentTokenLimit);
     if (res.retryLowerTokens && res.retryLowerTokens < currentTokenLimit) {
       currentTokenLimit = res.retryLowerTokens;

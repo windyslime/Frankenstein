@@ -1,12 +1,15 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  ActionSkillId,
   PermissionTierId,
   PolicyRuleItem,
   RoleMemoryEntry,
   WorkMode,
 } from '../src/types/domain';
+import { ALL_ACTION_SKILLS } from '../src/data/modelCharacters';
 import { inspectWorkspaceWebpage } from './headlessInspect';
 import type { SecretVault } from './keychain';
 import {
@@ -47,6 +50,8 @@ export interface ToolExecutionContext {
   signal: AbortSignal;
   allowHostRepoEdits: boolean;
   touchedFiles: Set<string>;
+  independentFilesOnly?: boolean;
+  beforeWrite?: (target: string) => void;
   requestPermission: (input: PermissionPromptInput) => Promise<boolean>;
   onCommandResult?: (result: CommandExecutionResult) => void;
   onDeliverableUpdated?: (markdown: string, target: string) => void;
@@ -58,6 +63,7 @@ export interface ToolExecutionContext {
     reason: string;
     capability?: 'executor' | 'verifier' | 'reviewer';
     preferredModelId?: string;
+    requiredSkills?: ActionSkillId[];
   }) => Promise<ToolExecutionOutput>;
 }
 
@@ -231,13 +237,13 @@ const INSPECT_WEBPAGE_TOOL: ToolDefinition = {
   parameters: {
     type: 'object',
     properties: {
-      entryPath: { type: 'string', description: '相对于工作区的页面入口路径，默认 index.html' },
+      entryPath: { type: 'string', description: '相对于工作区的页面入口路径，默认 index.html，支持查询参数和片段，如 index.html?x=2#t=35' },
       viewportWidth: { type: 'number', description: '视口宽度（320-3840，默认 1280）' },
       viewportHeight: { type: 'number', description: '视口高度（240-2160，默认 720）' },
       waitMs: { type: 'number', description: '页面加载后等待渲染毫秒数（默认 1500）' },
       evalScript: {
         type: 'string',
-        description: '可选：页面加载后执行的 async JS 脚本体（需 return JSON 可序列化结果），可用于测试 window.videoExport 等接口',
+        description: '页面加载后执行的 async JS 脚本体，等待脚本结束后截图。请 await 定位和渲染，返回实际时间与帧号。进度 35% 对应总时长 × 0.35，例如 60 秒的第 21 秒',
       },
       screenshotPath: {
         type: 'string',
@@ -263,6 +269,11 @@ const REQUEST_ROLE_SPAWN_TOOL: ToolDefinition = {
         description: '角色工具权限类型（默认 executor）',
       },
       preferredModelId: { type: 'string', description: '可选：推荐使用的可用模型 id' },
+      requiredSkills: {
+        type: 'array',
+        items: { type: 'string', enum: ALL_ACTION_SKILLS },
+        description: '可选：该子任务最核心的动作能力维度（用于按能力榜自动择优选角）',
+      },
     },
     required: ['roleTitle', 'subtask', 'reason'],
   },
@@ -294,7 +305,7 @@ const COORDINATOR_GOVERNANCE_TOOLS: ToolDefinition[] = [
   {
     name: 'assign_slot_model',
     description:
-      '为内置分工槽位（head/eyes/throat/chest/right_arm/left_arm/torso/legs）分配可用模型目录中的模型。当核心槽位为空或用户要求选择/调整模型时调用；已锁定槽位不可更改。',
+      '为内置分工槽位（head/eyes/throat/chest/right_arm/left_arm/torso/legs）分配可用模型目录中的模型。普通任务轮次中，对未锁定槽位的调整仅对当前对话会话生效，不会影响其他会话；已锁定槽位不可更改。若不传 modelId 或传 "auto"，将结合 requiredSkills 按动作评分榜自动择优。',
     parameters: {
       type: 'object',
       properties: {
@@ -303,10 +314,15 @@ const COORDINATOR_GOVERNANCE_TOOLS: ToolDefinition[] = [
           enum: ['head', 'eyes', 'throat', 'chest', 'right_arm', 'left_arm', 'torso', 'legs'],
           description: '目标分工槽位',
         },
-        modelId: { type: 'string', description: '可用模型目录内的模型 id 或名称' },
+        modelId: { type: 'string', description: '可用模型目录内的模型 id 或名称；省略或填 "auto" 时按动作评分榜自动择优' },
+        requiredSkills: {
+          type: 'array',
+          items: { type: 'string', enum: ALL_ACTION_SKILLS },
+          description: '该槽位在本任务中最需要的动作能力标签（如 visual_webgl_ui、surgical_edit、blind_code_review）',
+        },
         reason: { type: 'string', description: '一句简短的选择理由' },
       },
-      required: ['slotId', 'modelId', 'reason'],
+      required: ['slotId', 'reason'],
     },
   },
   {
@@ -319,7 +335,12 @@ const COORDINATOR_GOVERNANCE_TOOLS: ToolDefinition[] = [
         roleTitle: { type: 'string', description: '新角色名称，如“码头与建筑室内建模专家”' },
         subtask: { type: 'string', description: '该角色负责创建/修改的具体文件、接口约定与验收要点' },
         reason: { type: 'string', description: '新增该角色的理由' },
-        modelId: { type: 'string', description: '从可用模型池中选择的模型 id 或名称（可选，未填时自动择优）' },
+        modelId: { type: 'string', description: '从可用模型池中选择的模型 id 或名称（可选，未填时按动作评分榜自动择优）' },
+        requiredSkills: {
+          type: 'array',
+          items: { type: 'string', enum: ALL_ACTION_SKILLS },
+          description: '可选：该专家角色所需的核心动作能力维度',
+        },
         capability: {
           type: 'string',
           enum: ['executor', 'verifier', 'reviewer'],
@@ -384,8 +405,12 @@ export function getCoordinatorTools(): ToolDefinition[] {
 export function getToolsForRole(
   mode: WorkMode,
   role: 'executor' | 'verifier' | 'reviewer',
-  options?: { allowRoleSpawn?: boolean },
+  options?: { allowRoleSpawn?: boolean; independentFilesOnly?: boolean },
 ): ToolDefinition[] {
+  if (options?.independentFilesOnly) {
+    return [...READ_TOOLS, ...WRITE_TOOLS, INSPECT_WEBPAGE_TOOL, ...MEMORY_TOOLS,
+      ...EXEC_TOOLS.filter(tool => tool.name === 'fetch_url')];
+  }
   if (role === 'reviewer') return [...READ_TOOLS, ...MEMORY_TOOLS];
   if (role === 'verifier') {
     return [...READ_TOOLS, ...EXEC_TOOLS, INSPECT_WEBPAGE_TOOL, ...MEMORY_TOOLS];
@@ -433,6 +458,21 @@ function isHostRepoProtectedOverwrite(
   return fs.existsSync(absTarget);
 }
 
+// Secondary executors can create independent files and revise their own output.
+// Enforce ownership at dispatch too, since native tool calls can name unadvertised tools.
+function canWriteIndependentFile(root: string, target: string, owned: ReadonlySet<string>): boolean {
+  const relative = path.relative(root, target);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return false;
+  let current = root;
+  for (const part of relative.split(path.sep)) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) return false;
+    if (current === target && stat && (!stat.isFile() || stat.nlink > 1 || !owned.has(relative))) return false;
+  }
+  return true;
+}
+
 export async function executeAgentTool(
   call: ModelToolCall,
   ctx: ToolExecutionContext,
@@ -452,6 +492,20 @@ export async function executeAgentTool(
   }
 
   try {
+    if (ctx.independentFilesOnly) {
+      const allowed = getToolsForRole(ctx.mode, 'executor', { independentFilesOnly: true });
+      const file = call.name === 'inspect_webpage' ? asString(args.screenshotPath).trim()
+        : ['write_file', 'edit_file'].includes(call.name) ? asString(args.path).trim() : '';
+      if (!allowed.some(tool => tool.name === call.name) ||
+          (file && !canWriteIndependentFile(absRoot, path.resolve(absRoot, file), ctx.touchedFiles))) {
+        const detail = '并行执行仅可新建独立文件和修改自己创建的文件。已有文件请交由主执行修改，命令交由测试角色运行。';
+        return {
+          status: 'blocked', label: `写入隔离 · ${file || call.name}`, detail,
+          durationMs: Date.now() - started, outputForModel: `${file || call.name} 已拦截。${detail}`,
+        };
+      }
+    }
+
     if (call.name === 'list_files') {
       const relInput = asString(args.path).trim() || '.';
       const maxDepth = Math.max(1, Math.min(5, Math.round(asNumber(args.maxDepth, 3))));
@@ -793,8 +847,11 @@ export async function executeAgentTool(
       }
 
       fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-      fs.writeFileSync(absTarget, content, 'utf8');
       const relNormalized = path.relative(absRoot, absTarget);
+      ctx.beforeWrite?.(absTarget);
+      fs.writeFileSync(absTarget, content, {
+        encoding: 'utf8', flag: ctx.independentFilesOnly && !ctx.touchedFiles.has(relNormalized) ? 'wx' : 'w',
+      });
       ctx.touchedFiles.add(relNormalized);
       const lineCount = content.split('\n').length;
       return {
@@ -897,6 +954,7 @@ export async function executeAgentTool(
 
       const occurrences = existing.split(target).length - 1;
       const updated = existing.replace(target, replacement);
+      ctx.beforeWrite?.(absTarget);
       fs.writeFileSync(absTarget, updated, 'utf8');
       const relNormalized = path.relative(absRoot, absTarget);
       ctx.touchedFiles.add(relNormalized);
@@ -954,7 +1012,7 @@ export async function executeAgentTool(
         }
       }
 
-      const cmdRes = await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs);
+      const cmdRes = await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal);
       ctx.onCommandResult?.(cmdRes);
       const outputSummary = cmdRes.lines.slice(0, 60).join('\n');
       return {
@@ -1093,6 +1151,12 @@ export async function executeAgentTool(
       const capability: 'executor' | 'verifier' | 'reviewer' =
         rawCap === 'verifier' || rawCap === 'reviewer' ? rawCap : 'executor';
       const preferredModelId = asString(args.preferredModelId).trim() || undefined;
+      const requiredSkills = Array.isArray(args.requiredSkills)
+        ? args.requiredSkills.filter(
+            (s): s is ActionSkillId =>
+              typeof s === 'string' && (ALL_ACTION_SKILLS as string[]).includes(s),
+          )
+        : undefined;
       if (!roleTitle || !subtask) {
         return {
           status: 'error',
@@ -1117,6 +1181,7 @@ export async function executeAgentTool(
         reason,
         capability,
         preferredModelId,
+        requiredSkills,
       });
     }
 
@@ -1127,9 +1192,10 @@ export async function executeAgentTool(
       const waitMs = Math.max(200, Math.min(8000, Math.round(asNumber(args.waitMs, 1500))));
       const evalScript = asString(args.evalScript).trim() || undefined;
       const rawScreenshotPath = asString(args.screenshotPath).trim();
+      const autoPath = ctx.independentFilesOnly ? `scratch/inspect-${randomUUID()}.png` : 'scratch/.inspect-auto.png';
       const autoCheckPol = !rawScreenshotPath
         ? evaluateFilePolicy(
-            'scratch/.inspect-auto.png',
+            autoPath,
             'write',
             absRoot,
             ctx.activeTier,
@@ -1139,7 +1205,9 @@ export async function executeAgentTool(
         : null;
       const screenshotPath =
         rawScreenshotPath ||
-        (autoCheckPol?.verdict === 'allow' ? 'scratch/.inspect-auto.png' : undefined);
+        (autoCheckPol?.verdict === 'allow' &&
+          (!ctx.independentFilesOnly || canWriteIndependentFile(absRoot, path.resolve(absRoot, autoPath), ctx.touchedFiles))
+          ? autoPath : undefined);
 
       let screenshotAbsPath: string | undefined;
       if (screenshotPath) {
@@ -1174,6 +1242,13 @@ export async function executeAgentTool(
         signal: ctx.signal,
       });
 
+      const screenshotNote = probe.screenshotTiming === 'after-eval'
+        ? '截图采自 evalScript 执行完成之后。请用 evalResult 核对实际时间与帧号，进度 35% 对应总时长 × 0.35。'
+        : probe.screenshotTiming === 'after-eval-error'
+          ? '截图采自 evalScript 报错或超时之后，无法确认已定位到目标帧。'
+          : probe.screenshotTiming === 'after-load'
+            ? '截图采自页面加载等待之后，未指定 evalScript。'
+            : probe.mode === 'static-fallback' ? '仅完成静态检查，未运行 evalScript，未截图。' : '未截取画面。';
       const summaryObj = {
         ok: probe.ok,
         mode: probe.mode,
@@ -1186,7 +1261,9 @@ export async function executeAgentTool(
         visualCheck: probe.visualCheck,
         evalResult: probe.evalResult,
         evalError: probe.evalError,
-        screenshotSaved: screenshotPath || null,
+        screenshotSaved: probe.screenshotSaved ? screenshotPath : null,
+        screenshotTiming: probe.screenshotTiming ?? null,
+        screenshotNote,
       };
       const errorCount =
         probe.consoleErrors.length +
