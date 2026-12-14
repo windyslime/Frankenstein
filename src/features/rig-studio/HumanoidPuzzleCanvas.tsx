@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
+import { type CostEstimate, costCoverage, formatCost, priceLabel, rigBasis } from '../../services/pricing';
 import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import type { AnatomicalSlotId } from '../../types/domain';
@@ -66,10 +67,11 @@ function RigSeal({ emblem = 'tri' }: { emblem?: 'tri' | 'dual' | 'amber' | 'scra
 
 interface HumanoidPuzzleCanvasProps {
   stage: RigStage;
+  previewStep: number | null;
   transitioning: boolean;
   transitionKey: number;
   transitionDir: TransitionDir;
-  estimatedCost: number;
+  estimatedCost: CostEstimate;
   onNavigateStage: (next: RigStage, dir?: TransitionDir) => void;
   onTriggerPoseWipe: (dir: TransitionDir) => void;
   onSelectPreset: (presetId: string) => void;
@@ -79,6 +81,7 @@ interface HumanoidPuzzleCanvasProps {
 
 export function HumanoidPuzzleCanvas({
   stage,
+  previewStep,
   transitioning,
   transitionKey,
   transitionDir,
@@ -94,7 +97,6 @@ export function HumanoidPuzzleCanvas({
   const mode = useAppStore((s) => s.mode);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const activePresetId = useAppStore((s) => s.activePresetId);
-  const diagnosticsRunning = useAppStore((s) => s.diagnosticsRunning);
   const selectedCandidateModelId = useAppStore((s) => s.selectedCandidateModelId);
   const selectedSlotId = useAppStore((s) => s.selectedSlotId);
   const setSelectedSlotId = useAppStore((s) => s.setSelectedSlotId);
@@ -122,7 +124,8 @@ export function HumanoidPuzzleCanvas({
   const activeModel = models.find((item) => item.id === activeAssignment.modelId);
   const activeRoleTitle = mode === 'shangyang' ? activeSlot.shangyangRoleTitle : activeSlot.roleTitle;
 
-  const previewSlotId = hoveredSlotId ?? activeSlotId;
+  const flowSlot = previewStep !== null ? mountedSlots[previewStep] : undefined;
+  const previewSlotId = flowSlot?.id ?? hoveredSlotId ?? activeSlotId;
   const previewModel = models.find((item) => item.id === rigSlots[previewSlotId]?.modelId) ?? activeModel;
 
   const currentPresetName =
@@ -231,7 +234,7 @@ export function HumanoidPuzzleCanvas({
 
   const hoveredPreset = presets.find((p) => p.id === hoveredPresetId);
   const visualMode = stage === 'presets' && hoveredPreset ? hoveredPreset.mode : mode;
-  const currentShotId: CameraShotId = stage === 'configure' ? activeSlotId : stage;
+  const currentShotId: CameraShotId = stage === 'configure' ? flowSlot?.id ?? activeSlotId : stage;
   const currentShotLabel = stage === 'hub' ? '托举' : stage === 'presets' ? '伸手' : SILHOUETTE_SHOTS[currentShotId].label;
 
   const headModel = models.find((item) => item.id === rigSlots.head.modelId);
@@ -240,7 +243,7 @@ export function HumanoidPuzzleCanvas({
     : undefined;
   const heroModel =
     stage === 'configure'
-      ? (pendingModel ?? previewModel)
+      ? (flowSlot ? previewModel : pendingModel ?? previewModel)
       : stage === 'presets'
         ? (hoveredPresetHeadModel ?? headModel)
         : headModel;
@@ -281,14 +284,19 @@ export function HumanoidPuzzleCanvas({
           </span>
           <div className="du-hud-titles">
             <span className="du-hud-kicker">
-              {currentPresetName}
+              {flowSlot ? '流程预览 · 不调用模型' : currentPresetName}
             </span>
             <span className="du-hud-stage-name">
-              {stageTitle}
-              <span className="du-hud-shot">{currentShotLabel}</span>
-              <span className="du-hud-count tabular-nums">已装配 {mountedSlots.length} / 8</span>
-              {diagnosticsRunning && (
-                <span className="du-hud-live" role="status">正在试运行</span>
+              {flowSlot && previewStep !== null ? (
+                <span role="status">
+                  {previewStep + 1} / {mountedSlots.length}　{mode === 'shangyang' ? flowSlot.shangyangRoleTitle : flowSlot.roleTitle}
+                </span>
+              ) : (
+                <>
+                  {stageTitle}
+                  <span className="du-hud-shot">{currentShotLabel}</span>
+                  <span className="du-hud-count tabular-nums">已装配 {mountedSlots.length} / 8</span>
+                </>
               )}
             </span>
           </div>
@@ -350,7 +358,7 @@ export function HumanoidPuzzleCanvas({
               </div>
               <div className="du-metric-tile">
                 <Coins aria-hidden="true" /><span className="du-metric-label">预估单轮开销</span>
-                <strong className="du-metric-val tabular-nums">¥{estimatedCost.toFixed(2)}</strong>
+                <strong className="du-metric-val tabular-nums" title={rigBasis + costCoverage(estimatedCost)}>{formatCost(estimatedCost)}</strong>
               </div>
               <div className="du-metric-tile">
                 <Lock aria-hidden="true" /><span className="du-metric-label">锁定保护</span>
@@ -486,6 +494,7 @@ export function HumanoidPuzzleCanvas({
                     model={models.find((model) => model.id === rigSlots[slot.id].modelId)}
                     mode={mode}
                     isSelected={activeSlot.id === slot.id}
+                    previewing={flowSlot?.id === slot.id}
                     isNextTarget={nextSlot?.id === slot.id}
                     onActivate={activateSlot}
                     onHover={setHoveredSlotId}
@@ -581,10 +590,8 @@ export function HumanoidPuzzleCanvas({
                   </div>
 
                   <div className="du-model-telemetry tabular-nums">
-                    <span>速度 {activeAssignment.liveTokPerSec || activeModel.benchTokPerSec} tok/s</span>
-                    <span>延迟 {activeAssignment.liveLatencyMs || activeModel.benchLatencyMs} ms</span>
                     <span>
-                      {activeModel.capabilities.localCli ? '本地运行' : activeModel.inputPricePer1M ? `¥${activeModel.inputPricePer1M}/M` : '价格未知'}
+                      {priceLabel(activeModel, true)}
                     </span>
                   </div>
 
@@ -713,8 +720,8 @@ export function HumanoidPuzzleCanvas({
                 </div>
 
                 <div className="du-launch-row">
-                  <span className="du-cost-badge tabular-nums">
-                    预估 ¥{estimatedCost.toFixed(2)}/轮
+                  <span className="du-cost-badge tabular-nums" title={rigBasis + costCoverage(estimatedCost)}>
+                    预估 {formatCost(estimatedCost)}/轮
                   </span>
                   <button
                     type="button"

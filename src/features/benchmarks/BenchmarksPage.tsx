@@ -1,29 +1,53 @@
-import { ChevronDown, Play, SkipBack, SkipForward, Terminal } from 'lucide-react';
+import { ChevronDown, Play, RotateCcw, SkipBack, SkipForward, Terminal } from 'lucide-react';
 import { useState } from 'react';
+import {
+  ACTION_SKILL_SHORT_LABELS,
+  ALL_ACTION_SKILLS,
+  MODEL_CHARACTER_LABELS,
+  type ModelCharacterId,
+} from '../../data/modelCharacters';
 import { useAppStore } from '../../store/useAppStore';
+import { modeNames, useTaskNavigation } from '../../components/layout/useTaskNavigation';
+import { costCoverage, eventCostLabel, formatCost, taskCosts } from '../../services/pricing';
 
 export function BenchmarksPage() {
-  const tasks = useAppStore((s) => s.tasks);
+  const allTasks = useAppStore(s => s.tasks);
+  const mode = useAppStore(s => s.mode);
+  const tasks = allTasks.filter(task => task.mode === mode);
+  const { openTask, notice } = useTaskNavigation();
   const benchmarks = useAppStore((s) => s.benchmarks);
-  const mode = useAppStore((s) => s.mode);
+  const modelScores = useAppStore((s) => s.modelScores);
+  const resetModelScores = useAppStore((s) => s.resetModelScores);
+  const activeTaskId = useAppStore((s) => s.activeTaskId);
   const activePermissionTier = useAppStore((s) => s.activePermissionTier);
 
-  const [replayTaskId, setReplayTaskId] = useState(tasks[0]?.id ?? '');
-  const replayTask = tasks.find((t) => t.id === replayTaskId) ?? tasks[0];
+  const [replayTaskId, setReplayTaskId] = useState(activeTaskId);
+  const replayTask = tasks.find(t => t.id === replayTaskId) ?? tasks.find(t => t.id === activeTaskId) ?? tasks[0];
 
   const maxSteps = Math.max(1, replayTask?.ledger.length ?? 1);
   const [stepIdx, setStepIdx] = useState(maxSteps);
   const clampedStep = Math.min(stepIdx, maxSteps);
   const currentEvent = replayTask?.ledger[clampedStep - 1];
+  const currentCost = currentEvent && eventCostLabel(currentEvent);
 
-  if (!replayTask) return (
+  const sortedScores = [...modelScores].sort((a, b) => {
+    if ((a.totalSamples > 0) !== (b.totalSamples > 0)) {
+      return a.totalSamples > 0 ? -1 : 1;
+    }
+    return b.overallScore - a.overallScore;
+  });
+  const totalMeasuredSamples = sortedScores.reduce((sum, s) => sum + s.totalSamples, 0);
+
+  if (!allTasks.length && sortedScores.length === 0) return (
     <main className="empty-workspace">
       <h1>暂无回放记录</h1>
       <p>开始会话后，可以在这里查看执行步骤和用量。</p>
     </main>
   );
 
-  const cliCommand = `frankenstein mode set ${mode} && frankenstein run "${replayTask.title}" --policy ${activePermissionTier}`;
+  const cliCommand = replayTask
+    ? `frankenstein mode set ${replayTask.mode} && frankenstein run "${replayTask.title}" --policy ${activePermissionTier}`
+    : '';
 
   const totalTurns = tasks.reduce((sum, t) => sum + t.turnCount, 0);
   const totalToolCalls = tasks.reduce(
@@ -34,26 +58,184 @@ export function BenchmarksPage() {
     (sum, t) => sum + t.ledger.reduce((s, ev) => s + (ev.tokens || 0), 0),
     0,
   );
-  const totalSpent = tasks.reduce((sum, t) => sum + (t.spentCny || 0), 0);
+  const totalSpent = taskCosts(tasks);
+  const taskEstimate = replayTask ? taskCosts([replayTask]) : taskCosts([]);
+  const picker = (
+    <label className="toolbar-select">
+      <select
+        aria-label="选择回放任务"
+        value={replayTask?.id ?? ''}
+        onChange={e => {
+          const next = allTasks.find(t => t.id === e.target.value);
+          if (!next) return;
+          openTask(next);
+          setReplayTaskId(next.id);
+          setStepIdx(Math.max(1, next.ledger.length));
+        }}
+        className="select-clean"
+      >
+        {!replayTask && <option disabled value="">选择其他模式的任务</option>}
+        {allTasks.map(t => <option key={t.id} value={t.id}>{t.title} · {modeNames[t.mode]}</option>)}
+      </select>
+      <ChevronDown size={14} aria-hidden="true" />
+    </label>
+  );
 
   return (
     <div className="settings-document benchmarks-workspace">
       <div className="settings-content">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="settings-heading">
-            {benchmarks.length ? '任务回放与效果对比' : '任务回放'}
+            {benchmarks.length || sortedScores.length ? '任务回放与能力评测' : '任务回放'}
           </h1>
 
-          <div className="font-mono-num flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] select-text">
-            <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-            <span>{cliCommand}</span>
-          </div>
+          {cliCommand && (
+            <div className="font-mono-num flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] select-text">
+              <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+              <span>{cliCommand}</span>
+            </div>
+          )}
         </div>
 
-        <section className="settings-section">
+        {!replayTask && (
+          <section className="settings-section">
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">暂无回放记录</h2>
+            {allTasks.length > 0 && picker}
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              开始会话后，可以在这里查看执行步骤和用量。下方已展示当前可用模型的动作能力先验与实测榜。
+            </p>
+          </section>
+        )}
+
+        {sortedScores.length > 0 && (
+          <section className="settings-section" data-testid="model-skill-leaderboard">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+                  模型动作能力榜（A+C 实测融合）
+                </h2>
+                <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  按 70% 客观执行与验证证据 + 30% 主控复盘评价动态更新，帮助主控为不同动作挑选最擅长角色。
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  累计实测 {totalMeasuredSamples} 次
+                </span>
+                <button
+                  type="button"
+                  disabled={totalMeasuredSamples === 0}
+                  onClick={() => void resetModelScores()}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  重置全部评分
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
+                    <th className="py-2 pr-3 font-medium">模型 / 角色</th>
+                    <th className="py-2 pr-3 font-medium">综合 / 次数</th>
+                    <th className="py-2 pr-3 font-medium">工具成功率</th>
+                    {ALL_ACTION_SKILLS.map((skillId) => (
+                      <th key={skillId} className="whitespace-nowrap py-2 pr-2.5 font-medium">
+                        {ACTION_SKILL_SHORT_LABELS[skillId]}
+                      </th>
+                    ))}
+                    <th className="py-2 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {sortedScores.map((row) => {
+                    const charLabel =
+                      row.characterId &&
+                      MODEL_CHARACTER_LABELS[row.characterId as ModelCharacterId];
+                    return (
+                      <tr key={row.modelId} data-testid={`score-row-${row.modelId}`}>
+                        <td className="py-2.5 pr-3">
+                          <div className="font-medium text-[var(--text-primary)]">
+                            {row.modelName}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {charLabel ? `${charLabel} · ` : ''}
+                            {row.providerName}
+                          </div>
+                        </td>
+                        <td className="font-mono-num whitespace-nowrap py-2.5 pr-3">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {row.overallScore.toFixed(1)}
+                          </span>
+                          <span className="ml-1 text-[10.5px] text-[var(--text-muted)]">
+                            ({row.totalSamples})
+                          </span>
+                        </td>
+                        <td className="font-mono-num whitespace-nowrap py-2.5 pr-3 text-[var(--text-secondary)]">
+                          {row.totalSamples > 0
+                            ? `${Math.round(row.avgToolSuccess * 100)}%`
+                            : '--'}
+                        </td>
+                        {ALL_ACTION_SKILLS.map((skillId) => {
+                          const s = row.skills[skillId];
+                          const measured = Boolean(s && s.sampleCount > 0);
+                          return (
+                            <td
+                              key={skillId}
+                              className="font-mono-num whitespace-nowrap py-2.5 pr-2.5"
+                              title={
+                                measured
+                                  ? `${ACTION_SKILL_SHORT_LABELS[skillId]}：${s!.score.toFixed(1)} 分（实测 ${s!.sampleCount} 次）${s!.lastReason ? `\n${s!.lastReason}` : ''}`
+                                  : `先验基准分：${s ? s.score.toFixed(0) : '--'}（尚无本地实测）`
+                              }
+                            >
+                              {s ? (
+                                <span
+                                  className={
+                                    measured
+                                      ? 'font-semibold text-[var(--text-primary)]'
+                                      : 'text-[var(--text-muted)] opacity-70'
+                                  }
+                                >
+                                  {Math.round(s.score)}
+                                  {measured && (
+                                    <span className="ml-0.5 text-[10px] font-normal text-[var(--text-muted)]">
+                                      ({s.sampleCount})
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                '--'
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            disabled={row.totalSamples === 0}
+                            onClick={() => void resetModelScores(row.modelId)}
+                            aria-label={`重置 ${row.modelName} 评分`}
+                            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            重置
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
+        {replayTask && <section className="settings-section">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-xs font-semibold text-[var(--text-primary)]">
-              本机真实会话统计
+              当前模式会话统计
             </h2>
             <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
               共 {tasks.length} 个任务会话
@@ -73,7 +255,7 @@ export function BenchmarksPage() {
               </div>
             </div>
             <div className="replay-field">
-              <div className="text-[11px] text-[var(--text-muted)]">累计 Token 用量</div>
+              <div className="text-[11px] text-[var(--text-muted)]">累计 Token（含估算）</div>
               <div className="font-mono-num mt-1 text-sm font-semibold text-[var(--text-primary)]">
                 {(totalTokens / 1000).toFixed(1)}K
               </div>
@@ -81,11 +263,14 @@ export function BenchmarksPage() {
             <div className="replay-field">
               <div className="text-[11px] text-[var(--text-muted)]">累计估算花费</div>
               <div className="font-mono-num mt-1 text-sm font-semibold text-[var(--text-primary)]">
-                ¥{totalSpent.toFixed(2)}
+                {formatCost(totalSpent)}
               </div>
             </div>
           </div>
-        </section>
+          <p className="mt-3 break-words text-xs text-[var(--text-muted)]">
+            按已记录调用的单价与用量估算，实际费用以服务商账单为准。{costCoverage(totalSpent)}
+          </p>
+        </section>}
 
         {/* Task Replay Timeline */}
         {replayTask && (
@@ -95,29 +280,9 @@ export function BenchmarksPage() {
                 <h2 className="text-xs font-semibold text-[var(--text-primary)]">
                   按步回放
                 </h2>
-                <div className="relative">
-                  <select
-                    aria-label="选择回放任务"
-                    value={replayTask.id}
-                    onChange={(e) => {
-                      const next = tasks.find((t) => t.id === e.target.value);
-                      setReplayTaskId(e.target.value);
-                      setStepIdx(next ? next.ledger.length : 1);
-                    }}
-                    className="select-clean cursor-pointer rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] py-1 pl-3 pr-7 text-xs text-[var(--text-primary)] focus:outline-none"
-                  >
-                    {tasks.map((t) => (
-                      <option key={t.id} value={t.id} className="bg-[var(--bg-surface)]">
-                        {t.title}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown
-                    className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
-                    aria-hidden="true"
-                  />
-                </div>
+                {picker}
               </div>
+              {notice && <div className="mode-notice" role="status">{notice}</div>}
 
               <div className="flex items-center gap-1.5">
                 <button
@@ -142,6 +307,9 @@ export function BenchmarksPage() {
               </div>
             </div>
 
+            <p className="mt-3 break-words text-xs text-[var(--text-secondary)]">
+              本任务估算 {formatCost(taskEstimate)}。{costCoverage(taskEstimate)}
+            </p>
             <div className="mt-4">
               <input
                 type="range"
@@ -180,7 +348,9 @@ export function BenchmarksPage() {
                     {currentEvent.model === '-' ? '本地调度' : currentEvent.model}
                   </div>
                   <div className="font-mono-num mt-1 text-[11px] text-[var(--text-secondary)]">
-                    {currentEvent.tokens} tok · ¥{currentEvent.costCny.toFixed(2)}
+                    {currentCost
+                      ? `${currentEvent.tokens} tok · ${currentCost}`
+                      : '此步骤无单独计费'}
                   </div>
                 </div>
               </div>

@@ -13,6 +13,7 @@ interface SlotCalloutProps {
   model: ModelConfig | undefined;
   mode: WorkMode;
   isSelected: boolean;
+  previewing: boolean;
   isNextTarget?: boolean;
   onActivate: (slotId: AnatomicalSlotId) => void;
   onHover?: (slotId: AnatomicalSlotId | null) => void;
@@ -27,6 +28,7 @@ export function SlotCallout({
   model,
   mode,
   isSelected,
+  previewing,
   isNextTarget = false,
   onActivate,
   onHover,
@@ -77,6 +79,7 @@ export function SlotCallout({
       title={model ? `${role} · ${model.name}` : `${role} · 未分配`}
       aria-label={`${role}，${model?.name ?? '未分配'}`}
       aria-pressed={isSelected}
+      aria-current={previewing ? 'step' : undefined}
       onClick={() => onActivate(slot.id)}
       onMouseEnter={() => onHover?.(slot.id)}
       onMouseLeave={() => onHover?.(null)}

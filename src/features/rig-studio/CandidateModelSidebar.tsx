@@ -2,6 +2,8 @@ import { ChevronDown, GripVertical, Plus, Search, X } from 'lucide-react';
 import { DragEvent, type Ref, useEffect, useMemo, useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ModelIdField } from '../../components/ui/ModelIdField';
+import { ModelPriceFields, readPrices } from '../../components/ui/ModelPriceFields';
+import { priceLabel } from '../../services/pricing';
 import { providerReady } from '../../data/availableModels';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
@@ -19,6 +21,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
   const setActiveNav = useAppStore(s => s.setActiveNav);
   const providers = useAppStore(s => s.providers).filter(providerReady);
   const rigSlots = useAppStore((s) => s.rigSlots);
+  const modelScores = useAppStore((s) => s.modelScores);
   const selectedCandidateModelId = useAppStore((s) => s.selectedCandidateModelId);
   const setSelectedCandidateModelId = useAppStore((s) => s.setSelectedCandidateModelId);
   const selectedSlotId = useAppStore((s) => s.selectedSlotId);
@@ -62,6 +65,11 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
     return map;
   }, [rigSlots, mode]);
 
+  const scoreByModelId = useMemo(
+    () => new Map(modelScores.map((s) => [s.modelId, s])),
+    [modelScores],
+  );
+
   const groupedModels = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = models.filter((m) => {
@@ -98,7 +106,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
     if (next) onSelectModel();
   };
 
-  const handleQuickCreate = (e: React.FormEvent) => {
+  const handleQuickCreate = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!provider || !newName.trim() || !newModelId.trim()) return;
     const eff = Math.max(8000, Number(newEffectiveCtx) || 64000);
@@ -111,6 +119,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
       toolCalls: true,
       reasoning: true,
       localCli: provider.protocol === 'local-cli',
+      prices: readPrices(e.currentTarget),
     });
     if (selectedSlotId) {
       assignModelToSlot(selectedSlotId, created.id);
@@ -177,8 +186,10 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
               const metadata = [
                 `${Math.round(model.effectiveContextTokens / 1000)}K`,
                 caps,
-                model.capabilities.localCli ? '本地' : model.inputPricePer1M ? `¥${model.inputPricePer1M}/M` : '',
+                priceLabel(model),
               ].filter(Boolean).join('　');
+              const summary = scoreByModelId.get(model.id);
+              const topBadges = summary?.topSkills.slice(0, 2) ?? [];
               return (
                 <button
                   type="button"
@@ -190,11 +201,33 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                   onClick={() => handleRowClick(model)}
                   aria-pressed={selectedCandidateModelId === model.id}
                   aria-label={`${model.name}，${model.providerName}，可拖入或点击分配`}
-                  title={[model.name, roles, metadata].filter(Boolean).join('\n')}
+                  title={[
+                    model.name,
+                    roles,
+                    metadata,
+                    topBadges.length > 0
+                      ? `强项：${topBadges.map((b) => `${b.label} ${Math.round(b.score)}分${b.sampleCount > 0 ? `(${b.sampleCount}次)` : ''}`).join(' · ')}`
+                      : '',
+                  ].filter(Boolean).join('\n')}
                 >
-                  <GripVertical size={13} className="catalog-grip" aria-hidden="true" />
-                  <span className="catalog-model-name">{model.name}</span>
-                  {roles && <span className="catalog-role">{roles}</span>}
+                  <div className="catalog-model-main">
+                    <GripVertical size={13} className="catalog-grip" aria-hidden="true" />
+                    <span className="catalog-model-name">{model.name}</span>
+                    {roles && <span className="catalog-role">{roles}</span>}
+                  </div>
+                  {topBadges.length > 0 && (
+                    <div className="catalog-skill-row">
+                      {topBadges.map((b) => (
+                        <span
+                          key={b.skillId}
+                          data-testid={`skill-badge-${model.id}-${b.skillId}`}
+                          className={`catalog-skill-badge${b.sampleCount > 0 ? ' is-measured' : ''}`}
+                        >
+                          {b.label} {Math.round(b.score)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -212,7 +245,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
         >
           <form
             onSubmit={handleQuickCreate}
-            className="w-full max-w-sm overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+            className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
           >
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <h3
@@ -298,7 +331,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                   htmlFor="qa-ctx"
                   className="mb-1 block font-medium text-[var(--text-secondary)]"
                 >
-                  自动压缩阈值 (tokens)
+                  角色上下文预算 (tokens)
                 </label>
                 <input
                   id="qa-ctx"
@@ -310,6 +343,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                   className="font-mono-num w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
               </div>
+              <ModelPriceFields />
             </div>
 
             <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">

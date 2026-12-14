@@ -4,6 +4,7 @@ import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { CandidateModelSidebar } from './CandidateModelSidebar';
+import { estimateRig } from '../../services/pricing';
 import type { RigStage, TransitionDir } from './silhouetteMotion';
 import { HumanoidPuzzleCanvas } from './HumanoidPuzzleCanvas';
 import { SlotInspectorBar } from './SlotInspectorBar';
@@ -19,13 +20,11 @@ export function RigStudioPage() {
   const presets = availablePresets(models);
   const rigSlots = useAppStore((s) => s.rigSlots);
   const activePresetId = useAppStore((s) => s.activePresetId);
-  const diagnosticsRunning = useAppStore((s) => s.diagnosticsRunning);
   const applyRigPreset = useAppStore((s) => s.applyRigPreset);
   const clearAllSlots = useAppStore((s) => s.clearAllSlots);
-  const setDiagnosticsState = useAppStore((s) => s.setDiagnosticsState);
-  const stepDiagnosticsTick = useAppStore((s) => s.stepDiagnosticsTick);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
 
+  const [previewStep, setPreviewStep] = useState<number | null>(null);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(isCatalogDocked);
   const [stage, setStage] = useState<RigStage>('configure');
@@ -47,12 +46,6 @@ export function RigStudioPage() {
   const catalogTrigger = useRef<HTMLButtonElement>(null);
   const catalogSearch = useRef<HTMLInputElement>(null);
   const transitionTimer = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!diagnosticsRunning) return;
-    const timer = window.setInterval(stepDiagnosticsTick, 480);
-    return () => window.clearInterval(timer);
-  }, [diagnosticsRunning, stepDiagnosticsTick]);
 
   useEffect(() => {
     return () => {
@@ -78,6 +71,7 @@ export function RigStudioPage() {
   const handleNavigateStage = useCallback(
     (next: RigStage, explicitDir?: TransitionDir) => {
       if (next === stage) return;
+      setPreviewStep(null);
       const dir =
         explicitDir ?? (STAGE_ORDER[next] >= STAGE_ORDER[stage] ? 'forward' : 'backward');
       triggerWipe(dir);
@@ -87,10 +81,20 @@ export function RigStudioPage() {
   );
 
   const mounted = ANATOMICAL_SLOTS.filter(slot => models.some(m => m.id === rigSlots[slot.id].modelId));
-  const estTurnCny = mounted.reduce((cost, slot) => {
-    const model = models.find((item) => item.id === rigSlots[slot.id].modelId);
-    return cost + (model ? (model.inputPricePer1M * 0.008 + model.outputPricePer1M * 0.0015) / 10 : 0);
-  }, 0);
+  // Preview is local to this page and never writes to live role assignments.
+  useEffect(() => {
+    if (previewStep === null) return;
+    if (previewStep >= mounted.length) {
+      setPreviewStep(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPreviewStep(previewStep + 1 < mounted.length ? previewStep + 1 : null);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [mounted.length, previewStep]);
+
+  const turnEstimate = estimateRig(mounted.map(slot => models.find(m => m.id === rigSlots[slot.id].modelId)!));
 
   const handleSelectPreset = useCallback(
     (presetId: string) => {
@@ -98,6 +102,7 @@ export function RigStudioPage() {
         setClearDialogOpen(true);
         return;
       }
+      setPreviewStep(null);
       applyRigPreset(presetId);
       triggerWipe('forward');
       setStage('configure');
@@ -145,16 +150,15 @@ export function RigStudioPage() {
             type="button"
             className="chrome-button"
             disabled={!mounted.length}
-            aria-pressed={diagnosticsRunning}
+            aria-pressed={previewStep !== null}
+            title="按顺序展示已分配的角色，不调用模型"
             onClick={() => {
-              if (!diagnosticsRunning && stage !== 'configure') {
-                handleNavigateStage('configure', 'forward');
-              }
-              setDiagnosticsState(!diagnosticsRunning, diagnosticsRunning ? 0 : 1);
+              if (previewStep === null) handleNavigateStage('configure', 'forward');
+              setPreviewStep(previewStep === null ? 0 : null);
             }}
           >
-            {diagnosticsRunning ? <Square size={14} /> : <Play size={14} />}
-            <span>{diagnosticsRunning ? '停止试运行' : '试运行'}</span>
+            {previewStep !== null ? <Square size={14} /> : <Play size={14} />}
+            <span>{previewStep !== null ? '停止预览' : '流程预览'}</span>
           </button>
           <button
             type="button"
@@ -192,10 +196,11 @@ export function RigStudioPage() {
       <div className="rig-editor">
         <HumanoidPuzzleCanvas
           stage={stage}
+          previewStep={previewStep}
           transitioning={transitioning}
           transitionKey={transitionKey}
           transitionDir={transitionDir}
-          estimatedCost={estTurnCny}
+          estimatedCost={turnEstimate}
           onNavigateStage={handleNavigateStage}
           onTriggerPoseWipe={triggerWipe}
           onSelectPreset={handleSelectPreset}
@@ -222,7 +227,7 @@ export function RigStudioPage() {
           }}
         />
       </div>
-      {mounted.length > 0 && <SlotInspectorBar estimatedCost={estTurnCny} />}
+      {mounted.length > 0 && <SlotInspectorBar estimatedCost={turnEstimate} />}
       <ConfirmDangerDialog
         open={clearDialogOpen}
         title="清空当前全部分工？"

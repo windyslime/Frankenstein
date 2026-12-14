@@ -1,10 +1,11 @@
 import { ChevronDown, Lock, Unlock, X } from 'lucide-react';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
+import { type CostEstimate, costCoverage, formatCost, rigBasis } from '../../services/pricing';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 
-export function SlotInspectorBar({ estimatedCost }: { estimatedCost: number }) {
+export function SlotInspectorBar({ estimatedCost }: { estimatedCost: CostEstimate }) {
   const mode = useAppStore((s) => s.mode);
   const models = useAvailableModels();
   const providers = useAppStore((s) => s.providers);
@@ -38,7 +39,6 @@ export function SlotInspectorBar({ estimatedCost }: { estimatedCost: number }) {
             <span className="inspector-model-name">{model.name}</span>
             <span className="inspector-telemetry tabular-nums">
               {Math.round(model.effectiveContextTokens / 1000)}K / {state}
-              {assignment.liveTokPerSec > 0 && ` / ${assignment.liveTokPerSec} tok/s / ${assignment.liveLatencyMs} ms`}
             </span>
           </>
         )}
@@ -87,7 +87,18 @@ export function SlotInspectorBar({ estimatedCost }: { estimatedCost: number }) {
             </button>
           </>
         )}
-        <span className="inspector-cost tabular-nums" title="按当前分工预估的单轮开销">约 ¥{estimatedCost.toFixed(2)}/轮</span>
+        <details className="inspector-cost relative tabular-nums">
+          <summary className="cursor-pointer" title="查看估算范围与未计价模型">
+            预估 {formatCost(estimatedCost)}/轮
+            {estimatedCost.excluded.length > 0 && (
+              <span className="block text-right text-[var(--tone-warn-text)]">{estimatedCost.excluded.length} 个模型缺价</span>
+            )}
+          </summary>
+          <div className="absolute right-0 bottom-full z-20 mb-2 max-h-[45vh] w-64 overflow-y-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 leading-relaxed whitespace-normal text-[var(--text-primary)] shadow-[var(--shadow-popover)]">
+            <p>{rigBasis}</p>
+            {estimatedCost.excluded.length > 0 && <p className="mt-2 break-words">{costCoverage(estimatedCost)}</p>}
+          </div>
+        </details>
       </div>
     </footer>
   );

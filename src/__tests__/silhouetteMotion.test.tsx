@@ -1,6 +1,7 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { RigStudioPage } from '../features/rig-studio/RigStudioPage';
 import App from '../App';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
@@ -65,6 +66,40 @@ describe('RigStudio page continuous transition interactions', () => {
       selectedCandidateModelId: null,
       selectedSlotId: 'head',
     });
+  });
+
+  it('previews only assigned roles without sending requests or changing live telemetry', () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const rigSlots = buildAssignmentsFromPreset(RIG_PRESETS[0]);
+      for (const slot of Object.values(rigSlots)) {
+        if (slot.slotId !== 'head' && slot.slotId !== 'legs') slot.modelId = null;
+      }
+      // Old persisted speed values have no measurement provenance.
+      rigSlots.head.liveTokPerSec = 99;
+      rigSlots.head.liveLatencyMs = 123;
+      useAppStore.setState({ rigSlots, backendConnected: false });
+      const before = structuredClone(rigSlots);
+      render(<RigStudioPage />);
+      expect(screen.queryByText(/试运行/)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '流程预览' }));
+      expect(screen.getByText(/不调用模型/)).toBeVisible();
+      expect(screen.getByTestId('hud-card-head')).toHaveAttribute('aria-current', 'step');
+      act(() => vi.advanceTimersByTime(1200));
+      expect(screen.getByTestId('hud-card-legs')).toHaveAttribute('aria-current', 'step');
+      expect(screen.getByTestId('rig-hero-figure')).toHaveAttribute('data-shot', 'legs');
+      expect(screen.queryByText(/tok\/s|\d+ ms/)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '停止预览' }));
+      expect(screen.getByTestId('rig-hero-figure')).toHaveAttribute('data-shot', 'head');
+      expect(screen.getByTestId('hud-card-legs')).not.toHaveAttribute('aria-current');
+      expect(useAppStore.getState().rigSlots).toEqual(before);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('places click feedback at the pointer and restarts it for keyboard activation', () => {

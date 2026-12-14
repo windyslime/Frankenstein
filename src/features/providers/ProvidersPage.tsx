@@ -13,6 +13,8 @@ import { useMemo, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { ModelIdField } from '../../components/ui/ModelIdField';
+import { ModelPriceFields, readPrices } from '../../components/ui/ModelPriceFields';
+import { formatCny, priceLabel, rate } from '../../services/pricing';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { workBuddyConfigError } from '../../services/workbuddy';
 import { useAppStore } from '../../store/useAppStore';
@@ -30,6 +32,9 @@ export function ProvidersPage() {
   const deleteProvider = useAppStore((s) => s.deleteProvider);
   const addProvider = useAppStore((s) => s.addProvider);
   const addModel = useAppStore((s) => s.addModel);
+  const updateModelPrices = useAppStore(s => s.updateModelPrices);
+  const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
+  const editingModel = models.find(m => m.id === editingPriceId);
   const updateModelEffectiveContext = useAppStore(
     (s) => s.updateModelEffectiveContext,
   );
@@ -65,25 +70,23 @@ export function ProvidersPage() {
   );
 
   const costEval = useMemo(() => {
-    const refModel = providerModels[0] ?? models[0];
-    if (!refModel) {
-      return { keepAliveOnce: 0, coldStart: 0, netSaving: 0 };
-    }
+    const refModel = providerModels[0];
+    if (!refModel) return null;
+    const input = rate(refModel.inputPricePer1M);
+    const cached = rate(refModel.cachedInputPricePer1M);
+    const output = rate(refModel.outputPricePer1M);
+    if (input === null || cached === null || output === null) return null;
     const keepAliveOnce =
-      (cacheHitTokensK / 1000) * refModel.cachedInputPricePer1M +
-      (newTokensK / 1000) * refModel.inputPricePer1M +
-      (outputTokensK / 1000) * refModel.outputPricePer1M;
+      (cacheHitTokensK / 1000) * cached +
+      (newTokensK / 1000) * input +
+      (outputTokensK / 1000) * output;
     const coldStart =
-      ((cacheHitTokensK + newTokensK) / 1000) * refModel.inputPricePer1M +
-      (outputTokensK / 1000) * refModel.outputPricePer1M;
+      ((cacheHitTokensK + newTokensK) / 1000) * input +
+      (outputTokensK / 1000) * output;
     const keepAliveCount = Math.max(1, Math.floor(30 / Math.max(1, wakeIntervalMin)));
     const netSaving = coldStart - keepAliveOnce * keepAliveCount;
-    return {
-      keepAliveOnce: Number(keepAliveOnce.toFixed(4)),
-      coldStart: Number(coldStart.toFixed(4)),
-      netSaving: Number(netSaving.toFixed(4)),
-    };
-  }, [cacheHitTokensK, newTokensK, outputTokensK, wakeIntervalMin, providerModels, models]);
+    return { keepAliveOnce, coldStart, netSaving };
+  }, [cacheHitTokensK, newTokensK, outputTokensK, wakeIntervalMin, providerModels]);
 
   const configError = workBuddyConfigError({ name: pName, baseUrl: pBaseUrl, protocol: pProtocol });
 
@@ -102,7 +105,7 @@ export function ProvidersPage() {
     setAddProviderOpen(false);
   };
 
-  const handleCreateModel = (e: React.FormEvent) => {
+  const handleCreateModel = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!activeProvider || !mName.trim() || !mId.trim()) return;
     addModel({
@@ -114,6 +117,7 @@ export function ProvidersPage() {
       toolCalls: true,
       reasoning: true,
       localCli: activeProvider.protocol === 'local-cli',
+      prices: readPrices(e.currentTarget),
     });
     setMName('');
     setMId('');
@@ -353,8 +357,8 @@ export function ProvidersPage() {
                     {activeProvider.allowedModelIds && ' · 仅显示本机白名单'}
                   </h3>
                   <InfoTooltip
-                    label="上下文阈值说明"
-                    content="最大窗口是接口硬上限；自动压缩阈值设小一些，可以在对话变长、效果变差前提前整理上下文。"
+                    label="上下文预算说明"
+                    content="最大窗口是模型的上下文上限。角色上下文预算用于分工和用量显示，不会触发自动压缩。"
                   />
                 </div>
                 <button
@@ -377,7 +381,7 @@ export function ProvidersPage() {
                     <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
                       <th className="py-2 pr-3 font-medium">模型名称</th>
                       <th className="py-2 pr-3 font-medium">Model ID</th>
-                      <th className="py-2 pr-3 font-medium">自动压缩阈值</th>
+                      <th className="py-2 pr-3 font-medium">角色上下文预算</th>
                       <th className="py-2 pr-3 font-medium">最大窗口</th>
                       <th className="py-2 pr-3 font-medium">支持能力</th>
                       <th className="py-2 font-medium">单价（元/百万 token）</th>
@@ -403,7 +407,7 @@ export function ProvidersPage() {
                         <td className="py-3 pr-3">
                           <input
                             type="number"
-                            aria-label={`${m.name}自动压缩阈值`}
+                            aria-label={`${m.name}角色上下文预算`}
                             min={8000}
                             max={m.maxContextTokens}
                             step={8000}
@@ -450,8 +454,9 @@ export function ProvidersPage() {
                           </div>
                         </td>
                         <td className="font-mono-num py-3 text-[var(--text-secondary)]">
-                          入 ¥{m.inputPricePer1M} · 缓 ¥{m.cachedInputPricePer1M} · 出 ¥
-                          {m.outputPricePer1M}
+                          <span>{priceLabel(m)}</span>
+                          <button type="button" className="ml-2 underline" aria-label={`编辑${m.name}单价`}
+                            onClick={() => setEditingPriceId(m.id)}>编辑</button>
                         </td>
                       </tr>
                     ))}
@@ -552,9 +557,12 @@ export function ProvidersPage() {
                   </label>
                 </div>
 
-                <div className="font-mono-num mt-3 flex items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2 text-[11px]">
-                  <span>单次保活 ¥{costEval.keepAliveOnce}</span>
-                  <span>重传冷启 ¥{costEval.coldStart}</span>
+                <p className="mt-3 text-[11px] text-[var(--text-muted)]">
+                  {providerModels.length ? `参考模型 ${providerModels[0].name}${costEval ? '' : ' · 单价不全，暂无法估算'}` : '请先添加模型并填写单价'}
+                </p>
+                {costEval && <div className="font-mono-num mt-2 flex flex-wrap items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2 text-[11px]">
+                  <span>单次保活 {formatCny(costEval.keepAliveOnce)}</span>
+                  <span>重传冷启 {formatCny(costEval.coldStart)}</span>
                   <span
                     className="font-semibold"
                     style={{
@@ -564,9 +572,9 @@ export function ProvidersPage() {
                           : 'var(--tone-danger-text)',
                     }}
                   >
-                    30 分钟净省 {costEval.netSaving >= 0 ? '+' : ''}¥{costEval.netSaving}
+                    30 分钟{costEval.netSaving >= 0 ? '净省' : '多花'} {formatCny(Math.abs(costEval.netSaving))}
                   </span>
-                </div>
+                </div>}
               </section>
             </div>
           </div>
@@ -680,6 +688,24 @@ export function ProvidersPage() {
         </div>
       )}
 
+      {editingModel && (
+        <div role="dialog" aria-modal="true" aria-label="编辑单价" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form className="w-full max-w-sm space-y-4 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 text-xs shadow-[var(--shadow-popover)]"
+            onSubmit={e => {
+              e.preventDefault();
+              updateModelPrices(editingModel.id, readPrices(e.currentTarget));
+              setEditingPriceId(null);
+            }}>
+            <h3 className="break-all text-sm font-semibold">{editingModel.name}</h3>
+            <ModelPriceFields prices={editingModel} />
+            <div className="flex justify-end gap-3">
+              <button type="button" onClick={() => setEditingPriceId(null)}>取消</button>
+              <button type="submit" className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[var(--btn-primary-fg)]">保存单价</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Add Model Dialog */}
       {addModelOpen && (
         <div
@@ -690,7 +716,7 @@ export function ProvidersPage() {
         >
           <form
             onSubmit={handleCreateModel}
-            className="w-full max-w-sm overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+            className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
           >
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <h3 id="add-model-title" className="text-sm font-semibold">
@@ -735,7 +761,7 @@ export function ProvidersPage() {
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label htmlFor="am-eff" className="mb-1 block text-[var(--text-secondary)]">
-                    自动压缩阈值
+                    角色上下文预算
                   </label>
                   <input
                     id="am-eff"
@@ -758,6 +784,7 @@ export function ProvidersPage() {
                   />
                 </div>
               </div>
+              <ModelPriceFields />
             </div>
             <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">
               <button

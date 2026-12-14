@@ -18,7 +18,12 @@ import qwenPoster from '../../assets/model-characters/qwen.webp';
 import kimiPoster from '../../assets/model-characters/kimi.webp';
 import minimaxPoster from '../../assets/model-characters/minimax.webp';
 import doubaoPoster from '../../assets/model-characters/doubao.webp';
-import type { ModelConfig } from '../../types/domain';
+import type { ModelCharacterId } from '../../data/modelCharacters';
+export {
+  MODEL_CHARACTER_LABELS,
+  resolveModelCharacter,
+  type ModelCharacterId,
+} from '../../data/modelCharacters';
 
 export const MODEL_CHARACTERS = {
   deepseek: { url: deepseek, poster: deepseekPoster },
@@ -31,32 +36,4 @@ export const MODEL_CHARACTERS = {
   kimi: { url: kimi, poster: kimiPoster },
   minimax: { url: minimax, poster: minimaxPoster },
   doubao: { url: doubao, poster: doubaoPoster },
-} as const;
-
-export type ModelCharacterId = keyof typeof MODEL_CHARACTERS;
-
-const NAME_PATTERNS: readonly [ModelCharacterId, RegExp][] = [
-  ['deepseek', /deep[\s_-]*seek|深度求索/i],
-  ['claude', /claude|克劳德/i],
-  ['gpt', /(?:^|[^a-z])(?:gpt|chatgpt|codex|openai)(?=$|[^a-z])|(?:^|[\s/:])o[134](?:$|[\s.-])/i],
-  ['gemini', /gemini|双子座/i],
-  ['glm', /(?:chat[\s_-]*)?glm|智谱|zhipu/i],
-  ['grok', /grok/i],
-  ['qwen', /qwen|qwq|qvq|tongyi|通义|千问/i],
-  ['kimi', /kimi|moonshot|月之暗面/i],
-  ['minimax', /mini[\s_-]*max|abab|海螺/i],
-  ['doubao', /dou[\s_-]*bao|豆包/i],
-];
-
-function matchName(value: string): ModelCharacterId | null {
-  // Ignore an aggregator/provider prefix such as openai/claude-opus-4.
-  const modelName = value.split('/').at(-1) ?? value;
-  return NAME_PATTERNS.find(([, pattern]) => pattern.test(modelName))?.[0] ?? null;
-}
-
-export function resolveModelCharacter(
-  model: Pick<ModelConfig, 'name' | 'modelId'> | null | undefined,
-): ModelCharacterId | null {
-  if (!model) return null;
-  return matchName(model.name) ?? matchName(model.modelId);
-}
+} as const satisfies Record<ModelCharacterId, { url: string; poster: string }>;
