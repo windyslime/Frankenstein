@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { DiffFileEvidence, WorkspaceInspection } from '../src/types/domain';
 
@@ -280,6 +281,67 @@ export function computeSnapshotDiff(
   }
 
   return diffs;
+}
+
+// The workspace preview is deliberately bounded. Always include explicit write targets
+// in change detection, even outside the preview's depth, count or text-size limits.
+export class WorkspaceChanges {
+  private readonly tracked = new Set<string>();
+  private readonly initial: Map<string, string>;
+  private wave: Map<string, string>;
+
+  constructor(private readonly root: string) {
+    this.initial = this.wave = captureWorkspaceSnapshot(root);
+  }
+
+  private include(snapshot: Map<string, string>, rel: string) {
+    if (snapshot.has(rel)) return;
+    const file = path.join(this.root, rel);
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    const text = readTextFileIfSafe(file);
+    if (text !== null) {
+      snapshot.set(rel, text);
+    } else {
+      const hash = createHash('sha256');
+      const fd = fs.openSync(file, 'r');
+      try {
+        const chunk = Buffer.allocUnsafe(64 * 1024);
+        let count: number;
+        while ((count = fs.readSync(fd, chunk)) > 0) hash.update(chunk.subarray(0, count));
+      } finally {
+        fs.closeSync(fd);
+      }
+      snapshot.set(rel, `[省略大文件或二进制内容，SHA-256 ${hash.digest('hex')}]`);
+    }
+  }
+
+  beforeWrite = (target: string) => {
+    const rel = path.relative(this.root, target).split(path.sep).join('/');
+    if (this.tracked.has(rel) || path.isAbsolute(rel) || rel.split('/').some(
+      part => part === '..' || part === '.DS_Store' || SNAPSHOT_IGNORED_DIRS.has(part),
+    )) return;
+    this.tracked.add(rel);
+    this.include(this.initial, rel);
+    this.include(this.wave, rel);
+  };
+
+  private snapshot() {
+    const current = captureWorkspaceSnapshot(this.root);
+    for (const rel of this.tracked) this.include(current, rel);
+    return current;
+  }
+
+  beginRepair() {
+    this.wave = this.snapshot();
+  }
+
+  compare() {
+    const current = this.snapshot();
+    const diffs = computeSnapshotDiff(this.initial, current);
+    const changed = this.wave === this.initial ? diffs.length > 0 :
+      computeSnapshotDiff(this.wave, current, 1).length > 0;
+    return { diffs, changed };
+  }
 }
 
 export function inspectWorkspace(targetPath: string): WorkspaceInspection {

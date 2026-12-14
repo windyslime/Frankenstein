@@ -130,6 +130,7 @@ app.whenReady().then(async () => {
     evalResult: null,
     evalError: null,
     screenshotSaved: null,
+    screenshotTiming: null,
   };
 
   try {
@@ -216,6 +217,8 @@ app.whenReady().then(async () => {
     }
 
     const nativeImage = await win.webContents.capturePage();
+    result.screenshotTiming = result.evalError ? 'after-eval-error'
+      : spec.evalScript ? 'after-eval' : 'after-load';
     result.visualCheck = sampleBitmapDiversity(nativeImage);
 
     if (spec.screenshotAbsPath) {

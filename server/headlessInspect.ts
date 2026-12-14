@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,13 +44,27 @@ export interface WebpageInspectResult {
   evalResult?: unknown;
   evalError?: string | null;
   screenshotSaved?: string | null;
+  screenshotTiming?: 'after-eval' | 'after-eval-error' | 'after-load' | null;
 }
 
 const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
   const entry = (opts.entryPath || 'index.html').replace(/^\/+/, '');
-  const full = path.resolve(opts.workspacePath, entry);
+  // Keep the original URL for diagnostics. Only the decoded pathname is a filename.
+  const pathname = (value: string) => {
+    const raw = value.split(/[?#]/, 1)[0];
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  };
+  const filename = pathname(entry) || 'index.html';
+  const full = path.resolve(opts.workspacePath, filename);
+  const relative = path.relative(path.resolve(opts.workspacePath), full);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    return {
+      ok: false, mode: 'static-fallback', entryPath: entry, consoleErrors: [], consoleWarnings: [],
+      notFoundPaths: [], loadErrors: ['入口文件超出工作区'], pageErrors: [],
+    };
+  }
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
     return {
       ok: false,
@@ -57,15 +72,15 @@ function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
       entryPath: entry,
       consoleErrors: [],
       consoleWarnings: [],
-      notFoundPaths: [`/${entry}`],
-      loadErrors: [`入口文件不存在：${entry}`],
+      notFoundPaths: [`/${filename}`],
+      loadErrors: [`入口文件不存在：${filename}`],
       pageErrors: [],
     };
   }
   const html = fs.readFileSync(full, 'utf8');
   const notFoundPaths: string[] = [];
-  for (const m of html.matchAll(/(?:src|href)=["'](\.\/[^"'?#]+|[^"'/:?#]+\.[a-z0-9]+)["']/gi)) {
-    const ref = m[1];
+  for (const m of html.matchAll(/(?:src|href)=["'](\.\/[^"'?#]+|[^"'/:?#]+\.[a-z0-9]+)(?:[?#][^"']*)?["']/gi)) {
+    const ref = pathname(m[1]);
     if (!fs.existsSync(path.resolve(path.dirname(full), ref))) {
       notFoundPaths.push(ref);
     }
@@ -132,6 +147,7 @@ export async function inspectWorkspaceWebpage(
       cwd: HOST_ROOT,
       env: cleanEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: separateProcessGroup,
     });
 
     let stdout = '';
@@ -141,8 +157,6 @@ export async function inspectWorkspaceWebpage(
     const finish = (res: WebpageInspectResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      opts.signal.removeEventListener('abort', onAbort);
       try {
         fs.unlinkSync(specFile);
       } catch {
@@ -151,43 +165,9 @@ export async function inspectWorkspaceWebpage(
       resolve(res);
     };
 
-    const killChild = () => {
-      try {
-        if (child.pid) child.kill('SIGTERM');
-      } catch {
-        // Ignore
-      }
-    };
-
-    const onAbort = () => {
-      killChild();
-      finish({
-        ok: false,
-        mode: 'electron-webgl',
-        entryPath: opts.entryPath || 'index.html',
-        consoleErrors: [],
-        consoleWarnings: [],
-        notFoundPaths: [],
-        loadErrors: ['探测已中止'],
-        pageErrors: [],
-      });
-    };
-    opts.signal.addEventListener('abort', onAbort, { once: true });
-
     const timeoutMs = Math.max(8000, Math.min(60000, opts.timeoutMs ?? 40000));
-    const timer = setTimeout(() => {
-      killChild();
-      finish({
-        ok: false,
-        mode: 'electron-webgl',
-        entryPath: opts.entryPath || 'index.html',
-        consoleErrors: [],
-        consoleWarnings: [],
-        notFoundPaths: [],
-        loadErrors: [`无头浏览器检查超时（${timeoutMs}ms）`],
-        pageErrors: [],
-      });
-    }, timeoutMs);
+    let timedOut = false;
+    bindChildLifetime(child, opts.signal, timeoutMs, () => { timedOut = true; });
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
@@ -197,6 +177,14 @@ export async function inspectWorkspaceWebpage(
     });
 
     child.on('close', () => {
+      if (opts.signal.aborted || timedOut) {
+        finish({
+          ok: false, mode: 'electron-webgl', entryPath: opts.entryPath || 'index.html',
+          consoleErrors: [], consoleWarnings: [], notFoundPaths: [], pageErrors: [],
+          loadErrors: [timedOut ? `无头浏览器检查超时（${timeoutMs}ms）` : '探测已中止'],
+        });
+        return;
+      }
       const marker = 'PROBE_RESULT_JSON:';
       const idx = stdout.lastIndexOf(marker);
       if (idx !== -1) {

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import path from 'node:path';
 import type {
   ApprovalAction,
@@ -339,6 +340,7 @@ export function executeWorkspaceCommand(
   cwd: string,
   vault: SecretVault,
   timeoutMs = 20000,
+  signal?: AbortSignal,
 ): Promise<CommandExecutionResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -350,6 +352,7 @@ export function executeWorkspaceCommand(
       cwd,
       env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: separateProcessGroup,
     });
 
     let buffer = '';
@@ -367,13 +370,9 @@ export function executeWorkspaceCommand(
     child.stdout.on('data', append);
     child.stderr.on('data', append);
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-    }, timeoutMs);
+    bindChildLifetime(child, signal, timeoutMs, () => { timedOut = true; });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
       const durationMs = Date.now() - started;
       const sanitized = vault.redact(buffer).trimEnd();
       const lines = sanitized
@@ -382,14 +381,13 @@ export function executeWorkspaceCommand(
 
       resolve({
         command,
-        exitCode: timedOut ? 124 : (code ?? 0),
+        exitCode: signal?.aborted ? 130 : timedOut ? 124 : (code ?? 1),
         durationMs,
         lines,
       });
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
       resolve({
         command,
         exitCode: 1,
