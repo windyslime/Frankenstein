@@ -23,6 +23,14 @@ export function objectFrom(text: string): Record<string, unknown> {
   return {};
 }
 
+export function requiredProof(text: string): AcceptanceCheck['requires'] {
+  if (/回放|运镜|videoExport|replay/i.test(text)) return 'replay';
+  if (/截图|视觉效果|页面渲染|浏览器显示|screenshot/i.test(text)) return 'browser';
+  if (/运行.{0,12}(测试|检查|命令)|测试.{0,8}通过|退出码|编译通过|命令输出|run tests|exit code/i.test(text))
+    return 'command';
+  return undefined;
+}
+
 export function assess(criteria: AcceptanceCheck[], raw: string, evidence: Evidence[]) {
   const result = objectFrom(raw);
   const rows = Array.isArray(result.checks) ? result.checks : [];
@@ -31,7 +39,21 @@ export function assess(criteria: AcceptanceCheck[], raw: string, evidence: Evide
     const row = matches.length === 1 ? matches[0] : undefined;
     const refs = strings(row?.evidence);
     const onlyStatic = refs.every((id) => evidence.some((e) => e.id === id && e.kind === 'diff'));
+    const requires = ac.requires ?? requiredProof(ac.text);
+    const matching =
+      !requires ||
+      evidence.some(
+        (e) =>
+          refs.includes(e.id) &&
+          e.ok &&
+          (requires === 'replay'
+            ? e.kind === 'browser' && !!e.screenshot && e.replay
+            : requires === 'browser'
+              ? e.kind === 'browser' && !!e.screenshot
+              : e.kind === requires),
+      );
     const valid =
+      matching &&
       refs.length > 0 &&
       refs.every((id) => evidence.some((e) => e.id === id && e.ok)) &&
       !(onlyStatic && evidence.some((e) => !e.ok));
@@ -39,6 +61,7 @@ export function assess(criteria: AcceptanceCheck[], raw: string, evidence: Evide
       row?.status === 'failed' ? 'failed' : row?.status === 'passed' && valid ? 'passed' : 'unverified';
     return {
       id: ac.id,
+      requires,
       text: ac.text,
       met: status === 'passed',
       status,

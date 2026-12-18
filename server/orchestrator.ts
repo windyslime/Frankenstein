@@ -1985,6 +1985,9 @@ export class FrankensteinOrchestrator {
     for (let step = 0; step < maxSteps; step += 1) {
       if (signal.aborted) break;
 
+      // A paid call can end with a write. Keep that candidate for local
+      // verification even when another inference would exceed the budget.
+      if (params.candidate && hadToolCalls && task.spentCny >= task.budgetCny) break;
       const textBeforeStep = accumulatedCleanText;
       let stepStreamedText = '';
 
@@ -2440,8 +2443,8 @@ export class FrankensteinOrchestrator {
     if (request.upgrade) task.workflowVersion = 2;
     const modern = task.workflowVersion === 2;
     const pending = task.alignment;
-    const confirming = modern && typeof rawContent === 'object' && 'optionId' in rawContent && rawContent.optionId === 'confirm'
-      && pending?.itemId===rawContent.itemId;
+    const confirming = modern && typeof rawContent === 'object' && 'optionId' in rawContent &&
+      rawContent.optionId === 'confirm' && !!pending && pending.itemId === rawContent.itemId;
     if (modern && typeof rawContent === 'object' && String(rawContent.itemId).startsWith('align-') &&
         (pending?.itemId !== rawContent.itemId || pending.confirmed || pending.workspace !== task.workspacePath ||
           task.state !== '问清需求')) {
@@ -2508,7 +2511,7 @@ export class FrankensteinOrchestrator {
     const memory = modern ? this.db.deliveryMemory(workspacePath) : {};
     if (modern) {
       task.delivery = undefined;
-      task.brief.acceptanceCriteria = task.brief.acceptanceCriteria.map(({id,text})=>({id,text,met:false}));
+      task.brief.acceptanceCriteria = task.brief.acceptanceCriteria.map(({id,text,requires})=>({id,text,requires,met:false}));
     }
 
     const run = new TaskRun(task, updated => this.persistAndPushTask(updated));
@@ -2528,18 +2531,23 @@ export class FrankensteinOrchestrator {
       const providers = this.db.getProviders();
       const rawScores = this.db.getRawModelSkillScores();
       const providerConstraint = extractProviderConstraint(
-        `${getFoundationalSpec(task)}\n${content}`,
+        `${getFoundationalSpec(task)}\n${confirmedRequest}`,
       );
       const excludedExecutorPattern = extractExcludedExecutorPattern(
-        `${getFoundationalSpec(task)}\n${content}`,
+        `${getFoundationalSpec(task)}\n${confirmedRequest}`,
       );
       const allConnectedModels = this.getConnectedModels();
       const candidatePool = filterModelsByProviderConstraint(
         allConnectedModels,
         providerConstraint,
       );
+      if (modern && providerConstraint && !candidatePool.some(m =>
+        m.providerId.toLowerCase().includes(providerConstraint) ||
+        m.providerName.toLowerCase().includes(providerConstraint))) {
+        throw new Error('指定服务商没有可用的对话模型，请检查服务商连接。');
+      }
       const executorCandidatePool = filterExecutorPool(candidatePool, excludedExecutorPattern);
-      const promptSkills = inferTaskRequiredSkills(task.mode, content, 'right_arm');
+      const promptSkills = inferTaskRequiredSkills(task.mode, confirmedRequest, 'right_arm');
       const promptModels = rankModelsForPrompt(
         candidatePool.filter((m) => !FIM_ONLY_PATTERN.test(m.modelId)),
         rawScores,
@@ -2643,7 +2651,8 @@ export class FrankensteinOrchestrator {
               index ? '独立核对' : '提取需求',
               '你是需求助手。独立提取可验证的必验项，保留限制和边界，不作实现。只在有实质歧义时给出一个问题。' +
                 (index ? '重点检查遗漏、冲突和异常情况。' : '按用户目标逐项拆分。') +
-                '仅返回 JSON {"goal":"目标","criteria":["要求"],"question":""}。',
+                '将需要运行命令、浏览器截图、动画回放、文件改动或文档证据的验收项原文分别放入对应数组。' +
+                '仅返回 JSON {"goal":"目标","criteria":["要求"],"command":[],"browser":[],"replay":[],"diff":[],"document":[],"question":""}。',
               '会话初始背景（仅用于理解续问）\n' + getFoundationalSpec(task) + '\n本轮需求\n' + spec,
             ),
           );
@@ -2658,7 +2667,7 @@ export class FrankensteinOrchestrator {
         this.persistAndPushTask(task);
         return task;
       }
-      if (modern && pending) {
+      if (modern && pending && !switching) {
         pending.confirmed = true;
         task.brief.openQuestions = [];
       }
@@ -2911,7 +2920,7 @@ export class FrankensteinOrchestrator {
       const foundationalSpec = getFoundationalSpec(task);
       const allowHostRepoEdits =
         /frankenstein|弗兰肯斯坦|商鞅|orchestrator|rig-studio|anatomical|localBackend/i.test(
-          `${foundationalSpec}\n${content}`,
+          `${foundationalSpec}\n${confirmedRequest}`,
         );
 
       const headToolCtxBase = (): ToolExecutionContext => ({
@@ -2991,6 +3000,7 @@ export class FrankensteinOrchestrator {
           }
           const oldModel = models.find(m => m.id === task.coordinatorModelId);
           decision?.apply();
+          if (modern && pending) pending.confirmed = true;
           task.coordinatorModelId = usedModel.id;
           task.stream.push({
             id: `m-switch-applied-${task.id}-${nextTurn}`, seq: task.stream.length + 1,
@@ -4007,14 +4017,18 @@ export class FrankensteinOrchestrator {
         task.delivery = delivery;
         const testPlan = {
           commands: strings(plan.verificationCommands),
-          browser: /index\.html|网页|页面|浏览器|webgl|three\.js/i.test(
-            confirmedRequest + ' ' + criteria.map((c) => c.text).join(' '),
-          ),
-          replay: /videoExport|运镜回放/i.test(confirmedRequest),
+          browser:
+            criteria.some((c) => c.requires === 'browser') ||
+            /index\.html|网页|页面|浏览器|webgl|three\.js/i.test(
+              confirmedRequest + ' ' + criteria.map((c) => c.text).join(' '),
+            ),
+          replay: criteria.some((c) => c.requires === 'replay') || /videoExport|运镜回放/i.test(confirmedRequest),
         };
         if (testPlan.replay) testPlan.browser = true;
         const spec =
-          confirmedRequest + '\n已确认清单 ' + JSON.stringify(criteria.map(({ id, text }) => ({ id, text })));
+          confirmedRequest +
+          '\n已确认清单 ' +
+          JSON.stringify(criteria.map(({ id, text, requires }) => ({ id, text, requires })));
         const progress = () => this.persistAndPushTask(task);
         const pairFor = (model: ModelConfig) => ({
           model,
@@ -4048,13 +4062,24 @@ export class FrankensteinOrchestrator {
         const secondaryPool = executorPool.filter(
           (m) =>
             m.modelId !== main.model.modelId &&
-            (mode !== 'cooperate' ||
-              candidatePool.some((r) => r.modelId !== m.modelId && r.modelId !== main.model.modelId)),
+            candidatePool.some(
+              (r) =>
+                r.modelId !== m.modelId &&
+                r.modelId !== main.model.modelId &&
+                (!isSlotPinned(task, originalSlots.torso) || r.id === reviewer.model.id),
+            ),
         );
         const extra =
           mode === 'cooperate' || mode === 'compete'
             ? rank('left_arm', secondary, secondaryPool.length ? secondaryPool : executorPool, [])
             : main;
+        const authors = [main.model.modelId, extra.model.modelId];
+        const independent = candidatePool.filter((m) => !authors.includes(m.modelId));
+        if (
+          !independent.length ||
+          (isSlotPinned(task, originalSlots.torso) && !independent.some((m) => m.id === reviewer.model.id))
+        )
+          delivery.maxWaves = 1;
         const lastDelivery = task.stream.filter((s) => s.verdict?.delivery).at(-1)?.verdict?.delivery;
         const previous =
           lastDelivery?.candidates.filter((c) => c.id === lastDelivery.selected).flatMap(unresolved) ?? [];
@@ -4129,7 +4154,10 @@ export class FrankensteinOrchestrator {
               initialUserPrompt: [spec, scope, executionBrief, document, feedback].filter(Boolean).join('\n'),
             });
             this.updateRigTelemetry({ [slot]: { runtimeStatus: 'idle' } });
-            if (out.anyBlocked) throw new Error('候选操作被拦截 ' + out.lastBlockedReason);
+            if (out.anyBlocked) {
+              delivery.stop = '权限限制，已停止自动重试';
+              throw new Error('候选操作被拦截 ' + out.lastBlockedReason);
+            }
             recordAction(primary.model, {
               slotId: slot,
               roleKey: slotRoleKey(slot),
@@ -4171,6 +4199,7 @@ export class FrankensteinOrchestrator {
               artifactDir,
               ready,
             );
+            if (evidence.some((e) => e.blocked)) delivery.stop = '验证权限受限，已停止自动重试';
             task.stream.push({
               id: randomUUID(),
               seq: task.stream.length + 1,
@@ -4187,7 +4216,12 @@ export class FrankensteinOrchestrator {
           },
           review: async (candidate, evidence, old) => {
             task.state = '审代码';
-            const judge = rank('torso', reviewer, candidatePool, candidate.authors);
+            const judge = rank(
+              'torso',
+              reviewer,
+              independent.length ? independent : candidatePool,
+              candidate.authors,
+            );
             const perItem = Math.max(256, Math.floor(52000 / Math.max(1, evidence.length)));
             const proof = JSON.stringify(
               evidence.map(({ id, kind, label, ok, log }) => ({
@@ -4210,7 +4244,7 @@ export class FrankensteinOrchestrator {
               'torso',
               judge,
               '全新盲审',
-              '你是独立盲审模型。逐项核查证据，不能用文件存在证明运行效果。缺证据标 unverified，失败标 failed。' +
+              '你是独立盲审模型。逐项核查证据，引用与 requires 匹配的证据编号，不能用文件存在证明运行效果。缺证据标 unverified，失败标 failed。' +
                 '仅输出 JSON {"passed":true,"score":0,"blockers":[],"checks":[{"id":"C1","status":"passed","evidence":["E1"],"reason":"依据"}]}，满分100。',
               prompt,
               images,
@@ -4320,7 +4354,13 @@ export class FrankensteinOrchestrator {
           new Map(),
         );
         this.db.deliveryMemory(workspacePath, {
-          user: this.vault.redact(criteria.map((c) => c.text).join('，')),
+          user: this.vault.redact(
+            task.brief.confirmedDecisions
+              .filter((d) => !d.text.startsWith('确认需求'))
+              .slice(-3)
+              .map((d) => d.text)
+              .join('，') || criteria.map((c) => c.text).join('，'),
+          ),
           project: this.vault.redact(task.brief.goal + ' ' + (result?.files.map((f) => f.path).join('、') || '')),
           model: JSON.stringify({ executors: result?.authors, mode, success }),
           experience: this.vault.redact(gaps.join('；') || '验证通过 ' + testPlan.commands.join('，')),

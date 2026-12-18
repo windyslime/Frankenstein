@@ -65,6 +65,7 @@ export async function collectEvidence(
       kind: 'command',
       label: command,
       ok: out.status === 'done',
+      blocked: out.status === 'blocked',
       log: out.outputForModel,
       exitCode: out.commandResult?.exitCode ?? -1,
       durationMs: out.durationMs,
@@ -91,6 +92,7 @@ export async function collectEvidence(
       const { screenshotSaved, ...details } = probe;
       add({
         kind: 'browser',
+        replay: ratio !== null,
         label: ratio === null ? '首页截图' : '回放 ' + ratio * 100 + '%',
         ok:
           probe.ok &&

@@ -65,7 +65,7 @@ export async function tournament(opts: Options) {
   try {
     for (let wave = 1; wave <= delivery.maxWaves; wave++) {
       await opts.checkpoint();
-      if (opts.exhausted() || best?.report.passed) break;
+      if (delivery.stop || opts.exhausted() || best?.report.passed) break;
       const prior = best ? unresolved(best.report) : [];
       if (wave > 1) {
         const errors = best?.report.evidence.filter((e) => !e.ok).map((e) => e.log) ?? [];
@@ -77,8 +77,14 @@ export async function tournament(opts: Options) {
           break;
         }
       }
-      const run = (side: 'main' | 'secondary') =>
-        opts.work(pool.fork(best?.dir), side, feedback, best?.document);
+      // Both branches must see the same input even when evaluated sequentially.
+      const base: Evaluated | undefined = best;
+      const instructions = feedback;
+      const run = async (side: 'main' | 'secondary') => {
+        const next = await opts.work(pool.fork(base?.dir), side, instructions, base?.document);
+        next.authors = [...new Set([...(base?.authors ?? []), ...next.authors])];
+        return next;
+      };
       const candidates: Candidate[] = [];
       if (wave === 1 && delivery.mode === 'cooperate') {
         try {
@@ -108,7 +114,7 @@ export async function tournament(opts: Options) {
       const count = delivery.mode === 'compete' && wave === 1 ? 2 : 1;
       for (let i = 0; i < count; i++) {
         await opts.checkpoint();
-        if (i === 1 && !opts.exhausted()) {
+        if (i === 1 && !delivery.stop && !opts.exhausted()) {
           try {
             candidates[i] = await run('secondary');
           } catch (err) {
@@ -144,7 +150,7 @@ export async function tournament(opts: Options) {
       }
     }
     await opts.checkpoint();
-    if (!best?.report.passed) delivery.stop = opts.exhausted() ? '费用预算耗尽' : '已达到本轮尝试上限';
+    if (!best?.report.passed) delivery.stop ??= opts.exhausted() ? '费用预算耗尽' : '已达到本轮尝试上限';
     if (best) {
       pool.publish(best.dir);
       delivery.selected = best.report.id;

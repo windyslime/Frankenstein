@@ -331,3 +331,32 @@ it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1')(
   },
   90000,
 );
+
+it('retains a candidate when the last paid inference returns a write instead of a summary', async () => {
+  const db = server.db;
+  db.saveModels(db.getModels().map((m) => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  const task = db.getTask('task')!;
+  task.budgetCny = task.spentCny + 0.89;
+  db.saveTask(task);
+  const result = await start();
+  expect(requests).toHaveLength(5);
+  expect(result.delivery?.selected).toBeTruthy();
+  expect(result.state).toBe('等你拍板');
+  expect(result.brief.acceptanceCriteria.every((c) => c.status === 'unverified')).toBe(true);
+  expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 1');
+});
+
+it('honors a model exclusion introduced during clarification', async () => {
+  const db = server.db;
+  const slots = db.getRigSlots();
+  const models = db.getModels();
+  const glm = { ...models[1], id: 'glm-executor', modelId: 'glm-executor', name: 'GLM' };
+  db.saveModels([...models, glm]);
+  slots.right_arm.modelId = glm.id;
+  db.saveRigSlots(slots);
+  await send('创建 app.js');
+  const revised = await send('不要用 GLM 当主执行');
+  const done = await send({ itemId: revised.alignment!.itemId, optionId: 'confirm' });
+  expect(done.state).toBe('已完成');
+  expect(requests.find((r) => r.sys.includes('执行工程师'))?.model).not.toBe(glm.modelId);
+});

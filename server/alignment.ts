@@ -1,5 +1,5 @@
 import type { TaskRecord } from '../src/types/domain';
-import { objectFrom, strings } from './delivery';
+import { objectFrom, strings, requiredProof } from './delivery';
 
 export function propose(task: TaskRecord, request: string, drafts: string[], timestamp: string) {
   const readings = drafts.map(objectFrom);
@@ -10,7 +10,12 @@ export function propose(task: TaskRecord, request: string, drafts: string[], tim
   const questions = strings(readings.map((r) => r.question));
   const id = 'align-' + task.turnCount;
   task.brief.goal = typeof readings[0].goal === 'string' ? readings[0].goal : request.slice(0, 240);
-  task.brief.acceptanceCriteria = criteria.map((text, i) => ({ id: 'C' + (i + 1), text, met: false }));
+  const types = ['replay', 'browser', 'command', 'document', 'diff'] as const;
+  task.brief.acceptanceCriteria = criteria.map((text, i) => {
+    const requires =
+      requiredProof(text) ?? types.find((type) => readings.some((r) => strings(r[type]).includes(text)));
+    return { id: 'C' + (i + 1), text, met: false, requires };
+  });
   task.brief.openQuestions = questions;
   task.alignment = { request, itemId: id, confirmed: false, workspace: task.workspacePath! };
   task.stream.push({

@@ -264,6 +264,8 @@ export interface Evidence {
   log: string;
   ok: boolean;
   screenshot?: string;
+  replay?: boolean;
+  blocked?: boolean;
   exitCode?: number;
   durationMs?: number;
 }
@@ -273,6 +275,7 @@ export interface AcceptanceCheck {
   text: string;
   met: boolean;
   status?: 'passed' | 'failed' | 'unverified';
+  requires?: 'command' | 'browser' | 'replay' | 'document' | 'diff';
   evidence?: string[];
   reason?: string;
 }

@@ -64,3 +64,65 @@ it.runIf(process.platform === 'darwin')('limits verification scripts to the disp
     fs.rmSync(root, { recursive: true });
   }
 });
+
+import { tournament } from '../../server/tournament';
+
+it('starts both competitors from the original tree and carries the selected authors into repair', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'competition-'));
+  const starts: unknown[] = [];
+  const authors: string[][] = [];
+  try {
+    await tournament({
+      workspace,
+      criteria: [],
+      signal: new AbortController().signal,
+      delivery: { mode: 'compete', tier: 'auto', maxWaves: 2, candidates: [] },
+      progress: () => {},
+      checkpoint: async () => {},
+      redact: String,
+      exhausted: () => false,
+      replan: async () => 'fix',
+      work: async (dir, side, feedback, document) => {
+        starts.push([fs.readdirSync(dir), document, !!feedback]);
+        fs.writeFileSync(path.join(dir, side), side);
+        return { dir, authors: [side], document: side };
+      },
+      verify: async () => [{ id: 'E1', kind: 'document', label: 'document', log: 'ok', ok: true }],
+      review: async (candidate) => {
+        authors.push(candidate.authors);
+        return {
+          checks: [],
+          blockers: ['issue'],
+          score: candidate.document === 'secondary' ? 80 : 10,
+          passed: false,
+        };
+      },
+    });
+    expect(starts).toEqual([
+      [[], undefined, false],
+      [[], undefined, false],
+      [['secondary'], 'secondary', true],
+    ]);
+    expect(new Set(authors.at(-1))).toEqual(new Set(['main', 'secondary']));
+  } finally {
+    fs.rmSync(workspace, { recursive: true });
+  }
+});
+
+it('does not allow a diff to stand in for a browser replay or test result', () => {
+  const criteria = ['回放完整动画', '运行单元测试'].map((text, i) => ({ text, id: String(i), met: false }));
+  const result = assess(
+    criteria,
+    JSON.stringify({
+      passed: true,
+      blockers: [],
+      checks: criteria.map((c) => ({
+        id: c.id,
+        status: 'passed',
+        evidence: ['E1'],
+      })),
+    }),
+    [{ id: 'E1', kind: 'diff', label: 'app.js', log: '+foo', ok: true }],
+  );
+  expect(result.checks.map((c) => c.status)).toEqual(['unverified', 'unverified']);
+});
