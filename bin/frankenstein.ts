@@ -205,6 +205,7 @@ async function main() {
       turnCount: 0,
       spentCny: 0,
       budgetCny: 5.0,
+      workflowVersion: 2,
       coordinatorModelId: headModelId,
       pendingCoordinatorModelId: null,
       brief: {
@@ -279,9 +280,36 @@ async function main() {
     });
 
     console.log(`正在执行任务（${wsInfo.path}）：${prompt}`);
-    const updated = await orchestrator.runTaskTurn(taskId, prompt);
+    let updated = await orchestrator.runTaskTurn(taskId, prompt);
+    while (updated?.state === '问清需求') {
+      const item = updated.stream.find((i) => i.id === updated?.alignment?.itemId);
+      if (!item?.interview) break;
+      console.log(item.interview.question);
+      if (!process.stdin.isTTY) {
+        console.log('等待在工作台确认需求，任务 ' + taskId);
+        process.exitCode = 2;
+        break;
+      }
+      const confirmable = item.interview.options.some((o) => o.id === 'confirm');
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await new Promise<string>((resolve) => {
+        rl.once('close', () => resolve(''));
+        rl.question(
+          confirmable ? '输入 y 确认，或输入补充要求，回车暂停 > ' : '补充要求，回车暂停 > ',
+          resolve,
+        );
+      });
+      rl.close();
+      if (!answer.trim()) break;
+      updated = await orchestrator.runTaskTurn(
+        taskId,
+        confirmable && /^y(es)?$/i.test(answer.trim()) ? { itemId: item.id, optionId: 'confirm' } : answer,
+      );
+    }
+
     if (updated) {
       for (const item of updated.stream) {
+        if (item.verdict) console.log(item.verdict.recommendation);
         if (item.kind === 'agent' && item.content) {
           console.log(`\n[${item.roleTitle ?? '系统'} · ${item.modelName ?? ''}]\n${item.content}`);
         }

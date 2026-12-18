@@ -47,6 +47,12 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
         (c) => `- [${c.met ? 'x' : ' '}] ${c.text}`,
       ),
       '',
+      ...(task.delivery?.candidates.flatMap(c => [
+        '## 候选 '+c.id+(c.id===task.delivery?.selected ? '（已选用）' : ''),
+        ...c.checks.map(r=>[r.text,r.met?'通过':r.status==='failed'?'失败':'未验证',r.evidence?.join('、'),r.reason].join(' ')),
+        ...c.blockers,
+        ...c.evidence.map(e=>[e.id,e.label,e.log,e.screenshot].filter(Boolean).join('\n')),
+      ]) ?? []),
       '## 执行记录',
       `估算费用 ${formatCost(estimate)}。${costCoverage(estimate)}`,
       ...task.ledger.map(
@@ -138,6 +144,9 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     />
                     <span className="text-[12px] text-[var(--text-primary)]">
                       {ac.text}
+                      {ac.status && <span className="block text-[11px] text-[var(--text-secondary)]">
+                        {ac.met ? '通过' : ac.status==='failed' ? '失败' : '未验证'} {ac.evidence?.join('、')} {ac.reason}
+                      </span>}
                     </span>
                   </li>
                 ))}
@@ -413,6 +422,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
+                        disabled={task.workflowVersion===2 && rp.slotId==='torso'}
                         onClick={() => toggleRoleIsolatedView(task.id, rp.roleId)}
                         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
                           rp.isolatedReviewView
@@ -429,7 +439,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                       </button>
                       <InfoTooltip
                         label="盲审说明"
-                        content="开启盲审后，审查模型只看需求验收要求、代码改动本身和自身审查记忆，不看前面模型的自述，减少顺着错的结论。"
+                        content="新流程先按确认的需求、改动和证据独立判断，再单独复查旧缺陷。"
                         align="right"
                       />
                     </div>

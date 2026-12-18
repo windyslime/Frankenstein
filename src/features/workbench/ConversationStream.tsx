@@ -19,6 +19,7 @@ import {
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
+import { DeliveryDetails } from './DeliveryDetails';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { ACTION_SKILL_SHORT_LABELS } from '../../data/modelCharacters';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
@@ -353,6 +354,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'interview' && item.interview) {
               const iv = item.interview;
+              const stale = item.id.startsWith('align-') && (task.alignment?.itemId !== item.id ||
+                task.alignment.confirmed || task.alignment.workspace !== task.workspacePath || task.state !== '问清需求');
               return (
                 <div
                   key={item.id}
@@ -368,7 +371,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           key={opt.id}
                           type="button"
                           onClick={() => answerInterview(task.id, item.id, opt.id)}
-                          className="interview-option"
+                          disabled={stale || task.running}
+                          className="interview-option disabled:opacity-50"
                           aria-pressed={selected}
                         >
                           <span>{opt.label}</span>
@@ -377,7 +381,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                       );
                     })}
                   </div>
-                  {!iv.answeredOptionId && (
+                  {!stale && !iv.answeredOptionId && (
                     <div className="mt-2 flex gap-2">
                       <input
                         type="text"
@@ -627,6 +631,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                   className="stream-entry text-xs"
                 >
                   {renderItemHeader(item)}
+                  {v.delivery && <DeliveryDetails delivery={v.delivery} />}
                   <MarkdownContent content={v.recommendation} className="mb-2.5 text-[12.5px]" />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
@@ -634,7 +639,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                       <span
                         className="rounded px-2 py-0.5 font-medium"
                         style={
-                          v.exitCode === 0
+                          (v.delivery ? v.delivery.candidates.some(c=>c.id===v.delivery?.selected && c.passed) : v.exitCode === 0)
                             ? {
                                 backgroundColor: 'var(--tone-ok-bg)',
                                 color: 'var(--tone-ok-text)',
@@ -645,7 +650,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                               }
                         }
                       >
-                        退出码 {v.exitCode}（{v.passedCases}/{v.totalCases} 通过）
+                        {v.exitCode === -1 ? '无命令记录' : '退出码 '+v.exitCode}（{v.passedCases}/{v.totalCases} 通过）
                       </span>
                       <span className="text-[var(--text-secondary)]">
                         审查：{v.reviewFindings.blockers} 个必改 /{' '}
@@ -653,7 +658,9 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                       </span>
                     </div>
 
-                    {v.merged ? (
+                    {v.delivery ? (
+                      <span>{v.delivery.selected ? '已保留选中版本' : '未写入'}</span>
+                    ) : v.merged ? (
                       <span
                         className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium"
                         style={{

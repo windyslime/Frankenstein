@@ -135,7 +135,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
     // Allow local dev origins cleanly
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader('access-control-allow-headers', 'content-type');
+    res.setHeader('access-control-allow-headers', 'content-type, x-frankenstein-workflow');
     if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -143,6 +143,18 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
     }
 
     try {
+      const shot = pathname.match(/^\/api\/evidence\/([a-f0-9-]{36})\/([a-f0-9-]{36}\.png)$/);
+      if (method === 'GET' && shot) {
+        const root = path.join(db.dataDir,'evidence');
+        const file = path.join(root,shot[1],shot[2]);
+        if (!fs.existsSync(file) || path.relative(fs.realpathSync(root),fs.realpathSync(file)) !== path.join(shot[1],shot[2])) {
+          sendJson(res,404,{error:'截图不可用'});
+          return;
+        }
+        res.writeHead(200,{'content-type':'image/png','cache-control':'private, no-store','x-content-type-options':'nosniff'});
+        res.end(fs.readFileSync(file));
+        return;
+      }
       if (method === 'GET' && pathname === '/api/health') {
         const settings = db.getSettings();
         sendJson(res, 200, {
@@ -485,6 +497,8 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         const ws = inspectWorkspace(body.task.workspacePath || settings.workspacePath);
         const saved: TaskRecord = {
           ...body.task,
+          workflowVersion: 2,
+          alignment: undefined, delivery: undefined,
           workspacePath: ws.path,
           workspaceLabel: ws.label,
           branchOrCollection: ws.branch,
@@ -556,7 +570,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         }
         let confirm!: (error?: string) => void;
         const admission = new Promise<string | undefined>(resolve => { confirm = resolve; });
-        const run = orchestrator.runTaskTurn(taskId, content, { coordinatorModelId, confirm });
+        const run = orchestrator.runTaskTurn(taskId, content, { coordinatorModelId, confirm, upgrade: req.headers['x-frankenstein-workflow'] === '2' });
         const error = await Promise.race([
           admission,
           run.then(task => task?.state === '已停止' ? '确认发送前任务已停止' : '主控未确认发送，请检查会话'),

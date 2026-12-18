@@ -341,6 +341,7 @@ export function executeWorkspaceCommand(
   vault: SecretVault,
   timeoutMs = 20000,
   signal?: AbortSignal,
+  isolate = false,
 ): Promise<CommandExecutionResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -348,9 +349,20 @@ export function executeWorkspaceCommand(
     const shell = isWin ? 'cmd.exe' : '/bin/zsh';
     const args = isWin ? ['/c', command] : ['-lc', command];
 
-    const child = spawn(shell, args, {
+    // The validation tree is disposable. Do not let package scripts write to
+    // the original working directory, dependencies or another candidate.
+    if (isolate && (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec'))) {
+      resolve({command, exitCode:126, durationMs:0, lines:['无法隔离验证命令，已跳过。']});
+      return;
+    }
+    const profile = isolate ? [
+      '(version 1)(allow default)(deny file-write*)(deny network*)',
+      '(allow file-write* (literal "/dev/null") (subpath ' + JSON.stringify(fs.realpathSync(cwd)) + '))',
+    ].join('') : '';
+    const child = spawn(isolate ? '/usr/bin/sandbox-exec' : shell,
+      isolate ? ['-p',profile,shell,'-c',command] : args, {
       cwd,
-      env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
+      env: { ...(isolate ? { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd } : process.env), CI: '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });

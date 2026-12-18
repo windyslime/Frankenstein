@@ -255,7 +255,49 @@ export interface PatchCardPayload {
   summary: string;
 }
 
+export type DeliveryMode = 'fast' | 'standard' | 'cooperate' | 'compete';
+
+export interface Evidence {
+  id: string;
+  kind: 'diff' | 'command' | 'browser' | 'document';
+  label: string;
+  log: string;
+  ok: boolean;
+  screenshot?: string;
+  exitCode?: number;
+  durationMs?: number;
+}
+
+export interface AcceptanceCheck {
+  id: string;
+  text: string;
+  met: boolean;
+  status?: 'passed' | 'failed' | 'unverified';
+  evidence?: string[];
+  reason?: string;
+}
+
+export interface CandidateReport {
+  id: string;
+  wave: number;
+  passed: boolean;
+  checks: AcceptanceCheck[];
+  blockers: string[];
+  evidence: Evidence[];
+  score: number;
+}
+
+export interface Delivery {
+  mode: DeliveryMode;
+  tier: PermissionTierId;
+  maxWaves: number;
+  candidates: CandidateReport[];
+  selected?: string;
+  stop?: string;
+}
+
 export interface VerdictCardPayload {
+  delivery?: Delivery;
   reviewFindings: { blockers: number; suggestions: number };
   verificationCommand: string;
   exitCode: number;
@@ -391,7 +433,7 @@ export interface LedgerEvent {
 export interface TaskBrief {
   goal: string;
   scope: string;
-  acceptanceCriteria: { id: string; text: string; met: boolean }[];
+  acceptanceCriteria: AcceptanceCheck[];
   confirmedDecisions: { id: string; text: string; source: string; time: string }[];
   openQuestions: string[];
 }
@@ -424,6 +466,9 @@ export interface TaskRecord {
   turnCount: number;
   spentCny: number;
   budgetCny: number;
+  workflowVersion?: 2;
+  alignment?: { request: string; itemId: string; confirmed: boolean; workspace: string };
+  delivery?: Delivery;
   coordinatorModelId: string;
   pendingCoordinatorModelId: string | null;
   slotAssignments?: Partial<Record<AnatomicalSlotId, TaskSlotAssignment>>;

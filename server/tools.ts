@@ -51,6 +51,8 @@ export interface ToolExecutionContext {
   allowHostRepoEdits: boolean;
   touchedFiles: Set<string>;
   independentFilesOnly?: boolean;
+  isolateCommand?: boolean;
+  publicationRoot?: string;
   beforeWrite?: (target: string) => void;
   requestPermission: (input: PermissionPromptInput) => Promise<boolean>;
   onCommandResult?: (result: CommandExecutionResult) => void;
@@ -802,8 +804,8 @@ export async function executeAgentTool(
         ctx.taskApprovedResources,
       );
       const hostProtected = isHostRepoProtectedOverwrite(
-        absRoot,
-        absTarget,
+        ctx.publicationRoot ?? absRoot,
+        path.resolve(ctx.publicationRoot ?? absRoot, relInput),
         ctx.allowHostRepoEdits,
       );
       if (
@@ -887,8 +889,8 @@ export async function executeAgentTool(
         ctx.taskApprovedResources,
       );
       const hostProtected = isHostRepoProtectedOverwrite(
-        absRoot,
-        absTarget,
+        ctx.publicationRoot ?? absRoot,
+        path.resolve(ctx.publicationRoot ?? absRoot, relInput),
         ctx.allowHostRepoEdits,
       );
       if (
@@ -1012,7 +1014,7 @@ export async function executeAgentTool(
         }
       }
 
-      const cmdRes = await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal);
+      const cmdRes = await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
       ctx.onCommandResult?.(cmdRes);
       const outputSummary = cmdRes.lines.slice(0, 60).join('\n');
       return {

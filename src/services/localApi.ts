@@ -216,7 +216,7 @@ export async function apiSendTaskMessage(
   try {
     const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/messages`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-frankenstein-workflow': '2' },
       body: JSON.stringify({ ...selection, ...(typeof message === 'string' ? { content: message } : { decision: message }) }),
     });
     const data = await res.json();

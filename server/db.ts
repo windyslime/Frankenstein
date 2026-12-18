@@ -165,6 +165,18 @@ export class FrankensteinDatabase {
       .run(key, JSON.stringify(value), now);
   }
 
+  deliveryMemory(workspace: string, entry?: Record<'user'|'project'|'model'|'experience', string>) {
+    const key = 'delivery:' + path.resolve(workspace);
+    const memory = this.getKv<Record<string,string[]>>(key) ?? {};
+    if (entry) {
+      for (const [category, text] of Object.entries(entry)) {
+        memory[category] = [...(memory[category] ?? []), text.slice(0,500)].slice(-6);
+      }
+      this.setKv(key,memory);
+    }
+    return memory;
+  }
+
   public saveTaskAndRigSlots(
     task: TaskRecord,
     slots: Record<AnatomicalSlotId, RigSlotAssignment>,

@@ -112,7 +112,9 @@ async function check() {
       stream: [], roleProfiles: [], diffFiles: [], ledger: [],
       terminalOutput: { command: '', exitCode: 0, durationMs: 0, lines: [] },
     };
-    await post('/tasks', { task });
+    // This non-interactive connectivity probe exercises exactly three model
+    // calls. Use the same direct task entry as other headless diagnostics.
+    db.saveTask(task);
     const content = `仅验证终端输出。主控直接安排主执行运行 \`${command}\`，报告输出与退出码，由审查核对。不要读写文件、创建角色、联网或运行其他命令。无需额外规划或测试命令。各角色简短回复。`;
     const { task: done } = await post('/tasks/' + taskId + '/messages', { content, wait: true }) as { task: TaskRecord };
     const agents = done.stream.filter(item => item.kind === 'agent');
