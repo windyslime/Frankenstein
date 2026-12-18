@@ -9,3 +9,9 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+
+# Local SWE-bench Pro datasets, runtime and private traces
+.swe-pro/
+
+# Local full-history Git backups
+/Frankenstein-*.bundle

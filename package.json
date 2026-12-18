@@ -8,6 +8,7 @@
     "dev:web": "vite --port 5173 --host 127.0.0.1",
     "dev": "concurrently -k -n server,web \"tsx server/main.ts\" \"vite --port 5173 --host 127.0.0.1\"",
     "desktop": "concurrently -k -n server,web,electron \"tsx server/main.ts\" \"vite --port 5173 --host 127.0.0.1\" \"node scripts/launch-electron.mjs\"",
+    "swe-pro": "tsx scripts/swe-pro/cli.ts",
     "cli": "tsx bin/frankenstein.ts",
     "build": "tsc -b && vite build",
     "preview": "vite preview",

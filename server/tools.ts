@@ -86,6 +86,7 @@ export const FRANKENSTEIN_HOST_ROOT = path.resolve(
 
 const WALK_IGNORED_DIRS = new Set([
   '.git',
+  '.swe-pro',
   'node_modules',
   'dist',
   '.next',
@@ -161,6 +162,14 @@ const WRITE_TOOLS: ToolDefinition[] = [
   },
 ];
 
+const allowLongCommands = process.env.FRANKENSTEIN_LONG_COMMANDS === '1';
+
+export function commandTimeout(requested: unknown, extended = allowLongCommands) {
+  const fallback = extended ? 180000 : 25000;
+  const max = extended ? 600000 : 60000;
+  return Math.max(1000, Math.min(max, Math.round(asNumber(requested, fallback))));
+}
+
 const EXEC_TOOLS: ToolDefinition[] = [
   {
     name: 'run_command',
@@ -169,7 +178,9 @@ const EXEC_TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         command: { type: 'string', description: '要执行的 Shell 命令' },
-        timeoutMs: { type: 'number', description: '超时毫秒数（1000-60000，默认 25000）' },
+        timeoutMs: { type: 'number', description: allowLongCommands
+          ? '超时毫秒数（1000-600000，默认 180000）。首次编译较慢时可指定较长时限。'
+          : '超时毫秒数（1000-60000，默认 25000）' },
       },
       required: ['command'],
     },
@@ -955,7 +966,8 @@ export async function executeAgentTool(
       }
 
       const occurrences = existing.split(target).length - 1;
-      const updated = existing.replace(target, replacement);
+      // A source snippet can contain literal replacement patterns like $& or $'.
+      const updated = existing.replace(target, () => replacement);
       ctx.beforeWrite?.(absTarget);
       fs.writeFileSync(absTarget, updated, 'utf8');
       const relNormalized = path.relative(absRoot, absTarget);
@@ -980,7 +992,7 @@ export async function executeAgentTool(
           outputForModel: '错误：run_command 必须提供非空的 command 字符串。',
         };
       }
-      const timeoutMs = Math.max(1000, Math.min(60000, Math.round(asNumber(args.timeoutMs, 25000))));
+      const timeoutMs = commandTimeout(args.timeoutMs);
       const policy = evaluateCommandPolicy(
         command,
         ctx.activeTier,

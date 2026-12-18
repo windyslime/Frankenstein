@@ -138,6 +138,25 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     return { instance, boot, close, requests };
   }
 
+  it('keeps visual scene constraints out of repository repair prompts', async () => {
+    const workspace = makeTempDir();
+    fs.writeFileSync(path.join(workspace, 'parser.py'), 'def parse(): pass');
+    const env = setupMockedServer(workspace, (_req, idx, res) => {
+      if (idx === 0) sendSseDelta(res, { content: JSON.stringify({
+        message: '修复', executionBrief: '修复解析', adjustmentRequested: false, continueTask: true, delegatePlanning: true, assignments: [],
+      }) });
+      else sendSseDelta(res, { content: '核对已有调用点。' });
+    });
+    const { taskId, requests } = await env.boot();
+    try {
+      await env.instance.orchestrator.runTaskTurn(taskId, '修复 parser.py 空输入错误，保持调用兼容。'.repeat(30));
+      expect(requests.length).toBeGreaterThanOrEqual(3);
+      const prompts = requests.slice(1).map(r => String(r.messages[0].content)).join('\n');
+      expect(prompts).toContain('主执行工程师');
+      expect(prompts).not.toMatch(/海鸥|水体剖面|码头|候船室/);
+    } finally { await env.close(); }
+  });
+
   it('pauses before the next tool, resumes the same turn and confirms stop only after exit', async () => {
     const workspace = makeTempDir();
     const target = path.join(workspace, 'after-pause.txt');

@@ -335,6 +335,18 @@ export interface CommandExecutionResult {
   lines: string[];
 }
 
+export function commandShell(platform = process.platform, exists: (file: string) => boolean = fs.existsSync) {
+  if (platform === 'win32') return 'cmd.exe';
+  if (exists('/bin/zsh')) return '/bin/zsh';
+  return exists('/bin/bash') ? '/bin/bash' : '/bin/sh';
+}
+
+export function commandShellArgs(command: string, platform = process.platform) {
+  if (platform === 'win32') return ['/c', command];
+  // Linux login profiles can discard the image's Go, Node or virtualenv PATH.
+  return [platform === 'linux' ? '-c' : '-lc', command];
+}
+
 export function executeWorkspaceCommand(
   command: string,
   cwd: string,
@@ -345,9 +357,8 @@ export function executeWorkspaceCommand(
 ): Promise<CommandExecutionResult> {
   return new Promise((resolve) => {
     const started = Date.now();
-    const isWin = process.platform === 'win32';
-    const shell = isWin ? 'cmd.exe' : '/bin/zsh';
-    const args = isWin ? ['/c', command] : ['-lc', command];
+    const shell = commandShell();
+    const args = commandShellArgs(command);
 
     // The validation tree is disposable. Do not let package scripts write to
     // the original working directory, dependencies or another candidate.

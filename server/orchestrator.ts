@@ -3775,6 +3775,9 @@ export class FrankensteinOrchestrator {
       const hasHundredRubricTurn = /总分\s*100\s*分|评分标准|Fable/i.test(
         `${foundationalSpec}\n${content}`,
       );
+      const sceneTask = /(?:three\.js|webgl|3d\s*(?:场景|动画)|微缩场景|小渔港|海港模型)/i.test(
+        foundationalSpec + '\n' + content,
+      );
       const hasExplicitChest = Boolean(
         currentSlots.chest?.modelId || task.slotAssignments?.chest?.modelId,
       );
@@ -3829,8 +3832,9 @@ export class FrankensteinOrchestrator {
           planner,
           {
             itemId: planItemId,
-            systemPrompt:
-              '你是多模型协作工作台的架构与空间规划师（规划）。请基于任务需求与工作区现状，输出一份紧凑、严格可执行的技术蓝图，供下游执行角色逐条遵守：\n' +
+            systemPrompt: !sceneTask
+              ? '你是多模型协作工作台的技术规划师（规划）。将原始需求转化为可检验的接口契约，覆盖正常、边界和异常行为。指出需要在仓库中核实的调用方、兼容性风险和最小验证步骤。不要假设未查看的文件内容或建议无关改造。保持简短。'
+              : '你是多模型协作工作台的架构与空间规划师（规划）。请基于任务需求与工作区现状，输出一份紧凑、严格可执行的技术蓝图，供下游执行角色逐条遵守：\n' +
               '1. 文件拆分与导出契约：列出全部目标模块（index.html、src/*.js 等）及每个模块的导出函数名；明确要求 main.js 必须 100% 调用每一个导入的构建/更新/描边函数，严禁只 import 不调用。\n' +
               '2. 若涉及 3D / WebGL / Three.js / Canvas 微缩场景，必须给出**精确无碰撞空间坐标表**：\n' +
               '   - 明确底座总边长（如 24×24，X/Z ∈ [-12, 12]）与高度基准（码头面 Y=0，水面 Y=-0.45，海床 Y=-3.2）。\n' +
@@ -4388,7 +4392,9 @@ export class FrankensteinOrchestrator {
       activeChanges = changes;
 
       const execSystemPrompt =
-        task.mode === 'frankenstein'
+        task.mode === 'frankenstein' && !sceneTask
+          ? '你是弗兰肯斯坦多模型协作工作台的主执行工程师。直接使用工具完成修改。先搜索相关定义、调用方和已有测试，阅读上下文并核对复现条件。以原始需求为准，遵循仓库约定，保留无关行为和用户已有修改。优先做有针对性的增量编辑。核查完整差异，运行相关测试和边界用例，失败时先定位根因再修复。说明实际执行的检查和未验证部分。'
+          : task.mode === 'frankenstein'
           ? '你是弗兰肯斯坦多模型协作工作台的主执行工程师，拥有真实的工作区文件读写、终端命令、无头 WebGL 浏览器检查（inspect_webpage）、角色记忆（remember_note/recall_memories）与向主控申请专家助手（request_role_spawn）工具。\n' +
             '核心执行准则：\n' +
             '1. 直接动手、增量落盘（极其重要）：绝不要在单步思考（reasoning）里一次性把十几个文件的全部代码细节推演完再动手！每步内部思考请严格控制在 250 字以内，想清楚当前 1-2 个文件就立刻调用 write_file 落盘（例如先写 index.html 与基础常量/材质，再分步逐个写各场景模块），稳步写完全部模块。\n' +
@@ -4859,7 +4865,9 @@ export class FrankensteinOrchestrator {
             secondaryHandoff,
             `本轮改动文件：${turnDiffs.map((f) => `${f.path} (+${f.additions}/-${f.deletions})`).join(', ') || '无'}`,
             verifyHints,
-            '请实际运行检查并给出客观验证结论；若发现控制台报错、404、空白画布、缺失关键接口或测试失败，请在结尾注明 [VERIFY_FAIL] 并列出具体报错。',
+            hasHtmlEntry
+              ? '请实际运行检查并给出客观验证结论；若发现控制台报错、404、空白画布、缺失关键接口或测试失败，请在结尾注明 [VERIFY_FAIL] 并列出具体报错。'
+              : '对照原始需求独立验证改动。先检查仓库已有测试，实际运行最相关的测试和边界用例。区分环境限制和功能缺陷，失败时给出 [VERIFY_FAIL]、复现命令、实际与预期结果。\n' + foundationalSpec,
           ]
             .filter(Boolean)
             .join('\n\n');
@@ -5742,7 +5750,9 @@ export class FrankensteinOrchestrator {
           evalResult.verificationFailed
             ? `验证未通过（最新终端退出码 ${task.terminalOutput.exitCode}）：\n${task.terminalOutput.lines.slice(0, 25).join('\n')}`
             : '',
-          '请使用 read_file / edit_file / write_file 彻底修复上述全部功能与视觉阻塞问题（检查底座水体是否被实心块盖住、main.js 是否调用了全部建筑/描边/动效模块、地标坐标有无重叠、雾效是否过浓），并用 inspect_webpage 或 run_command 自检通过后再汇报。',
+          !sceneTask
+            ? '对照原始需求和真实失败证据，检查受影响的代码和调用方，修正已确认的缺陷并重新运行相关测试。保留已通过的行为。若验证环境不完整，使用本地可行的针对性检查，不要为环境问题修改业务逻辑。'
+            : '请使用 read_file / edit_file / write_file 彻底修复上述全部功能与视觉阻塞问题（检查底座水体是否被实心块盖住、main.js 是否调用了全部建筑/描边/动效模块、地标坐标有无重叠、雾效是否过浓），并用 inspect_webpage 或 run_command 自检通过后再汇报。',
         ]
           .filter(Boolean)
           .join('\n\n');

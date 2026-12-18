@@ -6,6 +6,7 @@ import type { DiffFileEvidence, WorkspaceInspection } from '../src/types/domain'
 
 const IGNORED_DIRS = new Set([
   '.git',
+  '.swe-pro',
   'node_modules',
   'dist',
   '.next',
@@ -288,10 +289,16 @@ export function computeSnapshotDiff(
 export class WorkspaceChanges {
   private readonly tracked = new Set<string>();
   private readonly initial: Map<string, string>;
+  private readonly cleanBase: string | null;
   private wave: Map<string, string>;
 
   constructor(private readonly root: string) {
     this.initial = this.wave = captureWorkspaceSnapshot(root);
+    // A shell command can edit a deep file without going through beforeWrite.
+    // Only reconstruct it from Git if HEAD really was the starting tree.
+    this.cleanBase = runGit(['rev-parse', '--show-prefix'], root)?.trim() === '' &&
+      runGit(['status', '--porcelain', '-uall'], root) === ''
+      ? runGit(['rev-parse', '--verify', 'HEAD'], root)?.trim() ?? null : null;
   }
 
   private include(snapshot: Map<string, string>, rel: string) {
@@ -326,6 +333,24 @@ export class WorkspaceChanges {
   };
 
   private snapshot() {
+    if (this.cleanBase) {
+      const status = runGit(['status', '--porcelain', '--no-renames', '-z', '-uall'], this.root);
+      for (const entry of (status ?? '').split('\0').filter(Boolean).slice(0, 64)) {
+        const rel = entry.slice(3);
+        if (this.tracked.has(rel) || rel.split('/').some(part => SNAPSHOT_IGNORED_DIRS.has(part))) continue;
+        this.tracked.add(rel);
+        if (!this.initial.has(rel) && !entry.startsWith('??')) {
+          const original = runGit(['show', this.cleanBase + ':' + rel], this.root);
+          if (original !== null) {
+            const text = Buffer.byteLength(original) > MAX_PREVIEW_BYTES || original.includes('\0')
+              ? `[省略大文件或二进制内容，SHA-256 ${createHash('sha256').update(original).digest('hex')}]`
+              : original;
+            this.initial.set(rel, text);
+            if (!this.wave.has(rel)) this.wave.set(rel, text);
+          }
+        }
+      }
+    }
     const current = captureWorkspaceSnapshot(this.root);
     for (const rel of this.tracked) this.include(current, rel);
     return current;
