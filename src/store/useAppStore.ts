@@ -6,6 +6,7 @@ import { persist } from 'zustand/middleware';
 import {
   ANATOMICAL_SLOTS,
   ASSEMBLY_PRESET_ID,
+  CUSTOM_PRESET_ID,
   buildAssignmentsFromPreset,
   createEmptyRig,
   availablePresets,
@@ -115,7 +116,15 @@ export interface AppState {
   policyRules: PolicyRuleItem[];
   benchmarks: BenchmarkRow[];
   modelScores: ModelSkillSummary[];
-  resetModelScores: (modelId?: string) => Promise<void>;
+  syncError: string | null;
+  clearSyncError: () => void;
+  permissionRequests: Record<string, { pending: boolean; error?: string } | undefined>;
+  mergeRequests: Record<string, { pending: boolean; error?: string } | undefined>;
+  memoryErrors: Record<string, string | undefined>;
+  scoreResetState: { pending: boolean; error?: string };
+  testingProviders: Record<string, boolean | undefined>;
+  syncingProviders: Record<string, boolean | undefined>;
+  resetModelScores: (modelId?: string) => Promise<{ ok: boolean; error?: string }>;
 
   setActiveNav: (nav: NavSection) => void;
   setMode: (mode: WorkMode) => void;
@@ -132,7 +141,7 @@ export interface AppState {
 
   setSelectedCandidateModelId: (modelId: string | null) => void;
   setSelectedSlotId: (slotId: AnatomicalSlotId | null) => void;
-  assignModelToSlot: (slotId: AnatomicalSlotId, modelId: string) => void;
+  assignModelToSlot: (slotId: AnatomicalSlotId, modelId: string) => boolean;
   assignBackupModel: (slotId: AnatomicalSlotId, backupModelId: string | null) => void;
   toggleSlotLock: (slotId: AnatomicalSlotId) => void;
   swapSlots: (fromSlot: AnatomicalSlotId, toSlot: AnatomicalSlotId) => void;
@@ -144,13 +153,14 @@ export interface AppState {
   testProviderConnection: (providerId: string) => Promise<void>;
   syncProviderModels: (providerId: string) => Promise<{ ok: boolean; detail: string }>;
   addModel: (input: NewModelInput) => ModelConfig;
+  deleteModel: (modelId: string) => void;
   updateModelPrices: (modelId: string, prices: ModelPrices) => void;
   updateModelEffectiveContext: (modelId: string, effectiveContextTokens: number) => void;
   toggleModelCapability: (
     modelId: string,
     cap: 'toolCalls' | 'reasoning' | 'promptCache' | 'vision',
   ) => void;
-  clearRoleMemory: (taskId: string, roleKey?: string) => Promise<boolean>;
+  clearRoleMemory: (taskId: string, roleKey?: string) => Promise<{ ok: boolean; error?: string }>;
 
   setActiveTaskId: (taskId: string) => void;
   editTaskHistory: (taskId: string, edit: TaskHistoryEdit) => Promise<string | undefined>;
@@ -161,7 +171,6 @@ export interface AppState {
   selectNextCoordinatorModel: (taskId: string, modelId: string) => void;
   sendUserMessage: (taskId: string, content?: string | TaskDecision) => Promise<void>;
   changingRun: Record<string, boolean | undefined>;
-  permissionRequests: Record<string, { pending:boolean; error?:string } | undefined>;
   summaryRequests: Record<string, { pending: boolean; error?: string } | undefined>;
   summarizeTask: (taskId: string) => Promise<void>;
   answerInterview: (taskId: string, itemId: string, optionId: string, customAnswer?: string) => void;
@@ -171,8 +180,8 @@ export interface AppState {
     itemId: string,
     decision: 'approved' | 'rejected',
     scope: 'once' | 'task' | 'whitelist',
-  ) => void;
-  mergeVerdictPatch: (taskId: string, itemId: string) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  mergeVerdictPatch: (taskId: string, itemId: string) => Promise<{ ok: boolean; error?: string }>;
   toggleRoleContextField: (
     taskId: string,
     roleId: string,
@@ -202,12 +211,88 @@ export function findActiveTask(tasks: TaskRecord[], id: string, mode: WorkMode) 
   return tasks.find(t => t.id === id && selectable(t)) ?? tasks.find(selectable);
 }
 
+const VALID_PERMISSION_TIERS = new Set<PermissionTierId>(['review', 'sandbox', 'auto', 'turbo']);
+
+function sanitizePermissionTier(tier: unknown): PermissionTierId {
+  return typeof tier === 'string' && VALID_PERMISSION_TIERS.has(tier as PermissionTierId)
+    ? (tier as PermissionTierId)
+    : 'sandbox';
+}
+
+function nextLedgerSeq(ledger: TaskRecord['ledger']): number {
+  return ledger.reduce((max, event) => (event.seq > max ? event.seq : max), 0) + 1;
+}
+
+function hasAnyRigAssignment(slots: Record<AnatomicalSlotId, RigSlotAssignment>): boolean {
+  return ANATOMICAL_SLOTS.some(({ id }) => Boolean(slots[id].modelId || slots[id].backupModelId));
+}
+
+function slotsMatchPreset(
+  slots: Record<AnatomicalSlotId, RigSlotAssignment>,
+  preset: ReturnType<typeof availablePresets>[number],
+): boolean {
+  return ANATOMICAL_SLOTS.every(({ id }) => {
+    const actual = slots[id];
+    const expected = preset.assignments[id];
+    return actual.modelId === expected.modelId &&
+      actual.backupModelId === expected.backupModelId &&
+      actual.locked === expected.locked;
+  });
+}
+
+function pruneCatalogReferences(
+  state: AppState,
+  remainingModels: ModelConfig[],
+): Pick<AppState, 'rigSlots' | 'selectedCandidateModelId' | 'activePresetId' | 'nextCoordinators'> {
+  const validIds = new Set(remainingModels.map((m) => m.id));
+  const nextSlots = { ...state.rigSlots };
+  let slotsChanged = false;
+  for (const { id } of ANATOMICAL_SLOTS) {
+    const slot = nextSlots[id];
+    const modelRemoved = Boolean(slot.modelId && !validIds.has(slot.modelId));
+    const backupRemoved = Boolean(slot.backupModelId && !validIds.has(slot.backupModelId));
+    if (modelRemoved) {
+      nextSlots[id] = {
+        ...slot,
+        modelId: null,
+        locked: false,
+        backupModelId: null,
+        runtimeStatus: 'idle',
+        liveTokPerSec: 0,
+        liveLatencyMs: 0,
+        usedContextTokens: 0,
+      };
+      slotsChanged = true;
+    } else if (backupRemoved) {
+      nextSlots[id] = { ...slot, backupModelId: null };
+      slotsChanged = true;
+    }
+  }
+  const nextCoordinators: Record<string, string | undefined> = {};
+  for (const [taskId, modelId] of Object.entries(state.nextCoordinators)) {
+    if (modelId && validIds.has(modelId)) nextCoordinators[taskId] = modelId;
+  }
+  return {
+    rigSlots: nextSlots,
+    selectedCandidateModelId:
+      state.selectedCandidateModelId && validIds.has(state.selectedCandidateModelId)
+        ? state.selectedCandidateModelId
+        : null,
+    activePresetId: slotsChanged
+      ? (hasAnyRigAssignment(nextSlots) ? CUSTOM_PRESET_ID : ASSEMBLY_PRESET_ID)
+      : state.activePresetId,
+    nextCoordinators,
+  };
+}
+
 function selectTask(state: AppState, mode: WorkMode, active: TaskRecord | undefined, fallbackPath: string) {
   const activeTaskId = active?.id ?? '';
+  const switchedTask = activeTaskId !== state.activeTaskId;
   return {
     mode,
     activeTaskId,
     activeWorkspacePath: active?.workspacePath || fallbackPath,
+    ...(switchedTask ? { selectedDiffFileIdx: 0 } : {}),
     lastTaskByMode: state.lastTaskByMode[mode] === activeTaskId
       ? state.lastTaskByMode : { ...state.lastTaskByMode, [mode]: activeTaskId },
   };
@@ -216,13 +301,17 @@ function selectTask(state: AppState, mode: WorkMode, active: TaskRecord | undefi
 function selectMode(state: AppState, mode: WorkMode, task?: TaskRecord) {
   if (mode === state.mode) return task ? selectTask(state, mode, task, state.activeWorkspacePath) : state;
   const active = task ?? findActiveTask(state.tasks, state.lastTaskByMode[mode] ?? '', mode);
-  const preset = state.activePresetId === ASSEMBLY_PRESET_ID
-    ? undefined
-    : availablePresets(availableModels(state)).find(item => item.mode === mode);
+  const presets = availablePresets(availableModels(state));
+  const currentPreset = state.activePresetId !== ASSEMBLY_PRESET_ID && state.activePresetId !== CUSTOM_PRESET_ID
+    ? presets.find((item) => item.id === state.activePresetId)
+    : undefined;
+  const shouldSwitchPreset = Boolean(currentPreset && slotsMatchPreset(state.rigSlots, currentPreset));
+  const nextPreset = shouldSwitchPreset ? presets.find((item) => item.mode === mode) : undefined;
   return {
     ...selectTask(state, mode, active, state.defaultWorkspacePath),
-    activePresetId: preset?.id ?? state.activePresetId,
-    rigSlots: preset ? buildAssignmentsFromPreset(preset) : state.rigSlots,
+    ...(nextPreset
+      ? { activePresetId: nextPreset.id, rigSlots: buildAssignmentsFromPreset(nextPreset) }
+      : {}),
   };
 }
 
@@ -241,20 +330,59 @@ function applyTaskUpdate(state: AppState, updated: TaskRecord) {
 }
 
 let activeEventSource: EventSource | null = null;
+let hydrateSeq = 0;
+let workspaceSwitchSeq = 0;
+let remoteMutationDepth = 0;
+let needsReconnectSync = false;
+let customProviderSeq = 0;
+const testSeqByProvider = new Map<string, number>();
+const syncSeqByProvider = new Map<string, number>();
+
+function withRemoteMutation<T>(fn: () => T): T {
+  remoteMutationDepth += 1;
+  try {
+    return fn();
+  } finally {
+    remoteMutationDepth -= 1;
+  }
+}
 
 // Only local edits own catalog writes. Bootstrap, SSE and provider checks already
 // reflect server state and must never replay another window's stale catalog.
 let catalogWrites = Promise.resolve<string | undefined>(undefined);
-function editCatalog(update: (state: AppState) => Partial<Pick<AppState, 'providers' | 'models' | 'rigSlots'>>) {
+function queueStateSync(payload: Record<string, unknown>, options?: { keepalive?: boolean }) {
+  catalogWrites = catalogWrites.then(async () => {
+    const error = await syncStateToBackend(payload, options);
+    useAppStore.setState({ syncError: error ?? null });
+    return error;
+  });
+  return catalogWrites;
+}
+
+function editCatalog(update: (state: AppState) => Partial<AppState>) {
   const state = useAppStore.getState();
   const patch = update(state);
-  useAppStore.setState(patch);
   if (state.backendConnected) {
-    const { models, ...rest } = patch;
+    withRemoteMutation(() => useAppStore.setState(patch));
+  } else {
+    useAppStore.setState(patch);
+  }
+  if (state.backendConnected) {
+    const { models, providers, rigSlots, activePresetId } = patch;
     const previous = new Set(state.models);
-    const modelEdits = models?.filter(model => !previous.has(model));
-    const payload = state.supportsModelEdits ? { ...rest, modelEdits } : patch;
-    catalogWrites = catalogWrites.then(() => syncStateToBackend(payload));
+    const modelEdits = models?.filter((model) => !previous.has(model));
+    const removedModelIds = models
+      ? state.models.filter((m) => !models.some((next) => next.id === m.id)).map((m) => m.id)
+      : undefined;
+    const basePayload: Record<string, unknown> = {
+      ...(providers !== undefined ? { providers } : {}),
+      ...(rigSlots !== undefined ? { rigSlots } : {}),
+      ...(activePresetId !== undefined ? { activePresetId } : {}),
+    };
+    const payload = state.supportsModelEdits && (!removedModelIds || removedModelIds.length === 0)
+      ? { ...basePayload, ...(modelEdits ? { modelEdits } : {}) }
+      : { ...basePayload, ...(models !== undefined ? { models } : {}) };
+    void queueStateSync(payload);
   }
 }
 
@@ -302,7 +430,6 @@ export const useAppStore = create<AppState>()(
       taskControls: {},
       summaryRequests: {},
       changingRun: {},
-      permissionRequests: {},
       drafts: {},
       nextCoordinators: {},
       sends: {},
@@ -317,6 +444,14 @@ export const useAppStore = create<AppState>()(
       policyRules: INITIAL_POLICY_RULES,
       benchmarks: [],
       modelScores: [],
+      syncError: null,
+      clearSyncError: () => set({ syncError: null }),
+      permissionRequests: {},
+      mergeRequests: {},
+      memoryErrors: {},
+      scoreResetState: { pending: false },
+      testingProviders: {},
+      syncingProviders: {},
 
       setActiveNav: (nav) => {
         const { activeNav, onboardingCompleted } = get();
@@ -333,8 +468,9 @@ export const useAppStore = create<AppState>()(
       completeOnboarding: () => set({ onboardingCompleted: true }),
 
       hydrateFromBackend: async () => {
+        const seq = ++hydrateSeq;
         const data = await fetchBootstrap();
-        if (!data) return;
+        if (!data || seq !== hydrateSeq) return;
         // Older running daemons may still send starter data until restarted.
         const catalog = cleanCatalog(data);
         // Older sessions used the daemon default. Resolve it before another
@@ -346,22 +482,26 @@ export const useAppStore = create<AppState>()(
         const { mode: localMode, lastTaskByMode } = get();
         const mode = lastTaskByMode[localMode] === undefined ? data.settings.mode : localMode;
         const active = findActiveTask(tasks, lastTaskByMode[mode] ?? data.settings.activeTaskId, mode);
+        const safeTier = sanitizePermissionTier(data.settings.activePermissionTier);
 
-        set((state) => ({
-          backendConnected: true,
-          supportsModelEdits: Boolean(data.supportsModelEdits),
-          workBuddyModelIds: data.workBuddyModelIds,
-          defaultWorkspacePath: data.settings.workspacePath,
-          ...selectTask(state, mode, active, data.settings.workspacePath),
-          activePermissionTier: data.settings.activePermissionTier,
-          activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
-          ...catalog,
-          policyRules: data.policyRules,
-          benchmarks: cleanBenchmarks(data.benchmarks),
-          modelScores: Array.isArray(data.modelScores) ? data.modelScores : [],
-          tasks,
-        }));
+        withRemoteMutation(() => {
+          set((state) => ({
+            backendConnected: true,
+            supportsModelEdits: Boolean(data.supportsModelEdits),
+            workBuddyModelIds: data.workBuddyModelIds,
+            defaultWorkspacePath: data.settings.workspacePath,
+            ...selectTask(state, mode, active, data.settings.workspacePath),
+            activePermissionTier: safeTier,
+            activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
+            ...catalog,
+            policyRules: Array.isArray(data.policyRules) ? data.policyRules : INITIAL_POLICY_RULES,
+            benchmarks: cleanBenchmarks(data.benchmarks),
+            modelScores: Array.isArray(data.modelScores) ? data.modelScores : [],
+            tasks,
+          }));
+        });
 
+        needsReconnectSync = false;
         if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
           activeEventSource?.close();
           const es = new EventSource('/api/events');
@@ -399,22 +539,42 @@ export const useAppStore = create<AppState>()(
               if (typeof e.taskId === 'string' && Number.isSafeInteger(e.seq)) refresh(e.taskId, e.seq);
             } catch { /* Ignore malformed notifications. */ }
           });
+          es.onopen = () => {
+            if (activeEventSource !== es) return;
+            const shouldResync = needsReconnectSync;
+            needsReconnectSync = false;
+            if (shouldResync) {
+              void get().hydrateFromBackend();
+            } else {
+              withRemoteMutation(() => set({ backendConnected: true }));
+            }
+          };
+
+          es.onerror = () => {
+            if (activeEventSource !== es) return;
+            needsReconnectSync = true;
+            withRemoteMutation(() => set({ backendConnected: false }));
+          };
 
           es.addEventListener('task_updated', (ev) => {
             try {
               const updated = cleanTask(JSON.parse((ev as MessageEvent).data) as TaskRecord);
               if (!updated) return;
-              set((state) => {
-                const previous = state.tasks.find(t => t.id === updated.id);
-                if (isStaleTask(previous, updated)) return state;
-                if (!updated.workspacePath) updated.workspacePath = previous?.workspacePath || data.settings.workspacePath;
-                const control = state.taskControls[updated.id];
-                const confirmed = control && (!updated.running || updated.turnCount !== previous?.turnCount ||
-                  (control.action !== 'abort' && updated.paused === (control.action === 'pause')));
-                return {
-                  ...(confirmed ? { taskControls: { ...state.taskControls, [updated.id]: undefined } } : {}),
-                  ...applyTaskUpdate(state, updated),
-                };
+              withRemoteMutation(() => {
+                set((state) => {
+                  const previous = state.tasks.find(t => t.id === updated.id);
+                  if (isStaleTask(previous, updated)) return state;
+                  if (!updated.workspacePath) {
+                    updated.workspacePath = previous?.workspacePath || state.defaultWorkspacePath;
+                  }
+                  const control = state.taskControls[updated.id];
+                  const confirmed = control && (!updated.running || updated.turnCount !== previous?.turnCount ||
+                    (control.action !== 'abort' && updated.paused === (control.action === 'pause')));
+                  return {
+                    ...(confirmed ? { taskControls: { ...state.taskControls, [updated.id]: undefined } } : {}),
+                    ...applyTaskUpdate(state, updated),
+                  };
+                });
               });
             } catch {
               // Ignore malformed SSE event
@@ -426,7 +586,7 @@ export const useAppStore = create<AppState>()(
               const nextRig = JSON.parse(
                 (ev as MessageEvent).data,
               ) as Record<AnatomicalSlotId, RigSlotAssignment>;
-              set({ rigSlots: cleanSlots(nextRig) });
+              withRemoteMutation(() => set({ rigSlots: cleanSlots(nextRig) }));
             } catch {
               // Ignore
             }
@@ -435,7 +595,7 @@ export const useAppStore = create<AppState>()(
           es.addEventListener('models_updated', (ev) => {
             try {
               const models = JSON.parse((ev as MessageEvent).data) as ModelConfig[];
-              if (Array.isArray(models)) set({ models: cleanModels(models) });
+              if (Array.isArray(models)) withRemoteMutation(() => set({ models: cleanModels(models) }));
             } catch {
               // Ignore malformed SSE events.
             }
@@ -444,11 +604,13 @@ export const useAppStore = create<AppState>()(
           es.addEventListener('provider_updated', (ev) => {
             try {
               const updated = JSON.parse((ev as MessageEvent).data) as ProviderConfig;
-              set((state) => ({
-                providers: state.providers.map((p) =>
-                  p.id === updated.id ? updated : p,
-                ),
-              }));
+              withRemoteMutation(() => {
+                set((state) => ({
+                  providers: state.providers.map((p) =>
+                    p.id === updated.id ? updated : p,
+                  ),
+                }));
+              });
             } catch {
               // Ignore
             }
@@ -459,7 +621,9 @@ export const useAppStore = create<AppState>()(
               const nextRules = JSON.parse(
                 (ev as MessageEvent).data,
               ) as PolicyRuleItem[];
-              set({ policyRules: nextRules });
+              if (Array.isArray(nextRules)) {
+                withRemoteMutation(() => set({ policyRules: nextRules }));
+              }
             } catch {
               // Ignore
             }
@@ -470,7 +634,7 @@ export const useAppStore = create<AppState>()(
               const nextScores = JSON.parse(
                 (ev as MessageEvent).data,
               ) as ModelSkillSummary[];
-              if (Array.isArray(nextScores)) set({ modelScores: nextScores });
+              if (Array.isArray(nextScores)) withRemoteMutation(() => set({ modelScores: nextScores }));
             } catch {
               // Ignore
             }
@@ -479,54 +643,84 @@ export const useAppStore = create<AppState>()(
       },
 
       switchWorkspacePath: async (targetPath) => {
-        const activeTaskId = get().activeTaskId;
+        const current = get();
+        const activeTaskId = current.activeTaskId;
+        const activeTask = current.tasks.find((t) => t.id === activeTaskId);
+        if (activeTask?.running) {
+          return { ok: false, error: '当前任务正在运行中，请等待结束或停止后再切换工作区。' };
+        }
+        const seq = ++workspaceSwitchSeq;
         const res = await apiInspectWorkspace(targetPath, activeTaskId);
         if (!res.ok || !res.workspace) {
           return { ok: false, error: res.error || '目录不可用' };
         }
+        if (seq !== workspaceSwitchSeq) {
+          return { ok: false, error: '已发起新的目录切换请求' };
+        }
         const ws = res.workspace;
         if (res.task?.id === activeTaskId) get().acceptServerTask(res.task);
-        else set((state) => ({
-          activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
-          tasks: state.tasks.map((t) =>
-            t.id === activeTaskId
-              ? {
-                  ...t,
-                  workspacePath: ws.path,
-                  workspaceLabel: ws.label,
-                  branchOrCollection: ws.branch,
-                  worktreeCount: ws.worktreeCount,
-                  diffFiles: ws.diffFiles,
-                }
-              : t,
-          ),
-        }));
+        else set((state) => {
+          const target = state.tasks.find((t) => t.id === activeTaskId);
+          if (target?.running) return state;
+          const isCurrent = state.activeTaskId === activeTaskId;
+          return {
+            activeWorkspacePath: isCurrent ? ws.path : state.activeWorkspacePath,
+            ...(isCurrent ? { selectedDiffFileIdx: 0 } : {}),
+            tasks: state.tasks.map((t) =>
+              t.id === activeTaskId
+                ? {
+                    ...t,
+                    workspacePath: ws.path,
+                    workspaceLabel: ws.label,
+                    branchOrCollection: ws.branch,
+                    worktreeCount: ws.worktreeCount,
+                    diffFiles: ws.diffFiles,
+                  }
+                : t,
+            ),
+          };
+        });
         return { ok: true };
       },
 
       createAndSwitchWorkspace: async (path) => {
-        const activeTaskId = get().activeTaskId;
+        const current = get();
+        const activeTaskId = current.activeTaskId;
+        const activeTask = current.tasks.find((t) => t.id === activeTaskId);
+        if (activeTask?.running) {
+          return { ok: false, error: '当前任务正在运行中，请等待结束或停止后再切换工作区。' };
+        }
+        const seq = ++workspaceSwitchSeq;
         const res = await apiCreateWorkspace({ path, taskId: activeTaskId });
         if (!res.ok || !res.workspace) {
           return { ok: false, error: res.error || '无法创建该目录' };
         }
+        if (seq !== workspaceSwitchSeq) {
+          return { ok: false, error: '已发起新的目录切换请求' };
+        }
         const ws = res.workspace;
         if (res.task?.id === activeTaskId) get().acceptServerTask(res.task);
-        else set((state) => ({
-          activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
-          tasks: state.tasks.map((t) =>
-            t.id === activeTaskId
-              ? {
-                  ...t,
-                  workspacePath: ws.path,
-                  workspaceLabel: ws.label,
-                  branchOrCollection: ws.branch,
-                  worktreeCount: ws.worktreeCount,
-                  diffFiles: ws.diffFiles,
-                }
-              : t,
-          ),
-        }));
+        else set((state) => {
+          const target = state.tasks.find((t) => t.id === activeTaskId);
+          if (target?.running) return state;
+          const isCurrent = state.activeTaskId === activeTaskId;
+          return {
+            activeWorkspacePath: isCurrent ? ws.path : state.activeWorkspacePath,
+            ...(isCurrent ? { selectedDiffFileIdx: 0 } : {}),
+            tasks: state.tasks.map((t) =>
+              t.id === activeTaskId
+                ? {
+                    ...t,
+                    workspacePath: ws.path,
+                    workspaceLabel: ws.label,
+                    branchOrCollection: ws.branch,
+                    worktreeCount: ws.worktreeCount,
+                    diffFiles: ws.diffFiles,
+                  }
+                : t,
+            ),
+          };
+        });
         return { ok: true, path: ws.path };
       },
 
@@ -590,24 +784,28 @@ export const useAppStore = create<AppState>()(
 
       setSelectedSlotId: (slotId) => set({ selectedSlotId: slotId }),
 
-      assignModelToSlot: (slotId, modelId) =>
+      assignModelToSlot: (slotId, modelId) => {
+        let assigned = false;
         set((state) => {
           const model = availableModels(state).find(m => m.id === modelId);
           if (!model) return state;
+          assigned = true;
           const prevSlot = state.rigSlots[slotId];
           const nextRigSlots = {
             ...state.rigSlots,
             [slotId]: {
               ...prevSlot,
               modelId,
+              backupModelId: prevSlot.backupModelId === modelId ? null : prevSlot.backupModelId,
               locked: slotId === 'right_arm' || prevSlot.locked,
-              runtimeStatus: 'standby',
+              runtimeStatus: 'standby' as const,
               liveTokPerSec: 0,
               liveLatencyMs: 0,
               usedContextTokens: prevSlot.modelId === modelId ? prevSlot.usedContextTokens : 0,
             },
           };
           return {
+            activePresetId: CUSTOM_PRESET_ID,
             rigSlots: nextRigSlots,
             selectedCandidateModelId: null,
             selectedSlotId: slotId,
@@ -615,21 +813,29 @@ export const useAppStore = create<AppState>()(
               nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: modelId },
             } : {}),
           };
-        }),
+        });
+        return assigned;
+      },
 
       assignBackupModel: (slotId, backupModelId) =>
-        set((state) => ({
-          rigSlots: {
-            ...state.rigSlots,
-            [slotId]: {
-              ...state.rigSlots[slotId],
-              backupModelId,
+        set((state) => {
+          const slot = state.rigSlots[slotId];
+          if (backupModelId && backupModelId === slot.modelId) return state;
+          return {
+            activePresetId: CUSTOM_PRESET_ID,
+            rigSlots: {
+              ...state.rigSlots,
+              [slotId]: {
+                ...slot,
+                backupModelId,
+              },
             },
-          },
-        })),
+          };
+        }),
 
       toggleSlotLock: (slotId) =>
         set((state) => ({
+          activePresetId: CUSTOM_PRESET_ID,
           rigSlots: {
             ...state.rigSlots,
             [slotId]: {
@@ -644,52 +850,74 @@ export const useAppStore = create<AppState>()(
           if (fromSlot === toSlot) return state;
           const from = state.rigSlots[fromSlot];
           const to = state.rigSlots[toSlot];
-          return {
-            rigSlots: {
-              ...state.rigSlots,
-              [fromSlot]: {
-                ...from,
-                modelId: to.modelId,
-                locked: Boolean(to.modelId) && (fromSlot === 'right_arm' || from.locked),
-                backupModelId: to.backupModelId,
-                liveTokPerSec: to.liveTokPerSec,
-                liveLatencyMs: to.liveLatencyMs,
-              },
-              [toSlot]: {
-                ...to,
-                modelId: from.modelId,
-                locked: Boolean(from.modelId) && (toSlot === 'right_arm' || to.locked),
-                backupModelId: from.backupModelId,
-                liveTokPerSec: from.liveTokPerSec,
-                liveLatencyMs: from.liveLatencyMs,
-              },
+          const nextSlots = {
+            ...state.rigSlots,
+            [fromSlot]: {
+              ...from,
+              modelId: to.modelId,
+              locked: Boolean(to.modelId) && (fromSlot === 'right_arm' || from.locked),
+              backupModelId: to.backupModelId === to.modelId ? null : to.backupModelId,
+              runtimeStatus: to.modelId ? to.runtimeStatus : ('idle' as const),
+              liveTokPerSec: to.modelId ? to.liveTokPerSec : 0,
+              liveLatencyMs: to.modelId ? to.liveLatencyMs : 0,
+              usedContextTokens: to.modelId ? to.usedContextTokens : 0,
             },
+            [toSlot]: {
+              ...to,
+              modelId: from.modelId,
+              locked: Boolean(from.modelId) && (toSlot === 'right_arm' || to.locked),
+              backupModelId: from.backupModelId === from.modelId ? null : from.backupModelId,
+              runtimeStatus: from.modelId ? from.runtimeStatus : ('idle' as const),
+              liveTokPerSec: from.modelId ? from.liveTokPerSec : 0,
+              liveLatencyMs: from.modelId ? from.liveLatencyMs : 0,
+              usedContextTokens: from.modelId ? from.usedContextTokens : 0,
+            },
+          };
+          const headChanged = fromSlot === 'head' || toSlot === 'head';
+          const nextHeadId = nextSlots.head.modelId ?? undefined;
+          return {
+            activePresetId: hasAnyRigAssignment(nextSlots) ? CUSTOM_PRESET_ID : ASSEMBLY_PRESET_ID,
+            rigSlots: nextSlots,
             selectedSlotId: toSlot,
+            ...(headChanged && state.activeTaskId ? {
+              nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: nextHeadId },
+            } : {}),
           };
         }),
 
       clearSlot: (slotId) =>
-        set((state) => ({
-          rigSlots: {
+        set((state) => {
+          const nextSlots = {
             ...state.rigSlots,
             [slotId]: {
               ...state.rigSlots[slotId],
               modelId: null,
               locked: false,
               backupModelId: null,
-              runtimeStatus: 'idle',
+              runtimeStatus: 'idle' as const,
               liveTokPerSec: 0,
               liveLatencyMs: 0,
+              usedContextTokens: 0,
             },
-          },
-        })),
+          };
+          return {
+            activePresetId: hasAnyRigAssignment(nextSlots) ? CUSTOM_PRESET_ID : ASSEMBLY_PRESET_ID,
+            rigSlots: nextSlots,
+            ...(slotId === 'head' && state.activeTaskId ? {
+              nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: undefined },
+            } : {}),
+          };
+        }),
 
-      clearAllSlots: () => set({
+      clearAllSlots: () => set((state) => ({
         activePresetId: ASSEMBLY_PRESET_ID,
         rigSlots: createEmptyRig(),
         selectedCandidateModelId: null,
         selectedSlotId: 'head',
-      }),
+        ...(state.activeTaskId ? {
+          nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: undefined },
+        } : {}),
+      })),
 
       applyRigPreset: (presetId) => {
         if (presetId === ASSEMBLY_PRESET_ID) {
@@ -698,15 +926,21 @@ export const useAppStore = create<AppState>()(
         }
         const preset = availablePresets(availableModels(get())).find((item) => item.id === presetId);
         if (!preset) return;
-        set(state => ({
-          ...selectMode(state, preset.mode),
-          activePresetId: preset.id,
-          rigSlots: buildAssignmentsFromPreset(preset),
-        }));
+        set(state => {
+          const nextSlots = buildAssignmentsFromPreset(preset);
+          return {
+            ...selectMode(state, preset.mode),
+            activePresetId: preset.id,
+            rigSlots: nextSlots,
+            ...(state.activeTaskId ? {
+              nextCoordinators: { ...state.nextCoordinators, [state.activeTaskId]: nextSlots.head.modelId ?? undefined },
+            } : {}),
+          };
+        });
       },
 
       addProvider: (input) => {
-        const id = `custom-${Date.now()}`;
+        const id = `custom-${Date.now()}${String(++customProviderSeq).padStart(2, '0')}`;
         const created: ProviderConfig = {
           id,
           name: input.name,
@@ -716,7 +950,7 @@ export const useAppStore = create<AppState>()(
           accentColor: input.accentColor,
           status: 'untested',
           cacheProfile: {
-            verifiedDate: '2026-12-11',
+            verifiedDate: '未验证',
             sessionContinuity: '客户端历史重建',
             responseIdTtl: '未知',
             cacheType: 'stateless',
@@ -732,57 +966,93 @@ export const useAppStore = create<AppState>()(
       deleteProvider: (providerId) =>
         editCatalog((state) => {
           const remainingModels = state.models.filter((m) => m.providerId !== providerId);
-          const validIds = new Set(remainingModels.map((m) => m.id));
-          const nextSlots = { ...state.rigSlots };
-          for (const slot of ANATOMICAL_SLOTS) {
-            if (nextSlots[slot.id].modelId && !validIds.has(nextSlots[slot.id].modelId!)) {
-              nextSlots[slot.id] = { ...nextSlots[slot.id], modelId: null, runtimeStatus: 'idle' };
-            }
-          }
+          const nextFeedback = { ...state.providerTestFeedback };
+          delete nextFeedback[providerId];
           return {
             providers: state.providers.filter((p) => p.id !== providerId),
             models: remainingModels,
-            rigSlots: nextSlots,
+            providerTestFeedback: nextFeedback,
+            ...pruneCatalogReferences(state, remainingModels),
           };
         }),
 
       testProviderConnection: async (providerId) => {
         const online = get().backendConnected;
+        const seq = (testSeqByProvider.get(providerId) ?? 0) + 1;
+        testSeqByProvider.set(providerId, seq);
+        set((state) => ({
+          testingProviders: { ...state.testingProviders, [providerId]: true },
+        }));
         if (online) await catalogWrites;
         const res = online ? await apiTestProvider(providerId) : null;
+        if (testSeqByProvider.get(providerId) !== seq) return;
         const feedback = res?.result ?? {
           ok: false,
           detail: online ? '连接检测请求失败，请检查本地引擎。' : '本地引擎未连接，无法测试连接。',
         };
-        set((state) => ({
-          providers: state.providers.map((p) => p.id === providerId
-            ? res?.provider ?? { ...p, status: 'untested' as const, lastLatencyMs: undefined }
-            : p),
-          providerTestFeedback: {
-            ...state.providerTestFeedback,
-            [providerId]: { ok: feedback.ok, detail: feedback.detail },
-          },
-        }));
+        set((state) => {
+          const exists = state.providers.some((p) => p.id === providerId);
+          const nextTesting = { ...state.testingProviders };
+          delete nextTesting[providerId];
+          if (!exists) return { testingProviders: nextTesting };
+          return {
+            testingProviders: nextTesting,
+            providers: state.providers.map((p) => p.id === providerId
+              ? res?.provider ?? { ...p, status: 'untested' as const, lastLatencyMs: undefined }
+              : p),
+            providerTestFeedback: {
+              ...state.providerTestFeedback,
+              [providerId]: { ok: feedback.ok, detail: feedback.detail },
+            },
+          };
+        });
       },
 
       syncProviderModels: async (providerId) => {
         const online = get().backendConnected;
+        const seq = (syncSeqByProvider.get(providerId) ?? 0) + 1;
+        syncSeqByProvider.set(providerId, seq);
+        set((state) => ({
+          syncingProviders: { ...state.syncingProviders, [providerId]: true },
+        }));
         if (online) await catalogWrites;
         const before = new Set(get().models);
+        const beforeIds = new Set(get().models.map((m) => m.id));
         const res = online ? await apiSyncProviderModels(providerId) : null;
+        if (syncSeqByProvider.get(providerId) !== seq) {
+          return { ok: false, detail: '已被更新的同步请求替代' };
+        }
         const ok = Boolean(res?.ok && res.models);
         const detail = res?.detail || (ok ? '同步完成' : online
           ? '同步请求失败，请检查本地引擎。'
           : '本地引擎未连接，无法同步远端模型目录');
         set((state) => {
+          const nextSyncing = { ...state.syncingProviders };
+          delete nextSyncing[providerId];
+          const providerIds = new Set(state.providers.map((p) => p.id));
+          if (!providerIds.has(providerId)) return { syncingProviders: nextSyncing };
           const feedback = { ...state.providerTestFeedback, [providerId]: { ok, detail } };
-          if (!ok || !res?.models) return { providerTestFeedback: feedback };
-          // SSE updates and local edits can arrive before this HTTP response.
-          const merged = new Map(cleanModels(res.models).map(model => [model.id, model]));
-          for (const model of state.models) {
-            if (!before.has(model)) merged.set(model.id, model);
+          if (!ok || !res?.models) return { syncingProviders: nextSyncing, providerTestFeedback: feedback };
+          // SSE updates and local edits/deletions can arrive before this HTTP response.
+          const currentIds = new Set(state.models.map((m) => m.id));
+          const merged = new Map<string, ModelConfig>();
+          for (const model of cleanModels(res.models)) {
+            if (!providerIds.has(model.providerId)) continue;
+            if (beforeIds.has(model.id) && !currentIds.has(model.id)) continue;
+            merged.set(model.id, model);
           }
-          return { models: [...merged.values()], providerTestFeedback: feedback };
+          for (const model of state.models) {
+            if (!before.has(model) && providerIds.has(model.providerId)) {
+              merged.set(model.id, model);
+            }
+          }
+          const nextModels = [...merged.values()];
+          return {
+            syncingProviders: nextSyncing,
+            models: nextModels,
+            providerTestFeedback: feedback,
+            ...pruneCatalogReferences(state, nextModels),
+          };
         });
         return { ok, detail };
       },
@@ -820,6 +1090,15 @@ export const useAppStore = create<AppState>()(
         return created;
       },
 
+      deleteModel: (modelId) =>
+        editCatalog((state) => {
+          const remainingModels = state.models.filter((m) => m.id !== modelId);
+          return {
+            models: remainingModels,
+            ...pruneCatalogReferences(state, remainingModels),
+          };
+        }),
+
       updateModelPrices: (modelId, prices) =>
         editCatalog(state => ({
           models: state.models.map(m => m.id === modelId ? { ...m, ...prices, priceSource: 'manual' } : m),
@@ -827,9 +1106,13 @@ export const useAppStore = create<AppState>()(
 
       updateModelEffectiveContext: (modelId, effectiveContextTokens) =>
         editCatalog((state) => ({
-          models: state.models.map((m) =>
-            m.id === modelId ? { ...m, effectiveContextTokens } : m,
-          ),
+          models: state.models.map((m) => {
+            if (m.id !== modelId) return m;
+            if (!Number.isFinite(effectiveContextTokens) || effectiveContextTokens <= 0) return m;
+            const minCtx = Math.min(8000, m.maxContextTokens);
+            const clamped = Math.round(Math.max(minCtx, Math.min(m.maxContextTokens, effectiveContextTokens)));
+            return { ...m, effectiveContextTokens: clamped };
+          }),
         })),
 
       toggleModelCapability: (modelId, cap) =>
@@ -849,21 +1132,48 @@ export const useAppStore = create<AppState>()(
 
       clearRoleMemory: async (taskId, roleKey) => {
         if (get().backendConnected) {
-          const updated = await apiClearTaskMemories(taskId, roleKey);
-          if (!updated || updated.id !== taskId) return false;
-          get().acceptServerTask(updated);
-          return true;
+          const target = get().tasks.find((t) => t.id === taskId);
+          const result = await apiClearTaskMemories(taskId, roleKey);
+          const current = get().tasks.find(t => t.id === taskId);
+          if (!current || current.workspacePath !== target?.workspacePath ||
+              ('task' in result && isStaleTask(current, result.task))) return { ok: false };
+          if ('error' in result) {
+            set((state) => ({
+              memoryErrors: { ...state.memoryErrors, [taskId]: result.error },
+            }));
+            return { ok: false, error: result.error };
+          }
+          set((state) => {
+            const nextErrors = { ...state.memoryErrors };
+            delete nextErrors[taskId];
+            return {
+              memoryErrors: nextErrors,
+              tasks: state.tasks.map((t) =>
+                t.id !== taskId
+                  ? t
+                  : t === target
+                    ? result.task
+                    : { ...t, roleMemories: result.task.roleMemories },
+              ),
+            };
+          });
+          return { ok: true };
         }
-        set((state) => ({
-          tasks: state.tasks.map((t) => {
-            if (t.id !== taskId) return t;
-            if (!roleKey) return { ...t, roleMemories: {} };
-            const nextMem = { ...(t.roleMemories ?? {}) };
-            delete nextMem[roleKey];
-            return { ...t, roleMemories: nextMem };
-          }),
-        }));
-        return true;
+        set((state) => {
+          const nextErrors = { ...state.memoryErrors };
+          delete nextErrors[taskId];
+          return {
+            memoryErrors: nextErrors,
+            tasks: state.tasks.map((t) => {
+              if (t.id !== taskId) return t;
+              if (!roleKey) return { ...t, roleMemories: {} };
+              const nextMem = { ...(t.roleMemories ?? {}) };
+              delete nextMem[roleKey];
+              return { ...t, roleMemories: nextMem };
+            }),
+          };
+        });
+        return { ok: true };
       },
 
       setActiveTaskId: (taskId) => set(state => {
@@ -905,13 +1215,13 @@ export const useAppStore = create<AppState>()(
         const headModel = models.find(m => m.id === state.rigSlots.head.modelId) ?? models[0];
         const headModelId = headModel?.id ?? '';
         const execModel =
-          state.models.find((m) => m.id === state.rigSlots.right_arm.modelId) ??
+          models.find((m) => m.id === state.rigSlots.right_arm.modelId) ??
           headModel;
         const reviewModel =
-          state.models.find((m) => m.id === state.rigSlots.torso.modelId) ??
+          models.find((m) => m.id === state.rigSlots.torso.modelId) ??
           headModel;
         const verifyModel =
-          state.models.find((m) => m.id === state.rigSlots.legs.modelId) ??
+          models.find((m) => m.id === state.rigSlots.legs.modelId) ??
           execModel;
         const id = retry?.id ?? `task-${crypto.randomUUID()}`;
         const wsLabel = wsPath
@@ -1067,7 +1377,7 @@ export const useAppStore = create<AppState>()(
                   ledger: [
                     ...t.ledger,
                     {
-                      seq: t.ledger.length + 1,
+                      seq: nextLedgerSeq(t.ledger),
                       time: nowTimeStr(),
                       actor: '用户/调度器',
                       model: '-',
@@ -1103,17 +1413,19 @@ export const useAppStore = create<AppState>()(
         const key = draftKey(task);
         const draft = content === undefined ? snap.drafts[key] : undefined;
         const trimmed = typeof content === 'object' ? content : (content ?? draft?.text ?? '').trim();
+        if (typeof trimmed === "object" && "optionId" in trimmed && trimmed.optionId === "custom" && !trimmed.customAnswer?.trim()) return;
         if (!trimmed || !snap.backendConnected || snap.sends[taskId]?.pending || snap.changingRun[taskId]) return;
         const coordinatorModelId = coordinatorForTask(snap, task);
         if (!coordinatorModelId || !availableModels(snap).some(m => m.id === coordinatorModelId)) return;
         set({ sends: { ...snap.sends, [taskId]: { pending: true } } });
         await catalogWrites;
+        const latest = get();
         let configuration: string | undefined;
         const error = await syncStateToBackend({
-          mode: snap.mode,
-          activePermissionTier: snap.activePermissionTier,
-          rigSlots: snap.rigSlots,
-          policyRules: snap.policyRules,
+          mode: latest.mode,
+          activePermissionTier: latest.activePermissionTier,
+          rigSlots: latest.rigSlots,
+          policyRules: latest.policyRules,
         }, version => { configuration = version; }) || await apiSendTaskMessage(taskId, trimmed,
           { coordinatorModelId, turnCount: task.turnCount }, task.workspacePath, task.optionsVersion, configuration);
         set(state => {
@@ -1161,29 +1473,67 @@ export const useAppStore = create<AppState>()(
         const key = taskId + '/' + itemId;
         const task = state.tasks.find(t => t.id===taskId);
         if (state.permissionRequests[key]?.pending ||
-            task?.stream.find(i=>i.id===itemId)?.permission?.decision !== 'pending') return;
+            task?.stream.find(i=>i.id===itemId)?.permission?.decision !== 'pending') return { ok: false };
         const setRequest = (value?: { pending:boolean; error?:string }) => set(s=>({
           permissionRequests: { ...s.permissionRequests, [key]:value },
         }));
         if (!state.backendConnected) {
           setRequest({pending:false,error:'未连接本地引擎，恢复连接后请核对权限状态'});
-          return;
+          return { ok: false };
         }
         setRequest({pending:true});
-        const reply = await apiResolvePermission(taskId,itemId,decision,scope);
-        const updated = reply ?? await runtimeTask(taskId).catch(()=>undefined);
+        const reply = await apiResolvePermission(taskId,itemId,decision,decision === "rejected" ? "once" : scope);
+        const updated = ("task" in reply ? reply.task : undefined) ?? await runtimeTask(taskId).catch(()=>undefined);
         if (updated) get().acceptServerTask(updated);
         const latest = get().tasks.find(t=>t.id===taskId)?.stream.find(i=>i.id===itemId)?.permission;
         setRequest(latest?.decision==='pending'
-          ? {pending:false,error:'未确认权限决定，请核对当前状态后重试'}
+          ? {pending:false,error:'error' in reply ? '未确认权限决定，' + reply.error : '未确认权限决定，请核对当前状态后重试'}
           : undefined);
+        return { ok: latest?.decision === decision };
       },
 
-      mergeVerdictPatch: (taskId, itemId) => {
-        if (!get().backendConnected) return;
-        void apiMergePatch(taskId, itemId).then((updated) => {
-          if (updated?.id === taskId) get().acceptServerTask(updated);
+      mergeVerdictPatch: async (taskId, itemId) => {
+        const key = taskId + '/' + itemId;
+        const current = get();
+        if (!current.backendConnected) {
+          const error = '本地引擎未连接，无法写入改动。';
+          set((state) => ({
+            mergeRequests: { ...state.mergeRequests, [key]: { pending: false, error } },
+          }));
+          return { ok: false, error };
+        }
+        if (current.mergeRequests[key]?.pending) {
+          return { ok: false, error: '正在写入中，请稍候。' };
+        }
+        const target = current.tasks.find((t) => t.id === taskId);
+        set((state) => ({
+          mergeRequests: { ...state.mergeRequests, [key]: { pending: true } },
+        }));
+        const result = await apiMergePatch(taskId, itemId);
+        if ('error' in result) {
+          set((state) => ({
+            mergeRequests: { ...state.mergeRequests, [key]: { pending: false, error: result.error } },
+          }));
+          return { ok: false, error: result.error };
+        }
+        const mergedItem = result.task.stream.find((item) => item.id === itemId);
+        set((state) => {
+          const nextRequests = { ...state.mergeRequests };
+          delete nextRequests[key];
+          return {
+            mergeRequests: nextRequests,
+            tasks: state.tasks.map((t) => {
+              if (t.id !== taskId || t.workspacePath !== target?.workspacePath || isStaleTask(t, result.task)) return t;
+              if (t === target) return result.task;
+              if (!mergedItem) return t;
+              return {
+                ...t,
+                stream: t.stream.map((item) => (item.id === itemId ? mergedItem : item)),
+              };
+            }),
+          };
         });
+        return { ok: true };
       },
 
       toggleRoleContextField: (taskId, roleId, field) =>
@@ -1208,7 +1558,7 @@ export const useAppStore = create<AppState>()(
               ledger: [
                 ...t.ledger,
                 {
-                  seq: t.ledger.length + 1,
+                  seq: nextLedgerSeq(t.ledger),
                   time: nowTimeStr(),
                   actor: '用户',
                   model: target?.modelName ?? '-',
@@ -1273,13 +1623,20 @@ export const useAppStore = create<AppState>()(
 
       resetModelScores: async (modelId) => {
         if (get().backendConnected) {
-          const updated = await apiResetModelScores(modelId);
-          if (updated) {
-            set({ modelScores: updated });
-            return;
+          if (get().scoreResetState.pending) {
+            return { ok: false, error: '正在重置评分，请稍候。' };
           }
+          set({ scoreResetState: { pending: true } });
+          const result = await apiResetModelScores(modelId);
+          if ('error' in result) {
+            set({ scoreResetState: { pending: false, error: result.error } });
+            return { ok: false, error: result.error };
+          }
+          set({ modelScores: result.modelScores, scoreResetState: { pending: false } });
+          return { ok: true };
         }
         set((state) => ({
+          scoreResetState: { pending: false },
           modelScores: state.modelScores.map((summary) => {
             if (modelId && summary.modelId !== modelId) return summary;
             const clearedSkills = Object.fromEntries(
@@ -1297,6 +1654,7 @@ export const useAppStore = create<AppState>()(
             };
           }),
         }));
+        return { ok: true };
       },
     }),
     {
@@ -1314,6 +1672,7 @@ export const useAppStore = create<AppState>()(
         return {
           ...saved,
           ...catalog,
+          activePermissionTier: sanitizePermissionTier(saved.activePermissionTier),
           activePresetId: ASSEMBLY_PRESET_ID,
           tasks,
           activeTaskId: findActiveTask(tasks, saved.activeTaskId ?? '', saved.mode)?.id ?? '',
@@ -1328,33 +1687,93 @@ export const useAppStore = create<AppState>()(
 
 // Persist configuration mutations back to local SQLite daemon when connected
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
-import.meta.hot?.dispose(() => {
-  activeEventSource?.close();
-  if (syncTimer) clearTimeout(syncTimer);
-});
+
+function buildSyncPayload(s: AppState): Record<string, unknown> {
+  return {
+    mode: s.mode,
+    activePermissionTier: s.activePermissionTier,
+    activePresetId: s.activePresetId,
+    activeTaskId: s.activeTaskId,
+    rigSlots: s.rigSlots,
+    policyRules: s.policyRules,
+  };
+}
+
+function flushPendingSync(keepalive = false) {
+  if (!syncTimer) return;
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  const s = useAppStore.getState();
+  if (!s.backendConnected) return;
+  void queueStateSync(buildSyncPayload(s), { keepalive });
+}
+
+if (typeof window !== 'undefined') {
+  const onBeforeUnload = () => {
+    flushPendingSync(true);
+    activeEventSource?.close();
+    activeEventSource = null;
+  };
+  const onOnline = () => {
+    if (!useAppStore.getState().backendConnected) {
+      void useAppStore.getState().hydrateFromBackend();
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('online', onOnline);
+  import.meta.hot?.dispose(() => {
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    window.removeEventListener('online', onOnline);
+    activeEventSource?.close();
+    activeEventSource = null;
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+  });
+} else {
+  import.meta.hot?.dispose(() => {
+    activeEventSource?.close();
+    activeEventSource = null;
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+  });
+}
 
 useAppStore.subscribe((state, prev) => {
-  if (!state.backendConnected) return;
-  const changed =
-    state.mode !== prev.mode ||
+  if (!state.backendConnected) {
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+    return;
+  }
+  if (remoteMutationDepth > 0 || !prev.backendConnected) return;
+  const securityChanged =
     state.activePermissionTier !== prev.activePermissionTier ||
-    state.activePresetId !== prev.activePresetId ||
-    state.rigSlots !== prev.rigSlots ||
     state.policyRules !== prev.policyRules;
+  const changed =
+    securityChanged ||
+    state.mode !== prev.mode ||
+    state.activePresetId !== prev.activePresetId ||
+    state.rigSlots !== prev.rigSlots;
   if (!changed) return;
 
-  if (syncTimer) clearTimeout(syncTimer);
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  if (securityChanged) {
+    void queueStateSync(buildSyncPayload(state));
+    return;
+  }
   syncTimer = setTimeout(() => {
+    syncTimer = null;
     const s = useAppStore.getState();
     if (!s.backendConnected) return;
-    void syncStateToBackend({
-      mode: s.mode,
-      activePermissionTier: s.activePermissionTier,
-      activePresetId: s.activePresetId,
-      activeTaskId: s.activeTaskId,
-      rigSlots: s.rigSlots,
-      policyRules: s.policyRules,
-    });
+    void queueStateSync(buildSyncPayload(s));
   }, 250);
 });
 

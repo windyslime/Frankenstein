@@ -30,10 +30,14 @@ export function cleanModels(models: ModelConfig[]) {
 }
 
 export function cleanSlots(slots: ReturnType<typeof createEmptyRig>) {
-  const result = { ...slots };
   const empty = createEmptyRig();
+  const result = { ...empty, ...slots };
   for (const { id } of ANATOMICAL_SLOTS) {
     const slot = slots[id];
+    if (!slot) {
+      result[id] = empty[id];
+      continue;
+    }
     const backup = slot.backupModelId;
     const backupModelId = backup && starterModels.has(backup) ? null : backup;
     if (slot.modelId && starterModels.has(slot.modelId)) {

@@ -74,66 +74,92 @@ function disposeModel(model: THREE.Object3D) {
   });
 }
 
+const GLB_CACHE_MAX = 4;
+const glbCache = new Map<string, ArrayBuffer>();
+
+function getCachedGlb(url: string): ArrayBuffer | undefined {
+  const hit = glbCache.get(url);
+  if (!hit) return undefined;
+  glbCache.delete(url);
+  glbCache.set(url, hit);
+  return hit.slice(0);
+}
+
+function setCachedGlb(url: string, buffer: ArrayBuffer) {
+  if (glbCache.has(url)) glbCache.delete(url);
+  while (glbCache.size >= GLB_CACHE_MAX) {
+    const oldestKey = glbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    glbCache.delete(oldestKey);
+  }
+  glbCache.set(url, buffer.slice(0));
+}
+
 /** The supplied characters share a +X front, but have different scales and origins. */
 function prepareLayer(model: THREE.Group, id: ModelCharacterId, direction: number): CharacterLayer {
+  const root = new THREE.Group();
   const facing = new THREE.Group();
   facing.rotation.y = -Math.PI / 2;
   facing.add(model);
-  const importedExtras: THREE.Object3D[] = [];
-  const bones: BoneMotion[] = [];
-  model.traverse((object) => {
-    if (object instanceof THREE.Light || object instanceof THREE.Camera) importedExtras.push(object);
-    const mesh = object as THREE.Mesh;
-    if (mesh.isMesh) {
-      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-        if (material instanceof THREE.MeshStandardMaterial) {
-          // Some exports put the entire painted atlas in emission over a black
-          // base. Reuse the texture (including its UV channel) as lit albedo.
-          if (!material.map && material.color.getHex() === 0 && material.emissive.getHex() !== 0) {
-            material.map = material.emissiveMap;
-            material.color.copy(material.emissive);
-            material.emissiveMap = null;
-            material.emissive.set(0);
-            material.vertexColors = false;
+  root.add(facing);
+  try {
+    const importedExtras: THREE.Object3D[] = [];
+    const bones: BoneMotion[] = [];
+    model.traverse((object) => {
+      if (object instanceof THREE.Light || object instanceof THREE.Camera) importedExtras.push(object);
+      const mesh = object as THREE.Mesh;
+      if (mesh.isMesh) {
+        for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+          if (material instanceof THREE.MeshStandardMaterial) {
+            // Some exports put the entire painted atlas in emission over a black
+            // base. Reuse the texture (including its UV channel) as lit albedo.
+            if (!material.map && material.color.getHex() === 0 && material.emissive.getHex() !== 0) {
+              material.map = material.emissiveMap;
+              material.color.copy(material.emissive);
+              material.emissiveMap = null;
+              material.emissive.set(0);
+              material.vertexColors = false;
+            }
+            material.roughness = .78;
+            material.metalness = 0;
           }
-          material.roughness = .78;
-          material.metalness = 0;
         }
       }
-    }
-    if (object instanceof THREE.Bone) {
-      const secondary = /Hair_|Skirt_|Ribbon|WhaleTail/i.test(object.name);
-      if (secondary) bones.push({
-        bone: object,
-        rest: object.quaternion.clone(),
-        amount: .012,
-        phase: bones.length * .48,
-      });
-    }
-  });
-  importedExtras.forEach((object) => object.removeFromParent());
-  facing.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(facing);
-  const center = bounds.getCenter(new THREE.Vector3());
-  const height = bounds.max.y - bounds.min.y;
-  if (!Number.isFinite(height) || height < .0001) throw new Error('角色模型没有有效尺寸');
-  const scale = 1.9 / height;
-  facing.scale.setScalar(scale);
-  const [x, z] = BODY_ORIGINS[id];
-  facing.position.set(-center.x * scale - x, -bounds.min.y * scale, -center.z * scale - z);
-  const root = new THREE.Group();
-  root.add(facing);
-  const rig = bindModelRig(root, model, id);
-  root.traverse((node) => {
-    if (node instanceof THREE.Mesh) node.castShadow = node.receiveShadow = true;
-  });
-  bindSilhouetteMaterials(root, id);
-  return {
-    root, bones, direction,
-    motion: new ModelMotion(rig, bindFingerCurl(root, rig, id)),
-    orb: new PalmOrb(root, rig),
-    entrance: 1,
-  };
+      if (object instanceof THREE.Bone) {
+        const secondary = /Hair_|Skirt_|Ribbon|WhaleTail/i.test(object.name);
+        if (secondary) bones.push({
+          bone: object,
+          rest: object.quaternion.clone(),
+          amount: .012,
+          phase: bones.length * .48,
+        });
+      }
+    });
+    importedExtras.forEach((object) => object.removeFromParent());
+    facing.updateMatrixWorld(true);
+    const bounds = new THREE.Box3().setFromObject(facing);
+    const center = bounds.getCenter(new THREE.Vector3());
+    const height = bounds.max.y - bounds.min.y;
+    if (!Number.isFinite(height) || height < .0001) throw new Error('角色模型没有有效尺寸');
+    const scale = 1.9 / height;
+    facing.scale.setScalar(scale);
+    const [x, z] = BODY_ORIGINS[id];
+    facing.position.set(-center.x * scale - x, -bounds.min.y * scale, -center.z * scale - z);
+    const rig = bindModelRig(root, model, id);
+    root.traverse((node) => {
+      if (node instanceof THREE.Mesh) node.castShadow = node.receiveShadow = true;
+    });
+    bindSilhouetteMaterials(root, id);
+    return {
+      root, bones, direction,
+      motion: new ModelMotion(rig, bindFingerCurl(root, rig, id)),
+      orb: new PalmOrb(root, rig),
+      entrance: 1,
+    };
+  } catch (error) {
+    disposeModel(root);
+    throw error;
+  }
 }
 
 export class ModelCharacterRenderer {
@@ -145,6 +171,7 @@ export class ModelCharacterRenderer {
   private readonly loader = new GLTFLoader();
   private readonly layers: CharacterLayer[] = [];
   private readonly observer: ResizeObserver;
+  private readonly intersectionObserver: IntersectionObserver | null = null;
   private readonly rotation = new THREE.Quaternion();
   private readonly axis = new THREE.Vector3(0, 0, 1);
   private loadController: AbortController | null = null;
@@ -159,8 +186,11 @@ export class ModelCharacterRenderer {
   private parallax = { x: 0, y: 0 };
   private reducedMotion = false;
   private direction = 1;
-  private width = 1;
-  private height = 1;
+  private width = 0;
+  private height = 0;
+  private dpr = 0;
+  private ready = false;
+  private inView = true;
   private elapsed = 0;
   private lastTime = 0;
   private frame: number | null = null;
@@ -197,6 +227,20 @@ export class ModelCharacterRenderer {
     this.scene.add(key, key.target, fill, rim);
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(canvas);
+    if (typeof IntersectionObserver !== 'undefined') {
+      this.intersectionObserver = new IntersectionObserver((entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        if (this.inView === visible) return;
+        this.inView = visible;
+        if (!visible && this.frame !== null) {
+          cancelAnimationFrame(this.frame);
+          this.frame = null;
+        } else if (visible) {
+          this.wake();
+        }
+      });
+      this.intersectionObserver.observe(canvas);
+    }
     canvas.addEventListener('webglcontextlost', this.onContextLost);
     canvas.addEventListener('webglcontextrestored', this.onContextRestored);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
@@ -238,8 +282,24 @@ export class ModelCharacterRenderer {
   setReducedMotion(reduced: boolean) {
     if (this.reducedMotion === reduced) return;
     this.reducedMotion = reduced;
-    this.shotId = null;
+    const active = this.layers.at(-1);
+    if (reduced && this.shotId) {
+      const shot: ShotDef = {
+        center: this.view.center, width: this.view.width, height: this.view.height,
+        yaw: this.view.yaw, pitch: this.view.pitch ?? 1, fov: this.view.fov ?? 28,
+      };
+      this.cameraRig.setShot(shot, { delay: 0, immediate: true });
+      this.anchorX = this.framingX();
+      this.roll = this.view.roll ?? 0;
+      active?.motion.play(this.shotId, true);
+    }
     this.wake();
+  }
+
+  private setReady(ready: boolean) {
+    if (this.ready === ready) return;
+    this.ready = ready;
+    this.onReady(ready);
   }
 
   async setCharacter(id: ModelCharacterId | null) {
@@ -248,7 +308,7 @@ export class ModelCharacterRenderer {
     this.loadController?.abort();
     if (!id) {
       this.clearLayers();
-      this.onReady(false);
+      this.setReady(false);
       this.wake();
       return;
     }
@@ -256,10 +316,17 @@ export class ModelCharacterRenderer {
     this.loadController = controller;
     let loadedModel: THREE.Group | null = null;
     try {
-      const response = await fetch(MODEL_CHARACTERS[id].url, { signal: controller.signal });
-      if (!response.ok) throw new Error(`角色模型加载失败 (${response.status})`);
-      const buffer = await response.arrayBuffer();
-      if (controller.signal.aborted) return;
+      const url = MODEL_CHARACTERS[id].url;
+      let buffer = getCachedGlb(url);
+      if (!buffer) {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) throw new Error(`角色模型加载失败 (${response.status})`);
+        const fetched = await response.arrayBuffer();
+        if (controller.signal.aborted || this.disposed) return;
+        setCachedGlb(url, fetched);
+        buffer = fetched;
+      }
+      if (controller.signal.aborted || this.disposed) return;
       const gltf = await this.loader.parseAsync(buffer, '');
       loadedModel = gltf.scene;
       // Parsing/decompressing textures can finish after another model has been requested.
@@ -267,7 +334,9 @@ export class ModelCharacterRenderer {
         disposeModel(loadedModel);
         return;
       }
-      const layer = prepareLayer(loadedModel, id, this.direction);
+      const modelToPrepare = loadedModel;
+      loadedModel = null;
+      const layer = prepareLayer(modelToPrepare, id, this.direction);
       // Keep the more visible figure when a second selection interrupts the arc.
       if (this.layers.length === 2) this.removeLayer(this.layers[this.silhouette.exchange < .5 ? 1 : 0]);
       const previous = this.layers[0];
@@ -280,8 +349,9 @@ export class ModelCharacterRenderer {
       if (loadedModel) disposeModel(loadedModel);
       if (controller.signal.aborted || this.disposed) return;
       console.warn('无法显示角色模型', id, error);
+      this.character = null;
       this.clearLayers();
-      this.onReady(false);
+      this.setReady(false);
     }
   }
 
@@ -298,17 +368,23 @@ export class ModelCharacterRenderer {
   }
 
   private resize() {
-    this.width = Math.max(1, this.canvas.clientWidth);
-    this.height = Math.max(1, this.canvas.clientHeight);
-    this.renderer.setSize(this.width, this.height, false);
-    this.cameraRig.resize(this.width / this.height);
+    const width = Math.max(1, this.canvas.clientWidth);
+    const height = Math.max(1, this.canvas.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    if (width === this.width && height === this.height && dpr === this.dpr) return;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(width, height, false);
+    this.cameraRig.resize(width / height);
     if (this.shotId === 'legs') this.anchorX = this.framingX();
     this.silhouette.resize(this.canvas.width, this.canvas.height);
     this.wake();
   }
 
   private wake() {
-    if (this.disposed || this.frame !== null || document.hidden || this.renderer.getContext().isContextLost()) return;
+    if (this.disposed || !this.inView || this.frame !== null || document.hidden || this.renderer.getContext().isContextLost()) return;
     this.lastTime = performance.now();
     this.frame = requestAnimationFrame(this.render);
   }
@@ -351,8 +427,8 @@ export class ModelCharacterRenderer {
       }
     }
     this.drawLayers(camera);
-    if (this.layers.length) this.onReady(true);
-    if (!this.reducedMotion && this.layers.length && !document.hidden) this.frame = requestAnimationFrame(this.render);
+    if (this.layers.length) this.setReady(true);
+    if (!this.reducedMotion && this.inView && this.layers.length && !document.hidden) this.frame = requestAnimationFrame(this.render);
   };
 
   private drawLayers(camera: THREE.Camera) {
@@ -392,7 +468,7 @@ export class ModelCharacterRenderer {
     event.preventDefault();
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
-    this.onReady(false);
+    this.setReady(false);
   };
 
   private readonly onContextRestored = () => this.wake();
@@ -409,6 +485,7 @@ export class ModelCharacterRenderer {
     this.loadController?.abort();
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.observer.disconnect();
+    this.intersectionObserver?.disconnect();
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);

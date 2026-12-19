@@ -22,7 +22,7 @@ import { DeliveryDetails } from './DeliveryDetails';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { ACTION_SKILL_SHORT_LABELS } from '../../data/modelCharacters';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
-import { useAppStore } from '../../store/useAppStore';
+import { coordinatorForTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { StreamItem, TaskRecord } from '../../types/domain';
 
 interface ConversationStreamProps {
@@ -35,6 +35,13 @@ type StreamFilter = 'all' | 'dialogue' | 'governance';
 
 export function ConversationStream({ task, modeNotice, onOpenEvidence }: ConversationStreamProps) {
   const models = useAppStore((s) => s.models);
+  const availModels = useAvailableModels();
+  const connected = useAppStore((s) => s.backendConnected);
+  const send = useAppStore((s) => s.sends[task.id]);
+  const mergeRequests = useAppStore((s) => s.mergeRequests);
+  const coordinatorId = useAppStore((s) => coordinatorForTask(s, task));
+  const coordinator = availModels.find((m) => m.id === coordinatorId);
+  const canAct = connected && Boolean(coordinator) && !task.running && !send?.pending;
   const answerInterview = useAppStore((s) => s.answerInterview);
   const selectPlanCandidate = useAppStore((s) => s.selectPlanCandidate);
   const decisions = useAppStore(s => s.permissionRequests);
@@ -55,18 +62,35 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   const scrollRef = useRef<HTMLDivElement>(null);
   const followingLatest = useRef(true);
   const previousTaskId = useRef<string | null>(null);
+  const previousFilter = useRef<StreamFilter>('all');
+  const filterRef = useRef<StreamFilter>('all');
+  const savedAllScrollTop = useRef<number | null>(null);
   const previousUserActionId = useRef<string | undefined>(undefined);
+  filterRef.current = filter;
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) return;
     const changedTask = previousTaskId.current !== task.id;
+    const changedFilter = previousFilter.current !== filter;
     const lastUserActionId = task.stream
       .filter(item => item.kind === 'user' || item.kind === 'task_summary').at(-1)?.id;
     const newUserAction = lastUserActionId && lastUserActionId !== previousUserActionId.current;
     previousTaskId.current = task.id;
+    previousFilter.current = filter;
     previousUserActionId.current = lastUserActionId;
-    if (changedTask || newUserAction) followingLatest.current = true;
+    if (changedTask || newUserAction) {
+      followingLatest.current = true;
+      savedAllScrollTop.current = null;
+    }
+    if (changedFilter) {
+      if (filter === 'all' && !followingLatest.current && savedAllScrollTop.current !== null) {
+        scroll.scrollTop = savedAllScrollTop.current;
+        return;
+      }
+      if (followingLatest.current) scroll.scrollTop = scroll.scrollHeight;
+      return;
+    }
     if (followingLatest.current) scroll.scrollTop = scroll.scrollHeight;
   }, [task.id, task.stream, filter]);
 
@@ -168,7 +192,14 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
             <button
               key={id}
               type="button"
-              onClick={() => setFilter(id)}
+              onClick={() => {
+                if (id === filter) return;
+                if (filter === 'all' && scrollRef.current) {
+                  savedAllScrollTop.current = scrollRef.current.scrollTop;
+                }
+                filterRef.current = id;
+                setFilter(id);
+              }}
               aria-pressed={filter === id}
             >
               {label}
@@ -188,7 +219,9 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
         className="stream-scroll"
         ref={scrollRef}
         onScroll={(event) => {
+          if (filterRef.current !== 'all') return;
           const scroll = event.currentTarget;
+          savedAllScrollTop.current = scroll.scrollTop;
           followingLatest.current = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 72;
         }}
       >
@@ -367,7 +400,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           key={opt.id}
                           type="button"
                           onClick={() => answerInterview(task.id, item.id, opt.id)}
-                          disabled={stale || task.running || sending}
+                          disabled={stale || !canAct || task.running || sending}
                           className="interview-option disabled:opacity-50"
                           aria-pressed={selected}
                         >
@@ -381,6 +414,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                     <div className="mt-2 flex gap-2">
                       <input
                         type="text"
+                        disabled={!canAct}
                         aria-label="补充其他要求"
                         value={customInterview[item.id] ?? ''}
                         onChange={(e) =>
@@ -390,11 +424,11 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           }))
                         }
                         placeholder="或直接输入你的要求"
-                        className="flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+                        className="flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none disabled:opacity-50"
                       />
                       <button
                         type="button"
-                        disabled={sending || task.running}
+                        disabled={stale || !canAct || !(customInterview[item.id] ?? '').trim()}
                         onClick={() =>
                           answerInterview(
                             task.id,
@@ -403,7 +437,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                             customInterview[item.id] ?? '',
                           )
                         }
-                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       >
                         确定
                       </button>
@@ -435,7 +469,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                         </div>
                         <button
                           type="button"
-                          disabled={sending || task.running || item.seq < (task.projectStartSeq ?? 0)}
+                          disabled={!canAct || sending || task.running || item.seq < (task.projectStartSeq ?? 0)}
                           onClick={() => selectPlanCandidate(task.id, item.id, plan.id)}
                           className="chrome-button plan-action"
                           aria-pressed={Boolean(plan.selected)}
@@ -508,6 +542,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
               // only, so the UI no longer offers a persistent option.
               const currentScope: 'once' | 'task' =
                 permScopes[key] ?? (pm.scope === 'task' ? 'task' : 'once');
+              const permDisabled = Boolean(request?.pending) || !connected;
               return (
                 <div
                   key={item.id}
@@ -576,13 +611,15 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           ] as ['once' | 'task', string][]
                         ).map(([sc, lbl]) => (
                           <button
-                            key={sc} disabled={request?.pending}
+                            key={sc}
                             type="button"
                             title={sc === 'task' ? '仅在本次运行内生效，不写入跨项目白名单' : undefined}
+                            disabled={permDisabled}
+                            aria-pressed={currentScope === sc}
                             onClick={() =>
                               setPermScopes((prev) => ({ ...prev, [key]: sc }))
                             }
-                            className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                               currentScope === sc
                                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                                 : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
@@ -595,42 +632,49 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
                       <div className="flex items-center gap-2">
                         <button
-                          type="button" disabled={request?.pending}
+                          type="button"
+                          disabled={permDisabled}
                           onClick={() =>
-                            resolvePermissionRequest(
+                            void resolvePermissionRequest(
                               task.id,
                               item.id,
                               'rejected',
-                              currentScope,
+                              'once',
                             )
                           }
-                          className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1 text-[11px] font-medium text-[var(--tone-danger-text)] hover:bg-[var(--bg-hover)]"
+                          className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1 text-[11px] font-medium text-[var(--tone-danger-text)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
                           拒绝
                         </button>
                         <button
-                          type="button" disabled={request?.pending}
+                          type="button"
+                          disabled={permDisabled}
                           onClick={() =>
-                            resolvePermissionRequest(
+                            void resolvePermissionRequest(
                               task.id,
                               item.id,
                               'approved',
                               currentScope,
                             )
                           }
-                          className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
+                          className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
                         >
                           允许运行
                         </button>
                       </div>
                     </div>
                   )}
+
                 </div>
               );
             }
 
             if (item.kind === 'verdict' && item.verdict) {
               const v = item.verdict;
+              const mergeReq = mergeRequests[task.id + '/' + item.id];
+              const verdictOk = v.delivery
+                ? v.delivery.candidates.some(c => c.id === v.delivery?.selected && c.passed)
+                : v.exitCode === 0 && v.passedCases >= v.totalCases && v.reviewFindings.blockers === 0;
               return (
                 <div
                   key={item.id}
@@ -645,7 +689,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                       <span
                         className="rounded px-2 py-0.5 font-medium"
                         style={
-                          (v.delivery ? v.delivery.candidates.some(c=>c.id===v.delivery?.selected && c.passed) : v.exitCode === 0)
+                          verdictOk
                             ? {
                                 backgroundColor: 'var(--tone-ok-bg)',
                                 color: 'var(--tone-ok-text)',
@@ -680,13 +724,19 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                     ) : (
                       <button
                         type="button"
+                        disabled={Boolean(mergeReq?.pending) || !connected}
                         onClick={() => setMergeTargetId(item.id)}
-                        className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
+                        className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
                       >
                         写入本地文件
                       </button>
                     )}
                   </div>
+                  {mergeReq?.error && (
+                    <p role="alert" className="mt-2 break-words text-[11px] text-[var(--tone-danger-text)]">
+                      {mergeReq.error}
+                    </p>
+                  )}
                 </div>
               );
             }
@@ -776,14 +826,25 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
       <ConfirmDangerDialog
         open={mergeTargetId !== null}
+        pending={Boolean(mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.pending)}
         title="确认将改动写入本地项目？"
-        consequence={`会把工作区 ${task.workspaceLabel} 中的文件改动确认合并到本地项目目录，并清理临时工作区。请确认已查看代码改动与测试结果。`}
+        consequence={
+          mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.error
+            ? `写入失败：${mergeRequests[task.id + '/' + mergeTargetId]!.error}。会把工作区 ${task.workspaceLabel} 中的文件改动确认合并到本地项目目录，并清理临时工作区。请确认已查看代码改动与测试结果。`
+            : `会把工作区 ${task.workspaceLabel} 中的文件改动确认合并到本地项目目录，并清理临时工作区。请确认已查看代码改动与测试结果。`
+        }
         confirmLabel="写入本地"
         onConfirm={() => {
-          if (mergeTargetId) mergeVerdictPatch(task.id, mergeTargetId);
+          if (!mergeTargetId || mergeRequests[task.id + '/' + mergeTargetId]?.pending) return;
+          const targetId = mergeTargetId;
+          void mergeVerdictPatch(task.id, targetId).then((res) => {
+            if (res.ok) setMergeTargetId((curr) => (curr === targetId ? null : curr));
+          });
+        }}
+        onCancel={() => {
+          if (mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.pending) return;
           setMergeTargetId(null);
         }}
-        onCancel={() => setMergeTargetId(null)}
       />
     </div>
   );

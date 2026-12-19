@@ -1,5 +1,6 @@
 import { ChevronDown, Play, RotateCcw, SkipBack, SkipForward, Terminal } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import {
   ACTION_SKILL_SHORT_LABELS,
   ALL_ACTION_SKILLS,
@@ -8,7 +9,17 @@ import {
 } from '../../data/modelCharacters';
 import { useAppStore } from '../../store/useAppStore';
 import { modeNames, useTaskNavigation } from '../../components/layout/useTaskNavigation';
-import { costCoverage, eventCostLabel, formatCost, taskCosts } from '../../services/pricing';
+import { costCoverage, eventCostLabel, formatCny, formatCost, taskCosts } from '../../services/pricing';
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function formatTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens < 50) return String(Math.round(tokens));
+  return `${(tokens / 1000).toFixed(1)}K`;
+}
 
 export function BenchmarksPage() {
   const allTasks = useAppStore(s => s.tasks);
@@ -18,23 +29,35 @@ export function BenchmarksPage() {
   const benchmarks = useAppStore((s) => s.benchmarks);
   const modelScores = useAppStore((s) => s.modelScores);
   const resetModelScores = useAppStore((s) => s.resetModelScores);
+  const scoreResetState = useAppStore((s) => s.scoreResetState);
   const activeTaskId = useAppStore((s) => s.activeTaskId);
   const activePermissionTier = useAppStore((s) => s.activePermissionTier);
 
   const [replayTaskId, setReplayTaskId] = useState(activeTaskId);
+  const [confirmResetTarget, setConfirmResetTarget] = useState<{ modelId?: string; label: string } | null>(null);
   const replayTask = tasks.find(t => t.id === replayTaskId) ?? tasks.find(t => t.id === activeTaskId) ?? tasks[0];
 
+  const hasLedger = Boolean(replayTask && replayTask.ledger.length > 0);
   const maxSteps = Math.max(1, replayTask?.ledger.length ?? 1);
   const [stepIdx, setStepIdx] = useState(maxSteps);
-  const clampedStep = Math.min(stepIdx, maxSteps);
-  const currentEvent = replayTask?.ledger[clampedStep - 1];
+  useEffect(() => {
+    setStepIdx(Math.max(1, replayTask?.ledger.length ?? 1));
+    // Only reset to latest step when switching which task is being replayed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replayTask?.id]);
+
+  const clampedStep = Math.max(1, Math.min(stepIdx, maxSteps));
+  const currentEvent = hasLedger ? replayTask?.ledger[clampedStep - 1] : undefined;
   const currentCost = currentEvent && eventCostLabel(currentEvent);
 
   const sortedScores = [...modelScores].sort((a, b) => {
     if ((a.totalSamples > 0) !== (b.totalSamples > 0)) {
       return a.totalSamples > 0 ? -1 : 1;
     }
-    return b.overallScore - a.overallScore;
+    const scoreA = Number.isFinite(a.overallScore) ? a.overallScore : -Infinity;
+    const scoreB = Number.isFinite(b.overallScore) ? b.overallScore : -Infinity;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.modelName.localeCompare(b.modelName);
   });
   const totalMeasuredSamples = sortedScores.reduce((sum, s) => sum + s.totalSamples, 0);
 
@@ -46,7 +69,7 @@ export function BenchmarksPage() {
   );
 
   const cliCommand = replayTask
-    ? `frankenstein mode set ${replayTask.mode} && frankenstein run "${replayTask.title}" --policy ${activePermissionTier}`
+    ? `frankenstein mode set ${shellQuote(replayTask.mode)} && frankenstein run ${shellQuote(replayTask.title)} --policy ${shellQuote(activePermissionTier)}`
     : '';
 
   const totalTurns = tasks.reduce((sum, t) => sum + t.turnCount, 0);
@@ -90,9 +113,9 @@ export function BenchmarksPage() {
           </h1>
 
           {cliCommand && (
-            <div className="font-mono-num flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] select-text">
-              <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-              <span>{cliCommand}</span>
+            <div className="font-mono-num flex max-w-full min-w-0 items-center gap-2 overflow-x-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] select-text">
+              <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+              <span className="whitespace-nowrap">{cliCommand}</span>
             </div>
           )}
         </div>
@@ -124,15 +147,29 @@ export function BenchmarksPage() {
                 </span>
                 <button
                   type="button"
-                  disabled={totalMeasuredSamples === 0}
-                  onClick={() => void resetModelScores()}
+                  disabled={totalMeasuredSamples === 0 || scoreResetState.pending}
+                  onClick={() => setConfirmResetTarget({ label: '全部模型' })}
                   className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  重置全部评分
+                  {scoreResetState.pending ? '重置中…' : '重置全部评分'}
                 </button>
               </div>
             </div>
+
+            {scoreResetState.error && (
+              <div
+                role="alert"
+                className="mb-3 rounded-lg border px-3 py-2 text-xs"
+                style={{
+                  borderColor: 'color-mix(in srgb, var(--tone-danger-text) 32%, transparent)',
+                  backgroundColor: 'var(--tone-danger-bg)',
+                  color: 'var(--tone-danger-text)',
+                }}
+              >
+                {scoreResetState.error}
+              </div>
+            )}
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -167,7 +204,7 @@ export function BenchmarksPage() {
                         </td>
                         <td className="font-mono-num whitespace-nowrap py-2.5 pr-3">
                           <span className="font-semibold text-[var(--text-primary)]">
-                            {row.overallScore.toFixed(1)}
+                            {Number.isFinite(row.overallScore) ? row.overallScore.toFixed(1) : '--'}
                           </span>
                           <span className="ml-1 text-[10.5px] text-[var(--text-muted)]">
                             ({row.totalSamples})
@@ -215,8 +252,8 @@ export function BenchmarksPage() {
                         <td className="py-2.5 text-right">
                           <button
                             type="button"
-                            disabled={row.totalSamples === 0}
-                            onClick={() => void resetModelScores(row.modelId)}
+                            disabled={row.totalSamples === 0 || scoreResetState.pending}
+                            onClick={() => setConfirmResetTarget({ modelId: row.modelId, label: row.modelName })}
                             aria-label={`重置 ${row.modelName} 评分`}
                             className="rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                           >
@@ -257,7 +294,7 @@ export function BenchmarksPage() {
             <div className="replay-field">
               <div className="text-[11px] text-[var(--text-muted)]">累计 Token（含估算）</div>
               <div className="font-mono-num mt-1 text-sm font-semibold text-[var(--text-primary)]">
-                {(totalTokens / 1000).toFixed(1)}K
+                {formatTokens(totalTokens)}
               </div>
             </div>
             <div className="replay-field">
@@ -284,43 +321,54 @@ export function BenchmarksPage() {
               </div>
               {notice && <div className="mode-notice" role="status">{notice}</div>}
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label="上一步"
-                  onClick={() => setStepIdx(Math.max(1, clampedStep - 1))}
-                  className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                >
-                  <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                <span className="font-mono-num rounded-md bg-[var(--bg-panel)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]">
-                  第 {clampedStep} / {maxSteps} 步
-                </span>
-                <button
-                  type="button"
-                  aria-label="下一步"
-                  onClick={() => setStepIdx(Math.min(maxSteps, clampedStep + 1))}
-                  className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                >
-                  <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
+              {hasLedger && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="上一步"
+                    disabled={clampedStep <= 1}
+                    onClick={() => setStepIdx(Math.max(1, clampedStep - 1))}
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <span className="font-mono-num rounded-md bg-[var(--bg-panel)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]">
+                    第 {clampedStep} / {maxSteps} 步
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="下一步"
+                    disabled={clampedStep >= maxSteps}
+                    onClick={() => setStepIdx(Math.min(maxSteps, clampedStep + 1))}
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
             </div>
 
             <p className="mt-3 break-words text-xs text-[var(--text-secondary)]">
               本任务估算 {formatCost(taskEstimate)}。{costCoverage(taskEstimate)}
             </p>
-            <div className="mt-4">
-              <input
-                type="range"
-                aria-label="回放进度"
-                min={1}
-                max={maxSteps}
-                value={clampedStep}
-                onChange={(e) => setStepIdx(Number(e.target.value))}
-                className="w-full accent-[var(--text-primary)]"
-              />
-            </div>
+            {!hasLedger ? (
+              <p className="mt-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">
+                该任务暂无执行步骤记录。
+              </p>
+            ) : (
+              <div className="mt-4">
+                <input
+                  type="range"
+                  aria-label="回放进度"
+                  min={1}
+                  max={maxSteps}
+                  disabled={maxSteps <= 1}
+                  value={clampedStep}
+                  onChange={(e) => setStepIdx(Number(e.target.value))}
+                  className="w-full accent-[var(--text-primary)]"
+                />
+              </div>
+            )}
 
             {currentEvent && (
               <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-3">
@@ -393,7 +441,14 @@ export function BenchmarksPage() {
                     </td>
                     <td
                       className="font-mono-num py-3 pr-3 font-semibold"
-                      style={{ color: 'var(--tone-ok-text)' }}
+                      style={{
+                        color:
+                          row.passRatePct < 50
+                            ? 'var(--tone-danger-text)'
+                            : row.passRatePct < 80
+                              ? 'var(--tone-warn-text)'
+                              : 'var(--tone-ok-text)',
+                      }}
                     >
                       {row.passRatePct.toFixed(1)}%
                     </td>
@@ -404,7 +459,7 @@ export function BenchmarksPage() {
                       {row.avgReworkRounds.toFixed(1)}
                     </td>
                     <td className="font-mono-num py-3 pr-3 text-[var(--text-secondary)]">
-                      {row.reviewPrecisionPct > 0
+                      {row.reviewPrecisionPct > 0 || row.reviewRecallPct > 0
                         ? `${row.reviewPrecisionPct}% / ${row.reviewRecallPct}%`
                         : '--'}
                     </td>
@@ -412,7 +467,7 @@ export function BenchmarksPage() {
                       {row.avgDurationSec}s
                     </td>
                     <td className="font-mono-num py-3 text-[var(--text-primary)]">
-                      ¥{row.avgCostCny.toFixed(2)}
+                      {formatCny(row.avgCostCny)}
                     </td>
                   </tr>
                 ))}
@@ -421,6 +476,26 @@ export function BenchmarksPage() {
           </div>
         </section>}
       </div>
+
+      <ConfirmDangerDialog
+        open={confirmResetTarget !== null}
+        title={
+          confirmResetTarget?.modelId
+            ? `确认重置「${confirmResetTarget.label}」的评分？`
+            : '确认重置全部模型评分？'
+        }
+        consequence="重置后将清空对应的本地实测样本数与动态评分，仅保留先验基准。"
+        confirmLabel="确认重置"
+        pending={scoreResetState.pending}
+        onConfirm={() => {
+          const target = confirmResetTarget;
+          if (!target || scoreResetState.pending) return;
+          void resetModelScores(target.modelId).finally(() => {
+            setConfirmResetTarget(null);
+          });
+        }}
+        onCancel={() => setConfirmResetTarget(null)}
+      />
     </div>
   );
 }

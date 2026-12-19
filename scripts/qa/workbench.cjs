@@ -32,7 +32,7 @@ async function interact(phase) {
     await click('button[aria-label="会话"]');
     await waitFor(() => findText('h1', '工作台验收'), 'active session');
     await click('button', '停止本次运行');
-    await click('[role="dialog"] button', '确认');
+    await click('[role="alertdialog"] button', '确认');
     await waitFor(() => !find('.recovery-panel'), 'stop acknowledgement');
     await click('.run-options summary');
     const select = await waitFor(() => find('.run-options select'), 'options');

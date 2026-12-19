@@ -43,7 +43,8 @@ button:not(:disabled), summary, select { cursor: pointer; }
   min-width: 0;
 }
 
-.app-identity { gap: 8px; font-size: 13px; font-weight: 650; white-space: nowrap; }
+.app-identity { gap: 8px; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 650; white-space: nowrap; }
+.app-identity span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .app-identity svg { width: 21px; flex-shrink: 0; color: var(--accent-active); }
 .app-modes {
   position: relative;
@@ -636,6 +637,7 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-hairline);
   text-align: left;
+  overflow-wrap: anywhere;
 }
 .permission-tier p { margin-top: 0; }
 .permission-tier:hover { background: var(--bg-hover); }
@@ -657,6 +659,10 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   .message-metrics > span:not(:last-child), .message-source { display: none; }
   .navigation-row { padding-inline: 9px; }
   .provider-field { grid-template-columns: minmax(110px, 26%) minmax(0, 1fr); }
+}
+
+@media (max-width: 820px) {
+  .permission-tier { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }
 
 @media (min-width: 701px) {

@@ -1,6 +1,6 @@
 import { ExecutionOptions, RecoveryControls } from './ExecutionControls';
 import { Archive, ArrowUp, Check, ChevronDown, FolderGit2, Shield, Square } from 'lucide-react';
-import { KeyboardEvent, useRef, useState } from 'react';
+import { KeyboardEvent, useMemo, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { coordinatorForTask, draftKey, useAppStore, useAvailableModels } from '../../store/useAppStore';
@@ -13,7 +13,7 @@ interface ComposerBarProps {
 
 export function ComposerBar({ task }: ComposerBarProps) {
   const mode = useAppStore((s) => s.mode);
-  const estimate = taskCosts([task]);
+  const estimate = useMemo(() => taskCosts([task]), [task.ledger, task.spentCny]);
   const activePermissionTier = useAppStore((s) => s.activePermissionTier);
   const setActivePermissionTier = useAppStore((s) => s.setActivePermissionTier);
   const sendUserMessage = useAppStore((s) => s.sendUserMessage);
@@ -32,8 +32,10 @@ export function ComposerBar({ task }: ComposerBarProps) {
   const setDraft = useAppStore(s => s.setDraft);
   const [pendingTurboConfirm, setPendingTurboConfirm] = useState(false);
   const permissionMenuRef = useRef<HTMLDetailsElement>(null);
-  const activeTier = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier) ?? PERMISSION_TIERS[0];
   const runTier = PERMISSION_TIERS.find(tier => tier.id === task.runtime?.tier);
+  const activeTier =
+    PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier) ??
+    PERMISSION_TIERS[1];
 
   const connected = useAppStore(s => s.backendConnected);
   const setActiveNav = useAppStore(s => s.setActiveNav);
@@ -48,7 +50,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.repeat) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       handleSend();

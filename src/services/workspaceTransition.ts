@@ -22,7 +22,8 @@ export function transitionWorkspace(update: () => void, animate = true) {
   activeTransition = transition;
   // An interrupted capture rejects ready, even when the update succeeds.
   void transition.ready.catch(() => {});
-  void transition.finished.then(() => {
+  void transition.updateCallbackDone?.catch(() => {});
+  void transition.finished.catch(() => {}).finally(() => {
     if (activeTransition === transition) activeTransition = undefined;
   });
 }

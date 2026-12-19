@@ -10,8 +10,19 @@ export function ModelIdField({ provider, id, value, onChange, placeholder, class
 }) {
   const ids = provider?.allowedModelIds;
   if (!ids) {
-    return <input id={id} required value={value} onChange={e => onChange(e.target.value)}
-      placeholder={placeholder} className={className} />;
+    return (
+      <input
+        id={id}
+        required
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        className={className}
+      />
+    );
   }
   return (
     <select id={id} required value={ids.includes(value) ? value : ''} onChange={e => onChange(e.target.value)}

@@ -117,6 +117,9 @@ describe('Frankenstein Desktop App', () => {
     // Drag and drop DeepSeek Reasoner onto chest callout
     const dragData: Record<string, string> = {};
     const dataTransfer = {
+      get types() {
+        return Object.keys(dragData);
+      },
       setData: (k: string, v: string) => {
         dragData[k] = v;
       },
@@ -141,7 +144,7 @@ describe('Frankenstein Desktop App', () => {
 
     // Attempt Clear Rig
     await user.click(screen.getByRole('button', { name: '清空' }));
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('alertdialog');
     expect(dialog).toHaveTextContent('清空当前全部分工？');
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(screen.getByTestId('hud-card-head')).toHaveTextContent('Claude Opus 4.6');
@@ -149,7 +152,7 @@ describe('Frankenstein Desktop App', () => {
     // Switch to Permissions and attempt Turbo
     await user.click(screen.getByRole('button', { name: '权限' }));
     await user.click(screen.getByRole('button', { name: /Turbo/ }));
-    const turboDialog = screen.getByRole('dialog');
+    const turboDialog = screen.getByRole('alertdialog');
     expect(turboDialog).toHaveTextContent('不再逐条弹窗确认');
     expect(useAppStore.getState().activePermissionTier).toBe('sandbox');
 
@@ -232,7 +235,7 @@ describe('Frankenstein Desktop App', () => {
     await user.click(screen.getByLabelText('权限设置，当前为按规则自动'));
     await user.click(within(screen.getByRole('group', { name: '快捷权限档位' })).getByRole('button', { name: /Turbo/ }));
     expect(useAppStore.getState().activePermissionTier).toBe('auto');
-    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认开启' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '确认开启' }));
     expect(useAppStore.getState().activePermissionTier).toBe('turbo');
   });
 

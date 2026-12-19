@@ -89,6 +89,7 @@ export class CharacterStage {
   private focusTarget = 0;
   private readonly focusColorTarget = new THREE.Color();
   private readonly tmp = new THREE.Vector3();
+  private readonly viewportSize = new THREE.Vector2();
   private raf: number | null = null;
   private lastTime = 0;
   private disposed = false;
@@ -297,8 +298,8 @@ export class CharacterStage {
   /** 按窗口尺寸重新构图。 */
   resize(width?: number, height?: number): void {
     const el = this.container ?? this.canvas;
-    const w = Math.max(1, Math.round(width ?? el.clientWidth ?? this.canvas.width ?? 1));
-    const h = Math.max(1, Math.round(height ?? el.clientHeight ?? this.canvas.height ?? 1));
+    const w = Math.max(1, Math.round(width ?? (el.clientWidth || this.canvas.width || 1)));
+    const h = Math.max(1, Math.round(height ?? (el.clientHeight || this.canvas.height || 1)));
     const pr = this.fixedPixelRatio ?? Math.min(window.devicePixelRatio || 1, this.maxPixelRatio);
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(w, h, false);
@@ -351,7 +352,7 @@ export class CharacterStage {
     u.uRimDir.value.copy(this.light.rim);
     u.uTone.value = this.light.tone;
 
-    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    const size = this.renderer.getDrawingBufferSize(this.viewportSize);
     const pr = this.renderer.getPixelRatio();
     u.uViewport.value.copy(size);
     u.uPxScale.value = (2 * Math.tan((this.rig.camera.fov * Math.PI) / 360)) / size.y;
@@ -364,13 +365,14 @@ export class CharacterStage {
 
   /** 启动实时循环。 */
   start(): void {
-    if (this.raf !== null) return;
+    if (this.disposed || this.raf !== null) return;
     this.lastTime = performance.now();
     const loop = (now: number): void => {
+      if (this.disposed) return;
       const dt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
       this.lastTime = now;
       this.update(dt);
-      this.raf = requestAnimationFrame(loop);
+      if (!this.disposed) this.raf = requestAnimationFrame(loop);
     };
     this.raf = requestAnimationFrame(loop);
   }
@@ -385,9 +387,27 @@ export class CharacterStage {
   dispose(): void {
     this.stop();
     this.disposed = true;
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    const skeletons = new Set<THREE.Skeleton>();
+    this.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      geometries.add(mesh.geometry);
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        materials.add(mat);
+      }
+      if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) {
+        skeletons.add((mesh as THREE.SkinnedMesh).skeleton);
+      }
+    });
+    geometries.forEach((geometry) => geometry.dispose());
+    skeletons.forEach((skeleton) => skeleton.dispose());
+    materials.forEach((mat) => mat.dispose());
     for (const mat of [this.materials.body, this.materials.edge, this.materials.accent, this.materials.outline]) {
-      mat.dispose();
+      if (!materials.has(mat)) mat.dispose();
     }
     this.renderer.dispose();
+    this.renderer.forceContextLoss();
   }
 }

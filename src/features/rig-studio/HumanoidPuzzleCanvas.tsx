@@ -12,7 +12,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { type CostEstimate, costCoverage, formatCost, priceLabel, rigBasis } from '../../services/pricing';
 import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
@@ -20,7 +20,7 @@ import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import type { AnatomicalSlotId } from '../../types/domain';
 import { HumanoidHeroFigure } from './HumanoidOutline';
 import { SILHOUETTE_SHOTS, type CameraShotId, type RigStage, type TransitionDir } from './silhouetteMotion';
-import { SlotCallout } from './SlotCallout';
+import { SlotCallout, hasRigDragType, resolveActiveSlotId } from './SlotCallout';
 
 const MODEL_DRAG_TYPE = 'application/x-frankenstein-model';
 const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'] as const;
@@ -111,22 +111,37 @@ export function HumanoidPuzzleCanvas({
   const [overDetailDrop, setOverDetailDrop] = useState(false);
   const [mountPulseKey, setMountPulseKey] = useState(0);
   const [parallax, setParallax] = useState({ x: 0, y: 0 });
+  const arcButtonRefs = useRef<Partial<Record<AnatomicalSlotId, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    setHoveredSlotId(null);
+    setHoveredPresetId(null);
+    setOverDetailDrop(false);
+  }, [stage]);
+
+  useEffect(() => {
+    const clearDrop = () => setOverDetailDrop(false);
+    window.addEventListener('dragend', clearDrop);
+    return () => window.removeEventListener('dragend', clearDrop);
+  }, []);
 
   const pendingModel = models.find((model) => model.id === selectedCandidateModelId);
   const mountedSlots = ANATOMICAL_SLOTS.filter(slot => models.some(m => m.id === rigSlots[slot.id].modelId));
   const lockedCount = mountedSlots.filter((slot) => rigSlots[slot.id].locked).length;
   const nextSlot = ANATOMICAL_SLOTS.find((slot) => !rigSlots[slot.id].modelId);
 
-  const activeSlotId: AnatomicalSlotId = selectedSlotId ?? nextSlot?.id ?? 'head';
+  const activeSlotId: AnatomicalSlotId = resolveActiveSlotId(rigSlots, selectedSlotId);
   const activeSlotIdx = Math.max(0, ANATOMICAL_SLOTS.findIndex((s) => s.id === activeSlotId));
   const activeSlot = ANATOMICAL_SLOTS[activeSlotIdx] ?? ANATOMICAL_SLOTS[0];
   const activeAssignment = rigSlots[activeSlot.id];
   const activeModel = models.find((item) => item.id === activeAssignment.modelId);
+  const activeUnavailable = !activeModel && Boolean(activeAssignment.modelId);
+  const activeNeedsRecovery = !activeModel && Boolean(activeAssignment.modelId || activeAssignment.locked);
   const activeRoleTitle = mode === 'shangyang' ? activeSlot.shangyangRoleTitle : activeSlot.roleTitle;
 
   const flowSlot = previewStep !== null ? mountedSlots[previewStep] : undefined;
   const previewSlotId = flowSlot?.id ?? hoveredSlotId ?? activeSlotId;
-  const previewModel = models.find((item) => item.id === rigSlots[previewSlotId]?.modelId) ?? activeModel;
+  const previewModel = models.find((item) => item.id === rigSlots[previewSlotId]?.modelId);
 
   const currentPresetName =
     activePresetId === ASSEMBLY_PRESET_ID
@@ -141,8 +156,9 @@ export function HumanoidPuzzleCanvas({
     reviewing: '审查中',
     standby: '待命',
   };
-  const activeStatusLabel =
-    runtimeLabels[activeAssignment.runtimeStatus] ?? (activeModel ? '已就绪' : '待分配');
+  const activeStatusLabel = activeUnavailable
+    ? '不可用 / 已下线'
+    : runtimeLabels[activeAssignment.runtimeStatus] ?? (activeModel ? '已就绪' : activeAssignment.locked ? '已锁定' : '待分配');
 
   const focusSlot = (slotId: AnatomicalSlotId) => {
     if (slotId !== activeSlot.id) {
@@ -154,7 +170,7 @@ export function HumanoidPuzzleCanvas({
   };
 
   const assignWithFeedback = (slotId: AnatomicalSlotId, modelId: string) => {
-    assignModelToSlot(slotId, modelId);
+    if (!assignModelToSlot(slotId, modelId)) return;
     setMountPulseKey((k) => k + 1);
     onTriggerPoseWipe('forward');
   };
@@ -167,19 +183,32 @@ export function HumanoidPuzzleCanvas({
     }
   };
 
-  const stepSlot = (delta: number) => {
+  const stepSlot = (delta: number, moveArcFocus = false) => {
     const nextIdx = (activeSlotIdx + delta + ANATOMICAL_SLOTS.length) % ANATOMICAL_SLOTS.length;
+    const nextId = ANATOMICAL_SLOTS[nextIdx].id;
     onTriggerPoseWipe(delta > 0 ? 'down' : 'up');
-    setSelectedSlotId(ANATOMICAL_SLOTS[nextIdx].id);
+    setSelectedSlotId(nextId);
+    if (moveArcFocus) {
+      arcButtonRefs.current[nextId]?.focus();
+    }
   };
 
   const handleArcKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    if (
+      event.key !== 'ArrowDown' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight'
+    ) {
+      return;
+    }
     event.preventDefault();
-    stepSlot(event.key === 'ArrowDown' ? 1 : -1);
+    const delta = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1;
+    stepSlot(delta, true);
   };
 
   const handleDetailDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!hasRigDragType(event)) return;
     event.preventDefault();
     setOverDetailDrop(false);
     const sourceSlot = ANATOMICAL_SLOTS.find(
@@ -201,11 +230,14 @@ export function HumanoidPuzzleCanvas({
   };
 
   const handleMouseMove = (event: MouseEvent<HTMLElement>) => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const nx = (event.clientX - rect.left) / rect.width - 0.5;
     const ny = (event.clientY - rect.top) / rect.height - 0.5;
-    setParallax({ x: Math.round(nx * -18), y: Math.round(ny * -14) });
+    const x = Math.round(nx * -18);
+    const y = Math.round(ny * -14);
+    setParallax((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
   };
 
   const handleReturn = () => {
@@ -408,9 +440,16 @@ export function HumanoidPuzzleCanvas({
               {presetCards.map((card, idx) => {
                 const meta = PRESET_DESCRIPTIONS[card.id] ?? PRESET_DESCRIPTIONS[ASSEMBLY_PRESET_ID];
                 const isCurrent = activePresetId === card.id;
-                const previewModels = [card.headModelId, card.execModelId, card.reviewModelId]
-                  .map((id) => models.find((m) => m.id === id))
-                  .filter((m): m is NonNullable<typeof m> => Boolean(m));
+                const previewModels = ([
+                  ['head', card.headModelId],
+                  ['exec', card.execModelId],
+                  ['review', card.reviewModelId],
+                ] as const)
+                  .map(([slotKey, id]) => {
+                    const model = models.find((m) => m.id === id);
+                    return model ? { slotKey, model } : null;
+                  })
+                  .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 
                 return (
                   <button
@@ -425,7 +464,10 @@ export function HumanoidPuzzleCanvas({
                     onMouseLeave={() => setHoveredPresetId(null)}
                     onFocus={() => setHoveredPresetId(card.id)}
                     onBlur={() => setHoveredPresetId(null)}
-                    onClick={() => onSelectPreset(card.id)}
+                    onClick={() => {
+                      setHoveredPresetId(null);
+                      onSelectPreset(card.id);
+                    }}
                   >
                     <span className="du-preset-emblem" aria-hidden="true">
                       <RigSeal emblem={meta.emblem} />
@@ -439,9 +481,9 @@ export function HumanoidPuzzleCanvas({
                       <span className="du-preset-summary">{meta.summary}</span>
                       {previewModels.length > 0 && (
                         <span className="du-preset-chips">
-                          {previewModels.map((m) => (
-                            <span key={m.id} className="du-preset-chip">
-                              <span>{m.name}</span>
+                          {previewModels.map(({ slotKey, model }) => (
+                            <span key={`${slotKey}-${model.id}`} className="du-preset-chip">
+                              <span>{model.name}</span>
                             </span>
                           ))}
                         </span>
@@ -496,6 +538,9 @@ export function HumanoidPuzzleCanvas({
                     isSelected={activeSlot.id === slot.id}
                     previewing={flowSlot?.id === slot.id}
                     isNextTarget={nextSlot?.id === slot.id}
+                    buttonRef={(el) => {
+                      arcButtonRefs.current[slot.id] = el;
+                    }}
                     onActivate={activateSlot}
                     onHover={setHoveredSlotId}
                     onDropModel={assignWithFeedback}
@@ -513,11 +558,11 @@ export function HumanoidPuzzleCanvas({
           {/* Right Tactical Detail & Binding Panel */}
           <div className="du-detail-column">
             <div
-              key={activeSlot.id}
               className="du-detail-panel"
               data-dir={transitionDir}
               data-drag-over={overDetailDrop}
               onDragOver={(event) => {
+                if (!hasRigDragType(event)) return;
                 event.preventDefault();
                 event.dataTransfer.dropEffect = event.dataTransfer.effectAllowed === 'move' ? 'move' : 'copy';
                 setOverDetailDrop(true);
@@ -529,139 +574,188 @@ export function HumanoidPuzzleCanvas({
               }}
               onDrop={handleDetailDrop}
             >
-              <div className="du-detail-header du-stagger-1">
-                <div className="du-detail-title-row">
-                  <span className="du-detail-numeral">{ROMAN_NUMERALS[activeSlotIdx]}</span>
+              <div key={activeSlot.id} className="du-detail-content">
+                <div className="du-detail-header du-stagger-1">
+                  <div className="du-detail-title-row">
+                    <span className="du-detail-numeral">{ROMAN_NUMERALS[activeSlotIdx]}</span>
+                    <div>
+                      <div className="du-detail-part">{activeSlot.anatomyLabel}</div>
+                      <h2 className="du-detail-role">{activeRoleTitle}</h2>
+                    </div>
+                  </div>
+                  <span
+                    className="du-detail-status"
+                    data-mounted={Boolean(activeModel)}
+                    data-running={
+                      activeAssignment.runtimeStatus === 'running' ||
+                      activeAssignment.runtimeStatus === 'reviewing'
+                    }
+                  >
+                    {activeStatusLabel}
+                  </span>
+                </div>
+
+                <div className="du-detail-io du-stagger-2">
                   <div>
-                    <div className="du-detail-part">{activeSlot.anatomyLabel}</div>
-                    <h2 className="du-detail-role">{activeRoleTitle}</h2>
+                    <span className="du-io-tag">输入</span>
+                    <p>{activeSlot.typicalInput}</p>
+                  </div>
+                  <div>
+                    <span className="du-io-tag">产出</span>
+                    <p>{activeSlot.typicalOutput}</p>
                   </div>
                 </div>
-                <span
-                  className="du-detail-status"
-                  data-mounted={Boolean(activeModel)}
-                  data-running={
-                    activeAssignment.runtimeStatus === 'running' ||
-                    activeAssignment.runtimeStatus === 'reviewing'
-                  }
-                >
-                  {activeStatusLabel}
-                </span>
-              </div>
 
-              <div className="du-detail-io du-stagger-2">
-                <div>
-                  <span className="du-io-tag">输入</span>
-                  <p>{activeSlot.typicalInput}</p>
-                </div>
-                <div>
-                  <span className="du-io-tag">产出</span>
-                  <p>{activeSlot.typicalOutput}</p>
-                </div>
-              </div>
+                {/* Assigned Model Card, Recovery Card, or Empty Dropzone */}
+                {activeModel ? (
+                  <div className="du-model-card du-stagger-3" key={`model-${activeModel.id}-${mountPulseKey}`}>
+                    <div className="du-model-card-head">
+                      <span className="du-model-icon-wrap">
+                        <ProviderBrandIcon
+                          providerId={activeModel.providerId}
+                          modelId={activeModel.modelId}
+                          name={activeModel.name}
+                          className="size-5 shrink-0"
+                        />
+                      </span>
+                      <div className="du-model-info">
+                        <strong title={activeModel.name}>{activeModel.name}</strong>
+                        <span>
+                          {activeModel.providerName} · {Math.round(activeModel.effectiveContextTokens / 1000)}K 上下文
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="du-inline-btn"
+                        onClick={() =>
+                          pendingModel ? assignWithFeedback(activeSlot.id, pendingModel.id) : onChooseModel()
+                        }
+                      >
+                        {pendingModel ? `换为 ${pendingModel.name}` : '更换模型'}
+                      </button>
+                    </div>
 
-              {/* Assigned Model Card or Empty Dropzone */}
-              {activeModel ? (
-                <div className="du-model-card du-stagger-3" key={`model-${activeModel.id}-${mountPulseKey}`}>
-                  <div className="du-model-card-head">
-                    <span className="du-model-icon-wrap">
-                      <ProviderBrandIcon
-                        providerId={activeModel.providerId}
-                        modelId={activeModel.modelId}
-                        name={activeModel.name}
-                        className="size-5 shrink-0"
-                      />
-                    </span>
-                    <div className="du-model-info">
-                      <strong title={activeModel.name}>{activeModel.name}</strong>
+                    <div className="du-model-telemetry tabular-nums">
                       <span>
-                        {activeModel.providerName} · {Math.round(activeModel.effectiveContextTokens / 1000)}K 上下文
+                        {priceLabel(activeModel, true)}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      className="du-inline-btn"
-                      onClick={() =>
-                        pendingModel ? assignWithFeedback(activeSlot.id, pendingModel.id) : onChooseModel()
-                      }
-                    >
-                      {pendingModel ? `换为 ${pendingModel.name}` : '更换模型'}
-                    </button>
-                  </div>
 
-                  <div className="du-model-telemetry tabular-nums">
-                    <span>
-                      {priceLabel(activeModel, true)}
-                    </span>
-                  </div>
+                    <div className="du-model-controls">
+                      <label className="du-backup-select">
+                        <span>备用模型</span>
+                        <select
+                          className="select-clean"
+                          aria-label={`${activeRoleTitle}面板备用模型`}
+                          value={activeAssignment.backupModelId ?? ''}
+                          onChange={(event) => assignBackupModel(activeSlot.id, event.target.value || null)}
+                        >
+                          <option value="">无</option>
+                          {models
+                            .filter((item) => item.id !== activeModel.id)
+                            .map((item) => (
+                              <option key={item.id} value={item.id}>
+                                {item.name}
+                              </option>
+                            ))}
+                        </select>
+                        <ChevronDown size={13} aria-hidden="true" />
+                      </label>
 
-                  <div className="du-model-controls">
-                    <label className="du-backup-select">
-                      <span>备用模型</span>
-                      <select
-                        className="select-clean"
-                        aria-label={`${activeRoleTitle}面板备用模型`}
-                        value={activeAssignment.backupModelId ?? ''}
-                        onChange={(event) => assignBackupModel(activeSlot.id, event.target.value || null)}
+                      <button
+                        type="button"
+                        className="du-icon-chip"
+                        aria-pressed={activeAssignment.locked}
+                        title={activeAssignment.locked ? '已锁定，点击解锁' : '点击锁定模型'}
+                        onClick={() => toggleSlotLock(activeSlot.id)}
                       >
-                        <option value="">无</option>
-                        {models
-                          .filter((item) => item.id !== activeModel.id)
-                          .map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.name}
-                            </option>
-                          ))}
-                      </select>
-                      <ChevronDown size={13} aria-hidden="true" />
-                    </label>
+                        {activeAssignment.locked ? <Lock size={13} /> : <Unlock size={13} />}
+                        <span>{activeAssignment.locked ? '已锁' : '锁定'}</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      className="du-icon-chip"
-                      aria-pressed={activeAssignment.locked}
-                      title={activeAssignment.locked ? '已锁定，点击解锁' : '点击锁定模型'}
-                      onClick={() => toggleSlotLock(activeSlot.id)}
-                    >
-                      {activeAssignment.locked ? <Lock size={13} /> : <Unlock size={13} />}
-                      <span>{activeAssignment.locked ? '已锁' : '锁定'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="du-icon-chip du-icon-danger"
-                      title="移除此部位模型"
-                      onClick={() => clearSlot(activeSlot.id)}
-                    >
-                      <X size={13} />
-                      <span>移除</span>
-                    </button>
+                      <button
+                        type="button"
+                        className="du-icon-chip du-icon-danger"
+                        title="移除此部位模型"
+                        onClick={() => clearSlot(activeSlot.id)}
+                      >
+                        <X size={13} />
+                        <span>移除</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="du-empty-dropcard du-stagger-3"
-                  data-ready={Boolean(pendingModel)}
-                  onClick={() =>
-                    pendingModel ? assignWithFeedback(activeSlot.id, pendingModel.id) : onChooseModel()
-                  }
-                >
-                  <span className="du-empty-orb">
-                    <Plus size={20} strokeWidth={1.6} aria-hidden="true" />
-                  </span>
-                  <span className="du-empty-title">
-                    {pendingModel
-                      ? `点击立即分配 ${pendingModel.name}`
-                      : models.length ? `请选择 ${activeRoleTitle} 模型` : '连接模型服务'}
-                  </span>
-                  <span className="du-empty-sub">
-                    {models.length ? '从右侧模型目录拖入此处，或点击打开目录挑选' : '在模型设置中连接服务商，同步或添加模型'}
-                  </span>
-                </button>
-              )}
+                ) : activeNeedsRecovery ? (
+                  <div className="du-model-card du-stagger-3" role="status">
+                    <div className="du-model-card-head">
+                      <div className="du-model-info">
+                        <strong>{activeUnavailable ? '不可用 / 已下线' : '空部位已锁定'}</strong>
+                        <span>
+                          {activeUnavailable
+                            ? '当前绑定的模型已从目录移除或暂不可用，请解锁、移除或重新分配。'
+                            : '此部位尚未分配模型，但处于锁定状态。'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="du-inline-btn"
+                        onClick={() =>
+                          pendingModel ? assignWithFeedback(activeSlot.id, pendingModel.id) : onChooseModel()
+                        }
+                      >
+                        {pendingModel ? `换为 ${pendingModel.name}` : '重新选择'}
+                      </button>
+                    </div>
+                    <div className="du-model-controls" style={{ marginTop: 12 }}>
+                      {activeAssignment.locked && (
+                        <button
+                          type="button"
+                          className="du-icon-chip"
+                          aria-pressed={true}
+                          title="已锁定，点击解锁"
+                          onClick={() => toggleSlotLock(activeSlot.id)}
+                        >
+                          <Unlock size={13} />
+                          <span>解锁</span>
+                        </button>
+                      )}
+                      {activeAssignment.modelId && (
+                        <button
+                          type="button"
+                          className="du-icon-chip du-icon-danger"
+                          title="移除此部位不可用模型"
+                          onClick={() => clearSlot(activeSlot.id)}
+                        >
+                          <X size={13} />
+                          <span>移除</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="du-empty-dropcard du-stagger-3"
+                    data-ready={Boolean(pendingModel)}
+                    onClick={() =>
+                      pendingModel ? assignWithFeedback(activeSlot.id, pendingModel.id) : onChooseModel()
+                    }
+                  >
+                    <span className="du-empty-orb">
+                      <Plus size={20} strokeWidth={1.6} aria-hidden="true" />
+                    </span>
+                    <span className="du-empty-title">
+                      {pendingModel
+                        ? `点击立即分配 ${pendingModel.name}`
+                        : models.length ? `请选择 ${activeRoleTitle} 模型` : '连接模型服务'}
+                    </span>
+                    <span className="du-empty-sub">
+                      {models.length ? '从右侧模型目录拖入此处，或点击打开目录挑选' : '在模型设置中连接服务商，同步或添加模型'}
+                    </span>
+                  </button>
+                )}
+              </div>
 
-              {/* Multi-step Prev/Next Body-Part Pose & Camera Navigation */}
+              {/* Multi-step Prev/Next Body-Part Pose & Camera Navigation (kept mounted to retain focus) */}
               <div className="du-stepper-row du-stagger-4">
                 <button
                   type="button"

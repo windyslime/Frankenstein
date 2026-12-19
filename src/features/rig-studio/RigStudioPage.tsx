@@ -32,6 +32,31 @@ export function RigStudioPage() {
   const [transitionKey, setTransitionKey] = useState(0);
   const [transitionDir, setTransitionDir] = useState<TransitionDir>('forward');
 
+  useEffect(() => {
+    const media = window.matchMedia?.('(min-width: 1000px)');
+    if (!media) return;
+    const onChange = (event: MediaQueryListEvent) => {
+      setCatalogOpen(event.matches);
+    };
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!catalogOpen || clearDialogOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (isCatalogDocked()) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      event.preventDefault();
+      setCatalogOpen(false);
+      catalogTrigger.current?.focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [catalogOpen, clearDialogOpen]);
+
   const [click, setClick] = useState<{ x: number; y: number; id: number } | null>(null);
   const flash = (event: MouseEvent<HTMLElement>) => {
     const button = (event.target as Element).closest('button');
@@ -81,6 +106,10 @@ export function RigStudioPage() {
   );
 
   const mounted = ANATOMICAL_SLOTS.filter(slot => models.some(m => m.id === rigSlots[slot.id].modelId));
+  const hasAnyAssigned = ANATOMICAL_SLOTS.some(
+    (slot) => Boolean(rigSlots[slot.id]?.modelId || rigSlots[slot.id]?.backupModelId),
+  );
+  const hasAnySlotState = hasAnyAssigned || ANATOMICAL_SLOTS.some((slot) => Boolean(rigSlots[slot.id]?.locked));
   // Preview is local to this page and never writes to live role assignments.
   useEffect(() => {
     if (previewStep === null) return;
@@ -98,7 +127,7 @@ export function RigStudioPage() {
 
   const handleSelectPreset = useCallback(
     (presetId: string) => {
-      if (presetId === ASSEMBLY_PRESET_ID && mounted.length > 0) {
+      if (presetId === ASSEMBLY_PRESET_ID && hasAnyAssigned) {
         setClearDialogOpen(true);
         return;
       }
@@ -107,7 +136,7 @@ export function RigStudioPage() {
       triggerWipe('forward');
       setStage('configure');
     },
-    [applyRigPreset, mounted.length, triggerWipe],
+    [applyRigPreset, hasAnyAssigned, triggerWipe],
   );
 
   return (
@@ -136,6 +165,11 @@ export function RigStudioPage() {
               onChange={(event) => handleSelectPreset(event.target.value)}
             >
               <option value={ASSEMBLY_PRESET_ID}>从头组装</option>
+              {activePresetId !== ASSEMBLY_PRESET_ID && !presets.some((preset) => preset.id === activePresetId) && (
+                <option value={activePresetId} disabled>
+                  自定义分工
+                </option>
+              )}
               {presets.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.name}
@@ -163,7 +197,7 @@ export function RigStudioPage() {
           <button
             type="button"
             className="chrome-button clear-rig-button"
-            disabled={!mounted.length}
+            disabled={!hasAnyAssigned}
             title="清空分工"
             onClick={() => setClearDialogOpen(true)}
           >
@@ -227,7 +261,7 @@ export function RigStudioPage() {
           }}
         />
       </div>
-      {mounted.length > 0 && <SlotInspectorBar estimatedCost={turnEstimate} />}
+      {hasAnySlotState && <SlotInspectorBar estimatedCost={turnEstimate} />}
       <ConfirmDangerDialog
         open={clearDialogOpen}
         title="清空当前全部分工？"

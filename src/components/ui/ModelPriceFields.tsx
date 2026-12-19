@@ -7,9 +7,31 @@ const labels = {
   outputPricePer1M: '输出',
 };
 
+export function validatePrices(form: HTMLFormElement): { prices: ModelPrices; error?: string } {
+  const data = new FormData(form);
+  const prices: ModelPrices = {
+    inputPricePer1M: null,
+    cachedInputPricePer1M: null,
+    outputPricePer1M: null,
+  };
+  for (const key of Object.keys(labels) as (keyof ModelPrices)[]) {
+    const raw = String(data.get(key) ?? '').trim();
+    if (!raw) continue;
+    const parsed = rate(Number(raw));
+    if (parsed === null) {
+      return { prices, error: `${labels[key]}单价必须为不小于 0 的有限数字，未知请留空。` };
+    }
+    prices[key] = parsed;
+  }
+  return { prices };
+}
+
 export function readPrices(form: HTMLFormElement): ModelPrices {
   const data = new FormData(form);
-  const price = (key: keyof ModelPrices) => data.get(key) ? rate(Number(data.get(key))) : null;
+  const price = (key: keyof ModelPrices) => {
+    const raw = String(data.get(key) ?? '').trim();
+    return raw ? rate(Number(raw)) : null;
+  };
   return {
     inputPricePer1M: price('inputPricePer1M'),
     cachedInputPricePer1M: price('cachedInputPricePer1M'),

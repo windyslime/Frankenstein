@@ -323,7 +323,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
+  width: calc(100% - var(--arc-offset) * .62);
   min-height: clamp(43px, 7cqh, 59px);
   padding: 5px 12px 5px 10px;
   margin-left: calc(var(--arc-offset) * .62);
@@ -366,7 +366,7 @@
 .du-arc-model, .du-model-info > * { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .du-arc-model { margin-top: 1px; font-size: 11px; opacity: .8; }
 .du-detail-column { width: clamp(265px, 33cqw, 390px); margin-left: auto; }
-.du-detail-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: clamp(9px, 2cqh, 20px); }
+.du-detail-panel, .du-detail-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: clamp(9px, 2cqh, 20px); }
 .du-detail-panel[data-drag-over="true"] { outline: 2px dashed #a27724; outline-offset: 5px; }
 .du-stagger-1, .du-stagger-2, .du-stagger-3, .du-stagger-4 { animation: du-arrive .35s ease-out backwards; }
 .du-stagger-2 { animation-delay: 45ms; }
@@ -617,7 +617,12 @@
   --btn-primary-bg: #e8c77f;
   --btn-primary-fg: #221f1b;
   --btn-primary-hover: #ffdf97;
+  --tone-ok-text: #a9e1c2;
+  --tone-ok-bg: #25342d;
   --tone-warn-text: #ffda89;
+  --tone-warn-bg: #3d3322;
+  --tone-danger-text: #ffada4;
+  --tone-danger-bg: #472826;
   --shadow-popover: 0 12px 32px #0008;
   color-scheme: dark;
   color: var(--text-primary);
@@ -684,6 +689,12 @@
   --btn-primary-bg: #f3cf80;
   --btn-primary-fg: #091636;
   --btn-primary-hover: #ffe7ab;
+  --tone-ok-text: #9ee6d2;
+  --tone-ok-bg: #17363a;
+  --tone-warn-text: #ffdb87;
+  --tone-warn-bg: #362e1e;
+  --tone-danger-text: #ffafa8;
+  --tone-danger-bg: #3f2230;
 }
 .app-shell[data-studio="rig"][data-mode="shangyang"] .navigation-row[aria-current="page"] {
   background: linear-gradient(105deg, #285199a8, #1b356240);
@@ -747,7 +758,7 @@
 }
 @container (max-width: 740px) {
   .du-paper { --cut: 9%; width: 329px; }
-  .du-arc-node { margin-left: 0; padding-left: 7px; }
+  .du-arc-node { width: 100%; margin-left: 0; padding-left: 7px; }
   .du-arc-rail { width: 118px; }
   .du-arc-label { font-size: 12px; gap: 2px; white-space: nowrap; }
   .du-arc-model { font-size: 10px; }
@@ -791,6 +802,8 @@
   .du-stage-body::before { content: ""; flex: 0 0 42cqh; }
   .du-arc-rail, .du-detail-column, .du-preset-column, .du-hub-panel { width: 100%; }
   .du-detail-column, .du-hub-panel { padding: 14px; background: var(--paper); clip-path: var(--notch); }
+  .du-detail-status { color: var(--ink); }
+  .du-detail-status::before { color: #8c6827; }
   .du-arc-list { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .du-arc-track-svg { display: none; }
   .du-team-avatars { flex-wrap: wrap; }
@@ -818,7 +831,7 @@
   .rig-toolbar .toolbar-actions { margin-left: 0; justify-content: flex-end; width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .du-stage *, .du-stage *::after { animation: none !important; transition: none !important; }
+  .du-stage *, .du-stage *::before, .du-stage *::after { animation: none !important; transition: none !important; }
   .du-wipe-overlay { display: none; }
   .du-click { animation: du-fade .14s linear both; }
   .du-click::before, .du-click::after { display: none; }

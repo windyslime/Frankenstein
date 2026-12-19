@@ -80,6 +80,8 @@ describe('Model Action-Skill UI Surfaces', () => {
     expect(within(board).getByText('96%')).toBeInTheDocument();
 
     await user.click(within(board).getByRole('button', { name: '重置 MiniMax-M4 评分' }));
+    const dialog = screen.getByRole('alertdialog');
+    await user.click(within(dialog).getByRole('button', { name: '确认重置' }));
     expect(useAppStore.getState().modelScores[0].totalSamples).toBe(0);
   });
 

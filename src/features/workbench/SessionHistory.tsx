@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { BookOpenText, Check, CodeXml, Ellipsis, Search, X } from 'lucide-react';
 import { modeNames } from '../../components/layout/useTaskNavigation';
 import { useAppStore } from '../../store/useAppStore';
@@ -16,9 +16,21 @@ interface SessionHistoryProps {
 }
 
 export function SessionHistory({ tasks, activeId, filter, onFilter, onOpen }: SessionHistoryProps) {
+  const [openMenuTaskId, setOpenMenuTaskId] = useState<string | null>(null);
+  const openItemRef = useRef<HTMLDivElement | null>(null);
   const query = filter.query.trim().toLowerCase();
   const visible = tasks.filter(task => Boolean(task.archived) === filter.archived &&
     (!query || [task.title, task.workspaceLabel, task.workspacePath, modeNames[task.mode]].some(value => value?.toLowerCase().includes(query))));
+
+  useEffect(() => {
+    if (!openMenuTaskId) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.target instanceof Node && openItemRef.current?.contains(event.target)) return;
+      setOpenMenuTaskId(null);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [openMenuTaskId]);
 
   return (
     <section className="session-history" aria-label="会话记录">
@@ -36,18 +48,45 @@ export function SessionHistory({ tasks, activeId, filter, onFilter, onOpen }: Se
         ))}
       </div>
       <div className="history-results">
-        {visible.map(task => <HistoryRow key={task.id} task={task} active={task.id === activeId} onOpen={onOpen} />)}
+        {visible.map(task => (
+          <HistoryRow
+            key={task.id}
+            task={task}
+            active={task.id === activeId}
+            open={openMenuTaskId === task.id}
+            rowRef={openMenuTaskId === task.id ? openItemRef : undefined}
+            onOpenMenu={() => setOpenMenuTaskId(task.id)}
+            onCloseMenu={() => setOpenMenuTaskId(curr => curr === task.id ? null : curr)}
+            onOpen={onOpen}
+          />
+        ))}
         {!visible.length && <p role="status">{query ? '没有匹配的会话' : filter.archived ? '暂无已归档会话' : '暂无未归档会话'}</p>}
       </div>
     </section>
   );
 }
 
-function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolean; onOpen: (task: TaskRecord) => void }) {
+function HistoryRow({
+  task,
+  active,
+  open,
+  rowRef,
+  onOpenMenu,
+  onCloseMenu,
+  onOpen,
+}: {
+  task: TaskRecord;
+  active: boolean;
+  open: boolean;
+  rowRef?: RefObject<HTMLDivElement | null>;
+  onOpenMenu: () => void;
+  onCloseMenu: () => void;
+  onOpen: (task: TaskRecord) => void;
+}) {
   const edit = useAppStore(s => s.editTaskHistory);
-  const [open, setOpen] = useState(false);
   const [title, setTitle] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [error, setError] = useState<string>();
   const labelId = useId();
   const disabled = saving || task.running;
@@ -56,16 +95,21 @@ function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolea
   function close() {
     setTitle(undefined);
     setError(undefined);
-    setOpen(false);
+    onCloseMenu();
   }
 
   async function save(change: TaskHistoryEdit) {
-    if (disabled) return;
+    if (disabled || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
-    const message = await edit(task.id, change);
-    setSaving(false);
-    if (message) setError(message);
-    else close();
+    try {
+      const message = await edit(task.id, change);
+      if (message) setError(message);
+      else close();
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   const label = (
@@ -84,8 +128,9 @@ function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolea
   );
 
   return (
-    <div className="history-item" data-active={active} onKeyDown={event => {
-      if (event.key === 'Escape' && open && !saving) {
+    <div ref={rowRef} className="history-item" data-active={active} onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.key === 'Escape' && (open || title !== undefined) && !saving) {
         event.stopPropagation();
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         close();
@@ -114,7 +159,7 @@ function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolea
             onClick={() => onOpen(task)}>{label}</button>
           <button type="button" className="history-action" aria-label="管理会话" aria-describedby={labelId}
             title={task.running ? '任务结束后可改名或归档' : '管理会话'} aria-expanded={open}
-            disabled={disabled} onClick={() => open ? close() : setOpen(true)}>
+            disabled={disabled} onClick={() => open ? close() : onOpenMenu()}>
             <Ellipsis size={16} aria-hidden="true" />
           </button>
           {open && <div className="history-actions">

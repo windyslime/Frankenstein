@@ -32,6 +32,9 @@ export function HumanoidHeroFigure({ model, mode, stage, shotId, transitionDir, 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [renderer, setRenderer] = useState<ModelCharacterRenderer | null>(null);
   const [ready, setReady] = useState(false);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(() =>
+    typeof WebGL2RenderingContext === 'undefined' ? '当前环境不支持 WebGL2，已使用静态预览。' : null,
+  );
   const [reducedMotion, setReducedMotion] = useState(() => window.matchMedia?.(REDUCED_MOTION)?.matches ?? false);
 
   useEffect(() => {
@@ -43,17 +46,26 @@ export function HumanoidHeroFigure({ model, mode, stage, shotId, transitionDir, 
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || typeof WebGLRenderingContext === 'undefined') return;
+    if (!canvas || typeof WebGL2RenderingContext === 'undefined') {
+      setFallbackReason('当前环境不支持 WebGL2，已使用静态预览。');
+      return;
+    }
     let disposed = false;
     let instance: ModelCharacterRenderer | null = null;
     void import('./modelCharacterRenderer').then(({ ModelCharacterRenderer }) => {
       if (disposed) return;
       instance = new ModelCharacterRenderer(canvas, (value) => {
-        if (!disposed) setReady(value);
+        if (!disposed) {
+          setReady(value);
+          if (value) setFallbackReason(null);
+        }
       });
       setRenderer(instance);
     }).catch((error: unknown) => {
-      if (!disposed) console.warn('角色舞台暂不可用，显示模型预览', error);
+      if (!disposed) {
+        console.warn('角色舞台暂不可用，显示模型预览', error);
+        setFallbackReason('3D 预览暂不可用，已使用静态预览。');
+      }
     });
     return () => {
       disposed = true;
@@ -98,6 +110,8 @@ export function HumanoidHeroFigure({ model, mode, stage, shotId, transitionDir, 
       data-character={characterId ?? 'none'}
       data-rendered={ready && Boolean(meshId)}
       data-animated={ready && Boolean(meshId) && !reducedMotion}
+      data-fallback={Boolean(fallbackReason && (!ready || !meshId))}
+      title={fallbackReason && (!ready || !meshId) ? fallbackReason : undefined}
       aria-hidden="true"
     >
       {character && <div className="du-figure-atmosphere" />}

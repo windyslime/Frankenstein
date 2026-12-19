@@ -1,10 +1,10 @@
-import { useState } from 'react';
 import { DeliveryDetails, checkLabel } from './DeliveryDetails';
 import { RuntimeSummary, RunHistory, runLabels } from './RunInspector';
 import { KnowledgePanel } from './KnowledgePanel';
 import { RoleRequestTrace, isolationLabel } from './RoleRequestTrace';
 import { Brain, CheckCircle2, Download, Eye, EyeOff, FileCode, Terminal, Trash2 } from 'lucide-react';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
+import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { useAppStore } from '../../store/useAppStore';
 import { RoleContextProfile, TaskRecord } from '../../types/domain';
 import { costCoverage, eventCostLabel, formatCost, taskCosts } from '../../services/pricing';
@@ -32,13 +32,23 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
   const setSelectedDiffFileIdx = useAppStore((s) => s.setSelectedDiffFileIdx);
   const toggleRoleContextField = useAppStore((s) => s.toggleRoleContextField);
   const toggleRoleIsolatedView = useAppStore((s) => s.toggleRoleIsolatedView);
-  const [clearError, setClearError] = useState('');
   const clearRoleMemory = useAppStore((s) => s.clearRoleMemory);
+  const memoryError = useAppStore((s) => s.memoryErrors[task.id]);
 
-  const activeDiff = task.diffFiles[selectedDiffFileIdx] ?? task.diffFiles[0];
+  const activeIdx =
+    selectedDiffFileIdx >= 0 && selectedDiffFileIdx < task.diffFiles.length
+      ? selectedDiffFileIdx
+      : 0;
+  const activeDiff = task.diffFiles[activeIdx];
   const estimate = taskCosts([task]);
   const requestLog = task.runtime?.roleRequests;
   const hasRequestLog = Array.isArray(requestLog);
+  const hasCommand =
+    task.terminalOutput.exitCode !== -1 &&
+    task.terminalOutput.command !== '等待运行命令...';
+  const terminalOk = hasCommand && task.terminalOutput.exitCode === 0;
+  const terminalError =
+    task.terminalOutput.exitCode !== -1 && task.terminalOutput.exitCode !== 0;
 
   const handleExportReport = () => {
     const md = [
@@ -85,7 +95,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
     a.href = url;
     a.download = `${task.id}-report.md`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -225,7 +235,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                           type="button"
                           onClick={() => setSelectedDiffFileIdx(idx)}
                           className={`font-mono-num shrink-0 rounded px-2 py-0.5 text-[10.5px] transition-colors ${
-                            idx === selectedDiffFileIdx
+                            idx === activeIdx
                               ? 'bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]'
                               : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                           }`}
@@ -274,7 +284,13 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                   <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
                     <span className="font-mono-num flex min-w-0 items-center gap-1.5 truncate text-[10.5px] text-[var(--text-primary)]">
                       <Terminal
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--tone-ok-text)]"
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          terminalError
+                            ? 'text-[var(--tone-danger-text)]'
+                            : terminalOk
+                              ? 'text-[var(--tone-ok-text)]'
+                              : 'text-[var(--text-muted)]'
+                        }`}
                         aria-hidden="true"
                       />
                       <span className="truncate">{task.terminalOutput.command}</span>
@@ -282,18 +298,25 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     <span
                       className="font-mono-num shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium"
                       style={
-                        task.terminalOutput.exitCode === 0
+                        terminalOk
                           ? {
                               backgroundColor: 'var(--tone-ok-bg)',
                               color: 'var(--tone-ok-text)',
                             }
-                          : {
-                              backgroundColor: 'var(--tone-danger-bg)',
-                              color: 'var(--tone-danger-text)',
-                            }
+                          : terminalError
+                            ? {
+                                backgroundColor: 'var(--tone-danger-bg)',
+                                color: 'var(--tone-danger-text)',
+                              }
+                            : {
+                                backgroundColor: 'var(--bg-panel)',
+                                color: 'var(--text-muted)',
+                              }
                       }
                     >
-                      退出码 {task.terminalOutput.exitCode}
+                      {task.terminalOutput.exitCode === -1
+                        ? '无命令记录'
+                        : `退出码 ${task.terminalOutput.exitCode}`}
                     </span>
                   </div>
                   <pre className="font-mono-num overflow-x-auto whitespace-pre p-3 text-[10.5px] leading-5 text-[var(--text-secondary)] select-text">
@@ -308,72 +331,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     <div className="mb-2 text-[11px] font-medium text-[var(--text-muted)]">
                       产出预览
                     </div>
-                    {(() => {
-                      const lines = task.deliverableMarkdown
-                        .split('\n')
-                        .filter((l) => l.trim());
-                      const heading = lines.find((l) => l.startsWith('###'));
-                      const tableRows = lines.filter(
-                        (l) => l.startsWith('|') && !l.includes('---'),
-                      );
-                      if (tableRows.length >= 2) {
-                        const parseCells = (row: string) =>
-                          row
-                            .split('|')
-                            .slice(1, -1)
-                            .map((c) => c.replace(/`/g, '').trim());
-                        const headers = parseCells(tableRows[0]);
-                        const bodyRows = tableRows.slice(1).map(parseCells);
-                        return (
-                          <div className="space-y-2">
-                            {heading && (
-                              <h4 className="text-xs font-semibold text-[var(--text-primary)]">
-                                {heading.replace(/^###\s*/, '')}
-                              </h4>
-                            )}
-                            <div className="overflow-x-auto">
-                              <table className="w-full border-collapse text-left text-[10.5px]">
-                                <thead>
-                                  <tr className="border-b border-[var(--border-strong)] text-[var(--text-muted)]">
-                                    {headers.map((h, i) => (
-                                      <th
-                                        key={i}
-                                        className="py-1.5 pr-2 font-medium whitespace-nowrap"
-                                      >
-                                        {h}
-                                      </th>
-                                    ))}
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-[var(--border-hairline)]">
-                                  {bodyRows.map((cells, rIdx) => (
-                                    <tr key={rIdx}>
-                                      {cells.map((cell, cIdx) => (
-                                        <td
-                                          key={cIdx}
-                                          className={`py-1.5 pr-2 ${
-                                            cIdx === 0
-                                              ? 'font-medium whitespace-nowrap text-[var(--text-primary)]'
-                                              : 'text-[var(--text-secondary)]'
-                                          }`}
-                                        >
-                                          {cell}
-                                        </td>
-                                      ))}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          </div>
-                        );
-                      }
-                      return (
-                        <pre className="font-mono-num whitespace-pre-wrap text-[10.5px] leading-5 text-[var(--text-secondary)]">
-                          {task.deliverableMarkdown}
-                        </pre>
-                      );
-                    })()}
+                    <MarkdownContent content={task.deliverableMarkdown} className="text-[11px]" />
                   </div>
                 )}
 
@@ -390,7 +348,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                         >
                           <div className="font-mono-num flex items-center justify-between text-[var(--text-primary)]">
                             <span className="font-medium">{tr.target}</span>
-                            <span style={{ color: 'var(--tone-ok-text)' }}>
+                            <span style={{ color: tr.status === 'ok' ? 'var(--tone-ok-text)' : 'var(--tone-warn-text)' }}>
                               {tr.time}
                             </span>
                           </div>
@@ -413,12 +371,18 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
             {hasRequestLog
               ? <p>角色卡按本轮实际发出的模型请求显示资料和工具，不展示提示词或私有推理。盲审请求只带入当前需求、验收项与本版证据。</p>
               : task.runtime && <p>旧运行没有逐请求记录，沿用历史角色配置视图。独立审查与回归检查分开进行。</p>}
-            {clearError === task.id && <p role="alert">清除未确认，原记忆已保留。请刷新后核对。</p>}
+            {memoryError && (
+              <p
+                role="alert"
+                className="rounded-md border border-[var(--border-hairline)] bg-[var(--tone-danger-bg)] px-2.5 py-2 text-[11px] break-words text-[var(--tone-danger-text)]"
+              >
+                {memoryError}
+              </p>
+            )}
             {task.roleProfiles.map((rp) => {
-              const legacyPct = Math.min(
-                100,
-                Math.round((rp.usedTokens / rp.budgetTokens) * 100),
-              );
+              const legacyPct = rp.budgetTokens > 0
+                ? Math.min(100, Math.max(0, Math.round((rp.usedTokens / rp.budgetTokens) * 100)))
+                : 0;
               const rKey = rp.roleKey ?? `slot:${rp.slotId}`;
               const memBucket = task.roleMemories?.[rKey];
               const roleRequests = hasRequestLog && requestLog
@@ -570,9 +534,11 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                         <button
                           type="button"
                           disabled={task.running || !!task.runtime?.recovery}
+                          title="清空该项目下此角色的持久记忆"
                           onClick={(e) => {
+                            e.stopPropagation();
                             e.preventDefault();
-                            void clearRoleMemory(task.id, rKey).then(ok => setClearError(ok ? '' : task.id));
+                            void clearRoleMemory(task.id, rKey);
                           }}
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--tone-danger-text)]"
                         >

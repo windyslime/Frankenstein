@@ -17,13 +17,27 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
   const [secret, setSecret] = useState('');
   const [saving, setSaving] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectError, setReconnectError] = useState('');
   const [error, setError] = useState('');
+  const [switchNotice, setSwitchNotice] = useState('');
   const [connectedProvider, setConnectedProvider] = useState('');
   const [catalogNotice, setCatalogNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
 
   const cloudProviders = providers.filter((provider) => provider.protocol !== 'local-cli');
   const provider = cloudProviders.find((item) => item.id === providerId) ?? cloudProviders[0];
+  const prevProviderIdRef = useRef<string | undefined>(provider?.id);
+
+  useEffect(() => {
+    const prevId = prevProviderIdRef.current;
+    const nextId = provider?.id;
+    if (prevId !== undefined && prevId !== nextId) {
+      setSecret('');
+      setError('');
+      setSwitchNotice('服务商列表已更新，已清空先前输入的密钥，请确认目标服务商后重新填写。');
+    }
+    prevProviderIdRef.current = nextId;
+  }, [provider?.id]);
 
   useEffect(() => {
     heading.current?.focus({ preventScroll: true });
@@ -31,18 +45,25 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
 
   const connect = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!provider || !backendConnected || saving || !secret.trim()) return;
+    if (!provider || !backendConnected || saving) return;
+    if (!secret.trim()) {
+      setError('请输入有效的 API Key。');
+      return;
+    }
+    const targetId = provider.id;
+    const targetName = provider.name;
     setSaving(true);
     setError('');
+    setSwitchNotice('');
     try {
-      const result = await saveProviderSecret(provider.id, secret.trim(), true);
+      const result = await saveProviderSecret(targetId, secret.trim(), true);
       if (result.ok) {
         setSecret('');
-        if (provider.id === 'deepseek') {
-          const sync = useAppStore.getState().providerTestFeedback[provider.id];
+        if (targetId === 'deepseek') {
+          const sync = useAppStore.getState().providerTestFeedback[targetId];
           setCatalogNotice(sync?.ok ? sync.detail : '模型目录未同步，请打开模型设置重试。');
         }
-        setConnectedProvider(provider.name);
+        setConnectedProvider(targetName);
       } else {
         setError(result.detail ?? '无法保存密钥。请检查本地引擎是否在线，再试一次。');
       }
@@ -96,7 +117,7 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
               <p>连接一个模型服务商，之后就可以在分工里安排模型，并在会话里交代任务。</p>
             </div>
 
-            <form className="onboarding-form" onSubmit={(event) => void connect(event)} aria-busy={saving}>
+            <form noValidate className="onboarding-form" onSubmit={(event) => void connect(event)} aria-busy={saving}>
               <div className="onboarding-field">
                 <label htmlFor="onboarding-provider">服务商</label>
                 <div className="onboarding-select">
@@ -106,9 +127,11 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
                     value={provider?.id ?? ''}
                     disabled={!provider || saving}
                     onChange={(event) => {
+                      prevProviderIdRef.current = event.target.value;
                       setProviderId(event.target.value);
                       setSecret('');
                       setError('');
+                      setSwitchNotice('');
                     }}
                   >
                     {!provider && <option value="">暂无服务商</option>}
@@ -129,11 +152,16 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
                   value={secret}
                   placeholder={provider?.hasSecret ? '已配置，可粘贴新密钥以更新' : '粘贴服务商提供的 API Key'}
                   aria-invalid={Boolean(error)}
-                  aria-describedby={error ? 'onboarding-error' : 'onboarding-secret-hint'}
+                  aria-describedby={[
+                    'onboarding-secret-hint',
+                    error ? 'onboarding-error' : '',
+                    switchNotice ? 'onboarding-switch-notice' : '',
+                  ].filter(Boolean).join(' ')}
                   disabled={!provider || saving}
                   onChange={(event) => {
                     setSecret(event.target.value);
                     setError('');
+                    setSwitchNotice('');
                   }}
                 />
                 <div id="onboarding-secret-hint" className="onboarding-hint">
@@ -143,15 +171,21 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
                       <span role="status">{reconnecting ? '正在连接本地引擎…' : '本地引擎连接后可测试密钥。'}</span>
                       <button type="button" disabled={reconnecting} onClick={async () => {
                         setReconnecting(true);
+                        setReconnectError('');
                         try {
                           await hydrateFromBackend();
+                          if (!useAppStore.getState().backendConnected) {
+                            setReconnectError('仍未连接到本地引擎，请确认服务已启动后重试。');
+                          }
                         } finally {
                           setReconnecting(false);
                         }
                       }}>重试连接</button>
+                      {reconnectError && <span role="alert" className="onboarding-error">{reconnectError}</span>}
                     </div>
                   )}
                 </div>
+                {switchNotice && <p id="onboarding-switch-notice" className="onboarding-error" role="status">{switchNotice}</p>}
                 {error && <p id="onboarding-error" className="onboarding-error" role="alert">{error}</p>}
               </div>
               <div className="onboarding-actions">

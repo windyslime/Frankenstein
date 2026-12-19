@@ -1,5 +1,5 @@
 import { ChevronDown, Pause, Play, RotateCcw, Undo2 } from 'lucide-react';
-import { useAppStore } from '../../store/useAppStore';
+import { coordinatorForTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import type { TaskRecord, TaskState } from '../../types/domain';
 import { ShangyangTakeoverBar } from './ShangyangTakeoverBar';
 
@@ -15,7 +15,17 @@ export function TaskStateStepper({ task }: { task: TaskRecord }) {
   const pauseTitle = task.paused ? '继续任务' : '暂停任务';
   const setTaskState = useAppStore((s) => s.setTaskState);
   const rerunLastTurn = useAppStore((s) => s.rerunLastTurn);
+  const connected = useAppStore((s) => s.backendConnected);
+  const send = useAppStore((s) => s.sends[task.id]);
+  const models = useAvailableModels();
+  const coordinatorModelId = useAppStore((s) => coordinatorForTask(s, task));
   const hasPrompt = task.stream.some(item => item.seq >= (task.projectStartSeq ?? 0) && item.kind === 'user' && item.content?.trim());
+  const canSend =
+    connected &&
+    !task.running &&
+    !send?.pending &&
+    Boolean(coordinatorModelId) &&
+    models.some((m) => m.id === coordinatorModelId);
 
   return (
     <div className="task-controlbar">
@@ -47,7 +57,7 @@ export function TaskStateStepper({ task }: { task: TaskRecord }) {
           type="button"
           className="chrome-button icon-button"
           aria-label="重新执行"
-          disabled={task.running || !hasPrompt || !!task.runtime?.recovery || task.runtime?.state === 'AwaitingConfirmation'}
+          disabled={!canSend || task.running || !hasPrompt || !!task.runtime?.recovery || task.runtime?.state === 'AwaitingConfirmation'}
           title="重新执行"
           onClick={() => rerunLastTurn(task.id)}
         >

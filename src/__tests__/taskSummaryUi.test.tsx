@@ -20,7 +20,7 @@ it('shows the summary only after confirmation, reports failure and lets the user
   const create = screen.getByRole('button', { name: '生成本地摘要' });
   fireEvent.click(create);
   expect(create).toBeDisabled();
-  expect(request).toHaveBeenCalledWith('/api/tasks/local/summary', { method: 'POST' });
+  expect(request).toHaveBeenCalledWith('/api/tasks/local/summary', expect.objectContaining({ method: 'POST' }));
   expect(screen.queryByText('查看摘要')).toBeNull();
   await act(async () => acknowledge(Response.json({ ok: false, error: '会话正在执行' }, { status: 409 })));
   expect(screen.getByRole('alert')).toHaveTextContent('会话正在执行');

@@ -63,6 +63,7 @@ export async function createSilhouetteRenderer(canvas: HTMLCanvasElement, signal
   const sources = [...new Set(Object.values(SILHOUETTE_SHOTS).map(({ src }) => src))];
   const images = await Promise.all(sources.map(loadArtwork));
   if (signal.aborted) return null;
+  if (!images.every((image) => image.naturalWidth > 0 && image.naturalHeight > 0)) return null;
   const gl = canvas.getContext('webgl', { alpha: true, antialias: false, depth: false });
   if (!gl) return null;
 
@@ -71,6 +72,10 @@ export async function createSilhouetteRenderer(canvas: HTMLCanvasElement, signal
   const program = gl.createProgram();
   const buffer = gl.createBuffer();
   if (!vertex || !fragment || !program || !buffer) {
+    if (vertex) gl.deleteShader(vertex);
+    if (fragment) gl.deleteShader(fragment);
+    if (buffer) gl.deleteBuffer(buffer);
+    if (program) gl.deleteProgram(program);
     gl.getExtension('WEBGL_lose_context')?.loseContext();
     return null;
   }
@@ -82,6 +87,7 @@ export async function createSilhouetteRenderer(canvas: HTMLCanvasElement, signal
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     gl.deleteBuffer(buffer);
     gl.deleteProgram(program);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return null;
   }
 
@@ -143,6 +149,7 @@ export async function createSilhouetteRenderer(canvas: HTMLCanvasElement, signal
       for (const { texture } of textures.values()) gl.deleteTexture(texture);
       gl.deleteBuffer(buffer);
       gl.deleteProgram(program);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
     },
   };
 }

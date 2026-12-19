@@ -8,7 +8,9 @@ export function MarkdownContent({ content, className = '' }: { content?: string;
         remarkPlugins={[remarkGfm]}
         skipHtml
         components={{
-          a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+          a: ({ children, href }) => (
+            href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>
+          ),
           table: ({ children }) => <div className="markdown-table-scroll"><table>{children}</table></div>,
         }}
       >

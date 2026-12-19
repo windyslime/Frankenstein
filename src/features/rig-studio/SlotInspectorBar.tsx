@@ -2,29 +2,36 @@ import { ChevronDown, Lock, Unlock, X } from 'lucide-react';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { type CostEstimate, costCoverage, formatCost, rigBasis } from '../../services/pricing';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
+import { providerReady } from '../../data/availableModels';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { resolveActiveSlotId } from './SlotCallout';
 
 export function SlotInspectorBar({ estimatedCost }: { estimatedCost: CostEstimate }) {
   const mode = useAppStore((s) => s.mode);
   const models = useAvailableModels();
   const providers = useAppStore((s) => s.providers);
   const rigSlots = useAppStore((s) => s.rigSlots);
-  const selectedSlotId = useAppStore((s) => s.selectedSlotId) ?? 'head';
+  const selectedSlotId = useAppStore((s) => s.selectedSlotId);
   const assignBackupModel = useAppStore((s) => s.assignBackupModel);
   const toggleSlotLock = useAppStore((s) => s.toggleSlotLock);
   const clearSlot = useAppStore((s) => s.clearSlot);
 
-  const slot = ANATOMICAL_SLOTS.find((item) => item.id === selectedSlotId) ?? ANATOMICAL_SLOTS[0];
+  const activeSlotId = resolveActiveSlotId(rigSlots, selectedSlotId);
+  const slot = ANATOMICAL_SLOTS.find((item) => item.id === activeSlotId) ?? ANATOMICAL_SLOTS[0];
   const assignment = rigSlots[slot.id];
   const model = models.find((item) => item.id === assignment.modelId);
+  const unavailable = !model && Boolean(assignment.modelId);
+  const needsRecovery = !model && Boolean(assignment.modelId || assignment.locked);
   const role = mode === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
 
   const runtimeLabels = { running: '运行中', reviewing: '审查中', standby: '待命' };
   const status = assignment.runtimeStatus;
-  const state = status === 'running' || status === 'reviewing' || status === 'standby'
-    ? runtimeLabels[status]
-    : model ? '就绪' : '未分配';
+  const state = unavailable
+    ? '不可用 / 已下线'
+    : status === 'running' || status === 'reviewing' || status === 'standby'
+      ? runtimeLabels[status]
+      : model ? '就绪' : assignment.locked ? '已锁定（未分配）' : '未分配';
 
   return (
     <footer className="rig-inspector" aria-label="当前部位设置">
@@ -60,9 +67,11 @@ export function SlotInspectorBar({ estimatedCost }: { estimatedCost: CostEstimat
                 {[...models]
                   .filter((item) => item.id !== model.id)
                   .sort((a, b) => {
-                    const aConn = providers.find((p) => p.id === a.providerId)?.hasSecret ? 1 : 0;
-                    const bConn = providers.find((p) => p.id === b.providerId)?.hasSecret ? 1 : 0;
-                    return bConn - aConn;
+                    const aProvider = providers.find((p) => p.id === a.providerId);
+                    const bProvider = providers.find((p) => p.id === b.providerId);
+                    const aReady = aProvider && providerReady(aProvider) ? 1 : 0;
+                    const bReady = bProvider && providerReady(bProvider) ? 1 : 0;
+                    return bReady - aReady;
                   })
                   .map((item) => (
                     <option key={item.id} value={item.id}>
@@ -85,6 +94,32 @@ export function SlotInspectorBar({ estimatedCost }: { estimatedCost: CostEstimat
             <button type="button" className="chrome-button icon-button remove-slot" aria-label={`移除${role}模型`} title="移除模型" onClick={() => clearSlot(slot.id)}>
               <X size={15} aria-hidden="true" />
             </button>
+          </>
+        )}
+        {needsRecovery && (
+          <>
+            {assignment.locked && (
+              <button
+                type="button"
+                className="chrome-button"
+                aria-label={`解锁${role}`}
+                onClick={() => toggleSlotLock(slot.id)}
+              >
+                <Unlock size={13} aria-hidden="true" />
+                <span>解锁</span>
+              </button>
+            )}
+            {assignment.modelId && (
+              <button
+                type="button"
+                className="chrome-button remove-slot"
+                aria-label={`移除${role}模型`}
+                onClick={() => clearSlot(slot.id)}
+              >
+                <X size={14} aria-hidden="true" />
+                <span>移除</span>
+              </button>
+            )}
           </>
         )}
         <details className="inspector-cost relative tabular-nums">

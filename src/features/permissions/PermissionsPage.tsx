@@ -6,6 +6,18 @@ import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { useAppStore } from '../../store/useAppStore';
 import { ApprovalAction, PermissionTierId } from '../../types/domain';
 
+function yamlScalar(value: string): string {
+  if (
+    /^[A-Za-z0-9_./-]+$/.test(value) &&
+    !value.startsWith('-') &&
+    !value.endsWith('.') &&
+    !/^(true|false|null|yes|no|on|off|~)$/i.test(value)
+  ) {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
 export function PermissionsPage() {
   const mode = useAppStore((s) => s.mode);
   const models = useAppStore((s) => s.models);
@@ -18,17 +30,41 @@ export function PermissionsPage() {
   const addPolicyRulePattern = useAppStore((s) => s.addPolicyRulePattern);
   const removePolicyRulePattern = useAppStore((s) => s.removePolicyRulePattern);
   const resetPolicyRules = useAppStore((s) => s.resetPolicyRules);
+  const syncError = useAppStore((s) => s.syncError);
+  const clearSyncError = useAppStore((s) => s.clearSyncError);
 
   const [pendingTurbo, setPendingTurbo] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [pendingAllowRule, setPendingAllowRule] = useState<{ id: string; category: string } | null>(null);
   const [newPatternInputs, setNewPatternInputs] = useState<Record<string, string>>({});
+  const [patternErrors, setPatternErrors] = useState<Record<string, string>>({});
 
   const handleSelectTier = (tier: PermissionTierId) => {
     if (tier === 'turbo') {
+      if (activePermissionTier === 'turbo') return;
       setPendingTurbo(true);
       return;
     }
     setActivePermissionTier(tier);
+  };
+
+  const handleAddPattern = (ruleId: string, existingPatterns: string[]) => {
+    const trimmed = (newPatternInputs[ruleId] ?? '').trim();
+    if (!trimmed) {
+      setPatternErrors((prev) => ({ ...prev, [ruleId]: '请输入匹配项。' }));
+      return;
+    }
+    if (existingPatterns.includes(trimmed)) {
+      setPatternErrors((prev) => ({ ...prev, [ruleId]: '该匹配项已存在。' }));
+      return;
+    }
+    addPolicyRulePattern(ruleId, trimmed);
+    setNewPatternInputs((prev) => ({ ...prev, [ruleId]: '' }));
+    setPatternErrors((prev) => {
+      const next = { ...prev };
+      delete next[ruleId];
+      return next;
+    });
   };
 
   const generatedYaml = useMemo(() => {
@@ -39,21 +75,21 @@ export function PermissionsPage() {
       const provider = providers.find((p) => p.id === model?.providerId);
       return [
         `  ${slot.id}:`,
-        `    role: ${slot.roleTitle}`,
-        `    model: ${model ? `${provider?.id ?? model.providerId}/${model.modelId}` : 'unassigned'}`,
-        `    backup_models: [${backup ? `${backup.providerId}/${backup.modelId}` : ''}]`,
+        `    role: ${yamlScalar(slot.roleTitle)}`,
+        `    model: ${model ? yamlScalar(`${provider?.id ?? model.providerId}/${model.modelId}`) : 'unassigned'}`,
+        `    backup_models: [${backup ? yamlScalar(`${backup.providerId}/${backup.modelId}`) : ''}]`,
         `    locked: ${assign.locked}`,
       ].join('\n');
     }).join('\n');
 
     return [
-      `mode: ${mode}`,
+      `mode: ${yamlScalar(mode)}`,
       '',
       'roles:',
       rolesYaml,
       '',
       'permissions:',
-      `  active_profile: ${activePermissionTier}`,
+      `  active_profile: ${yamlScalar(activePermissionTier)}`,
       '  approvals:',
       ...policyRules.map((rule) => `    ${rule.id}: ${rule.action}`),
       '  patterns:',
@@ -65,7 +101,29 @@ export function PermissionsPage() {
     <div className="settings-workspace">
       <main className="settings-document">
         <div className="settings-content">
-          <div className="flex items-center justify-between">
+          {syncError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--tone-danger-text) 32%, transparent)',
+                backgroundColor: 'var(--tone-danger-bg)',
+                color: 'var(--tone-danger-text)',
+              }}
+            >
+              <span>{syncError}</span>
+              <button
+                type="button"
+                aria-label="关闭同步错误提示"
+                onClick={clearSyncError}
+                className="rounded p-0.5 hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h1 className="settings-heading">
               执行权限与白名单
             </h1>
@@ -163,39 +221,47 @@ export function PermissionsPage() {
                           </button>
                         </span>
                       ))}
-                      <div className="inline-flex items-center gap-1">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleAddPattern(rule.id, rule.patterns);
+                        }}
+                        className="inline-flex items-center gap-1"
+                      >
                         <input
                           type="text"
                           aria-label={`为${rule.category}添加规则`}
+                          aria-invalid={Boolean(patternErrors[rule.id])}
                           value={newPatternInputs[rule.id] ?? ''}
-                          onChange={(e) =>
+                          onChange={(e) => {
                             setNewPatternInputs((prev) => ({
                               ...prev,
                               [rule.id]: e.target.value,
-                            }))
-                          }
+                            }));
+                            setPatternErrors((prev) => {
+                              if (!(rule.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[rule.id];
+                              return next;
+                            });
+                          }}
                           placeholder="+ 新增匹配"
-                          className="font-mono-num w-24 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+                          className="font-mono-num w-24 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                         />
                         <button
-                          type="button"
+                          type="submit"
                           aria-label={`添加规则至${rule.category}`}
-                          onClick={() => {
-                            addPolicyRulePattern(
-                              rule.id,
-                              newPatternInputs[rule.id] ?? '',
-                            );
-                            setNewPatternInputs((prev) => ({
-                              ...prev,
-                              [rule.id]: '',
-                            }));
-                          }}
                           className="flex h-5 w-5 items-center justify-center rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         >
                           <Plus className="h-3 w-3" aria-hidden="true" />
                         </button>
-                      </div>
+                      </form>
                     </div>
+                    {patternErrors[rule.id] && (
+                      <p role="alert" className="mt-1 text-[10.5px] text-[var(--tone-danger-text)]">
+                        {patternErrors[rule.id]}
+                      </p>
+                    )}
                   </div>
 
                   <div
@@ -213,7 +279,14 @@ export function PermissionsPage() {
                       <button
                         key={act}
                         type="button"
-                        onClick={() => updatePolicyRuleAction(rule.id, act)}
+                        aria-pressed={rule.action === act}
+                        onClick={() => {
+                          if (rule.sensitive && act === 'allow' && rule.action !== 'allow') {
+                            setPendingAllowRule({ id: rule.id, category: rule.category });
+                            return;
+                          }
+                          updatePolicyRuleAction(rule.id, act);
+                        }}
                         style={
                           rule.action === act
                             ? act === 'allow'
@@ -276,6 +349,20 @@ export function PermissionsPage() {
           setConfirmReset(false);
         }}
         onCancel={() => setConfirmReset(false)}
+      />
+
+      <ConfirmDangerDialog
+        open={pendingAllowRule !== null}
+        title={`确认直接允许敏感操作「${pendingAllowRule?.category ?? ''}」？`}
+        consequence="开启后，匹配的敏感操作将不再弹窗确认，直接自动执行，可能带来安全或数据风险。"
+        confirmLabel="确认允许"
+        onConfirm={() => {
+          if (pendingAllowRule) {
+            updatePolicyRuleAction(pendingAllowRule.id, 'allow');
+          }
+          setPendingAllowRule(null);
+        }}
+        onCancel={() => setPendingAllowRule(null)}
       />
     </div>
   );

@@ -18,7 +18,7 @@ export function ActivityRail({ children }: { children?: ReactNode }) {
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const backendConnected = useAppStore((s) => s.backendConnected);
   const pendingApprovals = useAppStore((s) => s.tasks.reduce(
-    (count, task) => count + task.stream.filter(
+    (count, task) => task.archived ? count : count + task.stream.filter(
       (item) => item.kind === 'permission' && item.permission?.decision === 'pending',
     ).length, 0,
   ));
@@ -29,6 +29,7 @@ export function ActivityRail({ children }: { children?: ReactNode }) {
   useEffect(() => {
     if (!expanded) return;
     const dismiss = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') setExpanded(false);
     };
     window.addEventListener('keydown', dismiss);

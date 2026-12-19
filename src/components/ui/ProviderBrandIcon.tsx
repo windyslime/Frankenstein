@@ -125,7 +125,7 @@ function resolveRawSvg(providerId: string, modelId?: string, name?: string): str
   }
   if (providerKey.includes('gemini') || providerKey.includes('google')) return geminiColorSvg;
   if (providerKey.includes('ollama')) return ollamaSvg;
-  if (providerKey.includes('cli') || providerKey.includes('local')) return FALLBACK_CLI_SVG;
+  if (/\b(cli|local)\b/.test(providerKey)) return FALLBACK_CLI_SVG;
 
   return FALLBACK_GENERIC_SVG;
 }
@@ -149,11 +149,18 @@ function prepareSvg(rawSvg: string, scopeId: string): string {
       .replace(new RegExp(`url\\(#${escaped}\\)`, 'g'), `url(#${scoped})`);
   }
 
-  // Fit parent wrapper cleanly while keeping aspect ratio and aria-hidden
-  svg = svg
-    .replace(/\bwidth="[^"]*"/i, 'width="100%"')
-    .replace(/\bheight="[^"]*"/i, 'height="100%"')
-    .replace(/<svg\b/i, '<svg aria-hidden="true" focusable="false"');
+  // Fit parent wrapper cleanly while keeping aspect ratio and aria-hidden.
+  // Scope width/height changes strictly to the opening <svg> tag and avoid matching stroke-width/stroke-height.
+  svg = svg.replace(/<svg\b[^>]*>/i, (openTag) => {
+    let tag = openTag.replace(/\saria-hidden="[^"]*"/i, '').replace(/\sfocusable="[^"]*"/i, '');
+    tag = /(?:^|\s)width="[^"]*"/i.test(tag)
+      ? tag.replace(/(^|\s)width="[^"]*"/i, '$1width="100%"')
+      : tag.replace(/<svg\b/i, '<svg width="100%"');
+    tag = /(?:^|\s)height="[^"]*"/i.test(tag)
+      ? tag.replace(/(^|\s)height="[^"]*"/i, '$1height="100%"')
+      : tag.replace(/<svg\b/i, '<svg height="100%"');
+    return tag.replace(/<svg\b/i, '<svg aria-hidden="true" focusable="false"');
+  });
 
   return svg;
 }

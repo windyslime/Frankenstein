@@ -41,7 +41,11 @@ export function estimateUsage(model: ModelConfig, usage: Usage): CostEstimate {
   };
   const cached = usage.cachedInputTokens ?? 0;
   const written = usage.cacheCreationTokens ?? 0;
-  count('输入', usage.inputTokens === undefined ? undefined : usage.inputTokens - cached - written, model.inputPricePer1M);
+  if (usage.inputTokens !== undefined && rate(usage.inputTokens) !== null && cached + written > usage.inputTokens) {
+    missing.push('输入缓存拆分异常');
+  } else {
+    count('输入', usage.inputTokens === undefined ? undefined : usage.inputTokens - cached - written, model.inputPricePer1M);
+  }
   count('缓存输入', cached, model.cachedInputPricePer1M);
   count('缓存写入', written, null);
   count('输出', usage.outputTokens, model.outputPricePer1M);
@@ -69,7 +73,9 @@ export function estimateRig(models: ModelConfig[]) {
   return combine(models.map(m => estimateUsage(m, { inputTokens: 800, outputTokens: 150 })));
 }
 
-export function formatCny(cost: number) {
+export function formatCny(cost: number): string {
+  if (!Number.isFinite(cost)) return '—';
+  if (cost < 0) return '-' + formatCny(-cost);
   if (cost > 0 && cost < 0.00000001) return '低于 ¥0.00000001';
   return '¥' + cost.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
 }

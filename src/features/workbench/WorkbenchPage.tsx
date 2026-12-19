@@ -1,10 +1,10 @@
 import { FolderGit2, PanelRight, Plus, SlidersHorizontal } from 'lucide-react';
 import { ActivityRail } from '../../components/layout/ActivityRail';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { modeNames, useTaskNavigation } from '../../components/layout/useTaskNavigation';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
-import { type SessionReservation, findActiveTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { type SessionReservation, coordinatorForTask, findActiveTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { ComposerBar } from './ComposerBar';
 import { ConversationStream } from './ConversationStream';
 import { RightInspectorPane } from './RightInspectorPane';
@@ -25,6 +25,12 @@ export function WorkbenchPage() {
   const activeWorkspacePath = useAppStore((s) => s.activeWorkspacePath);
   const switchWorkspacePath = useAppStore((s) => s.switchWorkspacePath);
   const createAndSwitchWorkspace = useAppStore((s) => s.createAndSwitchWorkspace);
+  const syncError = useAppStore((s) => s.syncError);
+  const clearSyncError = useAppStore((s) => s.clearSyncError);
+  const resolvedHeadModelId = useAppStore((s) => {
+    const t = findActiveTask(s.tasks, s.activeTaskId, s.mode);
+    return t ? coordinatorForTask(s, t) : s.rigSlots.head.modelId;
+  });
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -36,30 +42,69 @@ export function WorkbenchPage() {
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
   const [wsError, setWsError] = useState<string | null>(null);
+  const [wsSubmitting, setWsSubmitting] = useState(false);
+  const wsRequestIdRef = useRef(0);
+  const wsSubmittingRef = useRef(false);
+  const createSeqRef = useRef(0);
 
   const activeTask = findActiveTask(tasks, activeTaskId, mode);
   const hasModeTasks = tasks.some(t => t.mode === mode);
+  const confirmedHeadModelId = activeTask
+    ? (activeTask.coordinatorModelId || rigSlots.head.modelId)
+    : rigSlots.head.modelId;
 
-  // Keep the shared list mounted so keyboard focus, scroll and search survive.
-  useEffect(() => {
+  const closeCreateForm = () => {
+    createSeqRef.current += 1;
     setCreating(false);
     setSubmitting(false);
     setNewTitle('');
     setCreateIsolatedDir(false);
     setReservation(undefined);
     setCreateError(null);
-    setEditingWs(false);
-    setWsError(null);
+  };
+
+  // Keep the shared list mounted so keyboard focus, scroll and search survive.
+  useEffect(() => {
+    closeCreateForm();
   }, [mode]);
 
+  useEffect(() => {
+    wsRequestIdRef.current += 1;
+    wsSubmittingRef.current = false;
+    setEditingWs(false);
+    setWsInput('');
+    setWsError(null);
+    setWsSubmitting(false);
+  }, [activeTaskId, mode]);
+
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (window.innerWidth > 1100) return;
+      if (document.querySelector('[role="alertdialog"], [role="dialog"]')) return;
+      setInspectorOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectorOpen]);
+
   const workspaceLabel = activeTask?.workspaceLabel || activeWorkspacePath.split('/').filter(Boolean).at(-1) || '选择工作区';
+
+  const isWsStale = (reqId: number, startTaskId: string, startMode: typeof mode) =>
+    wsRequestIdRef.current !== reqId ||
+    useAppStore.getState().activeTaskId !== startTaskId ||
+    useAppStore.getState().mode !== startMode;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || !newTitle.trim()) return;
+    const seq = ++createSeqRef.current;
+    const startMode = mode;
     setSubmitting(true);
     const result = await createNewTask(newTitle, createIsolatedDir, reservation);
-    if (useAppStore.getState().mode !== mode) return;
+    if (createSeqRef.current !== seq || useAppStore.getState().mode !== startMode) return;
     setSubmitting(false);
     if (!result.ok) {
       setCreateError(result.error);
@@ -75,13 +120,30 @@ export function WorkbenchPage() {
   };
 
   const handlePickWorkspace = async () => {
+    if (activeTask?.running || wsSubmittingRef.current) return;
     if (window.frankensteinDesktop?.pickDirectory) {
-      const picked = await window.frankensteinDesktop.pickDirectory();
-      if (useAppStore.getState().activeTaskId !== activeTaskId || useAppStore.getState().mode !== mode) return;
-      if (picked) {
-        setWsError(null);
-        const res = await switchWorkspacePath(picked);
-        if (!res.ok) setWsError(res.error ?? '目录不可用');
+      const reqId = ++wsRequestIdRef.current;
+      const startTaskId = activeTaskId;
+      const startMode = mode;
+      wsSubmittingRef.current = true;
+      setWsSubmitting(true);
+      try {
+        const picked = await window.frankensteinDesktop.pickDirectory();
+        if (isWsStale(reqId, startTaskId, startMode)) return;
+        if (picked) {
+          setWsError(null);
+          const res = await switchWorkspacePath(picked);
+          if (isWsStale(reqId, startTaskId, startMode)) return;
+          if (!res.ok) setWsError(res.error ?? '目录不可用');
+        }
+      } catch (err) {
+        if (isWsStale(reqId, startTaskId, startMode)) return;
+        setWsError(err instanceof Error ? err.message : '选择目录失败');
+      } finally {
+        if (wsRequestIdRef.current === reqId) {
+          wsSubmittingRef.current = false;
+          setWsSubmitting(false);
+        }
       }
       return;
     }
@@ -92,26 +154,70 @@ export function WorkbenchPage() {
 
   const handleSubmitWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!wsInput.trim()) return;
-    const res = await switchWorkspacePath(wsInput.trim());
-    if (res.ok) {
-      setEditingWs(false);
-      setWsError(null);
-    } else {
-      setWsError(res.error ?? '目录不可用');
+    if (activeTask?.running || wsSubmittingRef.current || !wsInput.trim()) return;
+    const reqId = ++wsRequestIdRef.current;
+    const startTaskId = activeTaskId;
+    const startMode = mode;
+    wsSubmittingRef.current = true;
+    setWsSubmitting(true);
+    try {
+      const res = await switchWorkspacePath(wsInput.trim());
+      if (isWsStale(reqId, startTaskId, startMode)) return;
+      if (res.ok) {
+        setEditingWs(false);
+        setWsError(null);
+      } else {
+        setWsError(res.error ?? '目录不可用');
+      }
+    } catch (err) {
+      if (isWsStale(reqId, startTaskId, startMode)) return;
+      setWsError(err instanceof Error ? err.message : '目录不可用');
+    } finally {
+      if (wsRequestIdRef.current === reqId) {
+        wsSubmittingRef.current = false;
+        setWsSubmitting(false);
+      }
     }
   };
 
   const handleCreateAndSwitchWorkspace = async () => {
-    if (!wsInput.trim()) return;
-    const res = await createAndSwitchWorkspace(wsInput.trim());
-    if (res.ok) {
-      setEditingWs(false);
-      setWsError(null);
-    } else {
-      setWsError(res.error ?? '无法创建目录');
+    if (activeTask?.running || wsSubmittingRef.current || !wsInput.trim()) return;
+    const reqId = ++wsRequestIdRef.current;
+    const startTaskId = activeTaskId;
+    const startMode = mode;
+    wsSubmittingRef.current = true;
+    setWsSubmitting(true);
+    try {
+      const res = await createAndSwitchWorkspace(wsInput.trim());
+      if (isWsStale(reqId, startTaskId, startMode)) return;
+      if (res.ok) {
+        setEditingWs(false);
+        setWsError(null);
+      } else {
+        setWsError(res.error ?? '无法创建目录');
+      }
+    } catch (err) {
+      if (isWsStale(reqId, startTaskId, startMode)) return;
+      setWsError(err instanceof Error ? err.message : '无法创建目录');
+    } finally {
+      if (wsRequestIdRef.current === reqId) {
+        wsSubmittingRef.current = false;
+        setWsSubmitting(false);
+      }
     }
   };
+
+  const syncBanner = syncError && (
+    <div
+      role="alert"
+      className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--tone-danger-bg)] px-4 py-2 text-xs text-[var(--tone-danger-text)]"
+    >
+      <span className="min-w-0 break-words">同步失败：{syncError}</span>
+      <button type="button" onClick={clearSyncError} className="chrome-button shrink-0">
+        关闭
+      </button>
+    </div>
+  );
 
   const createForm = (
     <form onSubmit={handleCreate} className="sidebar-form session-create-form">
@@ -149,7 +255,7 @@ export function WorkbenchPage() {
               className="chrome-button icon-button"
               aria-label="新建会话"
               aria-expanded={creating}
-              onClick={() => setCreating((open) => !open)}
+              onClick={() => (creating ? closeCreateForm() : setCreating(true))}
               title="新建会话"
             >
               <Plus size={17} aria-hidden="true" />
@@ -164,16 +270,21 @@ export function WorkbenchPage() {
             <dl>
               {ANATOMICAL_SLOTS.map((slot) => {
                 const assignment = rigSlots[slot.id];
-                const modelId = activeTask?.runtime?.assignments[slot.id] ??
-                  (slot.id === 'head' && activeTask?.coordinatorModelId ? activeTask.coordinatorModelId : assignment.modelId);
+                const modelId = activeTask?.runtime?.assignments[slot.id] ?? (slot.id === "head" ? resolvedHeadModelId : (activeTask?.slotAssignments?.[slot.id]?.modelId ?? assignment.modelId));
                 const model = models.find((item) => item.id === modelId);
                 const role = (activeTask?.mode ?? mode) === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
+                const headPending = Boolean(
+                  activeTask && slot.id === 'head' && resolvedHeadModelId !== confirmedHeadModelId,
+                );
                 return (
                   <div key={slot.id} data-running={activeTask?.running && !activeTask.paused && (assignment.runtimeStatus === 'running' || assignment.runtimeStatus === 'reviewing')}>
                     <dt>{role}</dt>
                     <dd title={model?.name}>
                       {model && <ProviderBrandIcon providerId={model.providerId} modelId={model.modelId} name={model.name} className="size-3 shrink-0" />}
                       <span>{model?.name ?? '未分配'}</span>
+                      {headPending && (
+                        <span className="ml-1 text-[10px] text-[var(--tone-warn-text)]">待切换</span>
+                      )}
                     </dd>
                   </div>
                 );
@@ -183,9 +294,12 @@ export function WorkbenchPage() {
                 return (
                   <div key={cr.id}>
                     <dt title={cr.reason}>{cr.roleTitle}</dt>
-                    <dd title={cr.modelName}>
+                    <dd
+                      title={model ? model.name : `${cr.modelName}（不可用）`}
+                      className={model ? undefined : 'text-[var(--text-muted)]'}
+                    >
                       {model && <ProviderBrandIcon providerId={model.providerId} modelId={model.modelId} name={model.name} className="size-3 shrink-0" />}
-                      <span>{cr.modelName}</span>
+                      <span>{model ? model.name : `${cr.modelName}（不可用）`}</span>
                     </dd>
                   </div>
                 );
@@ -200,8 +314,9 @@ export function WorkbenchPage() {
             <button
               type="button"
               className="workspace-folder chrome-button"
+              disabled={Boolean(activeTask?.running) || wsSubmitting}
               onClick={() => void handlePickWorkspace()}
-              title={activeTask?.workspacePath || activeWorkspacePath || '切换本地项目目录'}
+              title={activeTask?.running ? '任务运行中，暂不可切换工作区' : activeTask?.workspacePath || activeWorkspacePath || '切换本地项目目录'}
               aria-label={`切换本地项目目录，当前为 ${workspaceLabel}`}
             >
               <FolderGit2 size={15} aria-hidden="true" />
@@ -213,11 +328,12 @@ export function WorkbenchPage() {
             </p>}
             {editingWs && (
               <form onSubmit={handleSubmitWorkspace} className="sidebar-form">
-                <input autoFocus aria-label="本地项目目录" value={wsInput} onChange={(event) => setWsInput(event.target.value)} placeholder="/path/to/repo" />
+                <input autoFocus disabled={wsSubmitting} aria-label="本地项目目录" value={wsInput} onChange={(event) => setWsInput(event.target.value)} placeholder="/path/to/repo" />
                 <div className="flex items-center gap-1.5">
-                  <button type="submit" className="chrome-button primary-button">切换</button>
+                  <button type="submit" disabled={wsSubmitting || !wsInput.trim()} className="chrome-button primary-button">切换</button>
                   <button
                     type="button"
+                    disabled={wsSubmitting || !wsInput.trim()}
                     className="chrome-button"
                     onClick={() => void handleCreateAndSwitchWorkspace()}
                   >
@@ -233,6 +349,7 @@ export function WorkbenchPage() {
 
       {!activeTask ? (
         <main className="app-content empty-workspace">
+          {syncBanner}
           <h1>{hasModeTasks ? `${modeNames[mode]}会话均已归档` : '还没有会话'}</h1>
           {hasModeTasks ? <p>在会话记录中选择「已归档」即可恢复会话。</p>
             : tasks.length > 0 && <p>在{modeNames[mode]}模式中新建会话，或从左侧打开其他模式的任务。</p>}
@@ -263,6 +380,7 @@ export function WorkbenchPage() {
               <PanelRight size={17} aria-hidden="true" /> <span>任务详情</span>
             </button>
           </header>
+          {syncBanner}
           <div className="conversation-editor" key={activeTask.id}>
             <main className="conversation-document">
               <ConversationStream task={activeTask} modeNotice={notice} onOpenEvidence={() => {

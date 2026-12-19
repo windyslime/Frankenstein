@@ -1,5 +1,6 @@
 import { formatCny } from '../../services/pricing';
 import type { AcceptanceCheck, Delivery } from '../../types/domain';
+import { useState } from 'react';
 
 const names = { fast: '快速单路', standard: '标准复核', cooperate: '协作分工', compete: '同题竞争' };
 
@@ -13,6 +14,7 @@ export const proofNames: Record<NonNullable<AcceptanceCheck['requires']>, string
 };
 
 export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
+  const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
   return (
     <section aria-label="验收证据" className="mb-3 space-y-2 text-xs">
       <div className="flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
@@ -98,15 +100,24 @@ export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
                 {e.log}
               </pre>
               {e.screenshot && (
-                <img
-                  alt={e.label}
-                  loading="lazy"
-                  className="my-2 max-w-full rounded"
-                  src={
-                    '/api/evidence/' +
-                    e.screenshot.split(/[\\/]/).slice(-2).map(encodeURIComponent).join('/')
-                  }
-                />
+                failedIds[`${c.id}:${e.id}`] ? (
+                  <p role="status" className="my-2 text-[11px] text-[var(--text-muted)]">
+                    截图加载失败，无法预览（{e.label}）
+                  </p>
+                ) : (
+                  <img
+                    alt={e.label}
+                    loading="lazy"
+                    className="my-2 max-w-full rounded"
+                    onError={() =>
+                      setFailedIds((prev) => ({ ...prev, [`${c.id}:${e.id}`]: true }))
+                    }
+                    src={
+                      '/api/evidence/' +
+                      e.screenshot.split(/[\\/]/).slice(-2).map(encodeURIComponent).join('/')
+                    }
+                  />
+                )
               )}
             </details>
           ))}

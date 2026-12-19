@@ -87,6 +87,7 @@ export const SLOT_ORDER_LEFT: AnatomicalSlotId[] = ['head', 'throat', 'right_arm
 export const SLOT_ORDER_RIGHT: AnatomicalSlotId[] = ['eyes', 'chest', 'left_arm', 'legs'];
 
 export const ASSEMBLY_PRESET_ID = 'from-scratch';
+export const CUSTOM_PRESET_ID = 'custom';
 
 export const RIG_PRESETS: RigPreset[] = [
   {
@@ -174,9 +175,19 @@ export function createEmptyRig(): Record<AnatomicalSlotId, RigSlotAssignment> {
 // A preset is selectable only if every primary assignment resolves to
 // the user's catalog. Never install a placeholder or choose an unrelated model.
 export function availablePresets(models: ModelConfig[]): RigPreset[] {
-  const resolve = (id: string | null) => id && models.find(m =>
-    m.id === id || m.modelId.toLowerCase().replaceAll('.', '-') === id,
-  )?.id || null;
+  const normalize = (value: string) => value.toLowerCase().replaceAll('.', '-');
+  const resolve = (id: string | null) => {
+    if (!id) return null;
+    const target = normalize(id);
+    return (
+      models.find((m) => m.id === id) ??
+      models.find((m) => normalize(m.modelId) === target) ??
+      models.find((m) => {
+        const bare = m.modelId.split('/').at(-1);
+        return bare ? normalize(bare) === target : false;
+      })
+    )?.id ?? null;
+  };
   return RIG_PRESETS.flatMap(preset => {
     const assignments = { ...preset.assignments };
     for (const { id } of ANATOMICAL_SLOTS) {

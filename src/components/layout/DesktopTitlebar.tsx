@@ -30,11 +30,43 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
   const setActiveNav = useAppStore((s) => s.setActiveNav);
 
   const tierMeta = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier) ?? PERMISSION_TIERS[1];
-  const isElectron = Boolean(window.frankensteinDesktop?.isElectron);
-  const hasMacTitlebar = isElectron && /Mac/.test(navigator.platform);
+  const desktop = (typeof window !== 'undefined' ? window.frankensteinDesktop : undefined) as (
+    typeof window.frankensteinDesktop & {
+      platform?: string;
+      isFullScreen?: () => Promise<boolean>;
+      onFullScreenChange?: (callback: (isFullScreen: boolean) => void) => () => void;
+    }
+  ) | undefined;
+  const isElectron = Boolean(desktop?.isElectron);
+  const isMac = desktop?.platform
+    ? desktop.platform === 'darwin'
+    : /Mac/i.test(navigator.platform ?? '') || /Mac/i.test(navigator.userAgent ?? '');
+  const hasMacTitlebar = isElectron && isMac;
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!hasMacTitlebar) {
+      setIsFullscreen(false);
+      return;
+    }
+    let active = true;
+    let receivedEvent = false;
+    const bridge = (typeof window !== 'undefined' ? window.frankensteinDesktop : undefined) as typeof desktop;
+    bridge?.isFullScreen?.().then((value) => {
+      if (active && !receivedEvent) setIsFullscreen(Boolean(value));
+    }).catch(() => {});
+    const unsubscribe = bridge?.onFullScreenChange?.((value) => {
+      receivedEvent = true;
+      if (active) setIsFullscreen(Boolean(value));
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [hasMacTitlebar]);
 
   return (
-    <header className="app-titlebar app-drag-region" data-mac={hasMacTitlebar}>
+    <header className="app-titlebar app-drag-region" data-mac={hasMacTitlebar && !isFullscreen}>
       {/* Electron applies draggable regions in DOM order. Keep both gradients before the controls. */}
       <span className="titlebar-tint" aria-hidden="true" />
       <div className="app-identity">

@@ -1,5 +1,5 @@
 import { ChevronDown, GripVertical, Plus, Search, X } from 'lucide-react';
-import { DragEvent, type Ref, useEffect, useMemo, useState } from 'react';
+import { DragEvent, type Ref, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { ModelIdField } from '../../components/ui/ModelIdField';
 import { ModelPriceFields, readPrices } from '../../components/ui/ModelPriceFields';
@@ -37,12 +37,80 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
   const [newName, setNewName] = useState('');
   const [newModelId, setNewModelId] = useState('');
   const [newEffectiveCtx, setNewEffectiveCtx] = useState('96000');
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const addTriggerRef = useRef<HTMLButtonElement>(null);
+  const modalFormRef = useRef<HTMLFormElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  const resetModalForm = useCallback(() => {
+    setNewName('');
+    setNewModelId('');
+    setNewEffectiveCtx('96000');
+    setFormError(null);
+  }, []);
+
+  const closeModal = useCallback(() => {
+    resetModalForm();
+    setModalOpen(false);
+  }, [resetModalForm]);
+
+  useEffect(() => {
+    if (!open && modalOpen) {
+      closeModal();
+    }
+  }, [open, modalOpen, closeModal]);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    nameInputRef.current?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeModal();
+        return;
+      }
+      if (e.key === 'Tab' && modalFormRef.current) {
+        const focusable = Array.from(
+          modalFormRef.current.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey && (active === first || !modalFormRef.current.contains(active))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (active === last || !modalFormRef.current.contains(active))) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      const restoreTarget = prevFocusRef.current?.isConnected ? prevFocusRef.current : addTriggerRef.current;
+      if (restoreTarget?.isConnected && restoreTarget.offsetParent !== null) {
+        restoreTarget.focus();
+      }
+    };
+  }, [modalOpen, closeModal]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (modalOpen) setModalOpen(false);
-        else if (selectedCandidateModelId) setSelectedCandidateModelId(null);
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !e.defaultPrevented && !modalOpen && selectedCandidateModelId) {
+        setSelectedCandidateModelId(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -108,32 +176,64 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
 
   const handleQuickCreate = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!provider || !newName.trim() || !newModelId.trim()) return;
+    const trimmedName = newName.trim();
+    const trimmedModelId = newModelId.trim();
+    if (!provider) {
+      setFormError('请先选择可用服务商。');
+      return;
+    }
+    if (!trimmedName) {
+      setFormError('请输入模型名称。');
+      return;
+    }
+    if (!trimmedModelId) {
+      setFormError('请输入 Model ID。');
+      return;
+    }
     const eff = Math.max(8000, Number(newEffectiveCtx) || 64000);
-    const created = addModel({
-      providerId: provider.id,
-      name: newName.trim(),
-      modelId: newModelId.trim(),
-      maxContextTokens: eff * 2,
-      effectiveContextTokens: eff,
-      toolCalls: true,
-      reasoning: true,
-      localCli: provider.protocol === 'local-cli',
-      prices: readPrices(e.currentTarget),
-    });
-    if (selectedSlotId) {
+    setFormError(null);
+    let created: ModelConfig;
+    try {
+      created = addModel({
+        providerId: provider.id,
+        name: trimmedName,
+        modelId: trimmedModelId,
+        maxContextTokens: eff * 2,
+        effectiveContextTokens: eff,
+        toolCalls: true,
+        reasoning: true,
+        localCli: provider.protocol === 'local-cli',
+        prices: readPrices(e.currentTarget),
+      });
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : '添加模型失败，请检查填写内容。');
+      return;
+    }
+    if (selectedSlotId && !rigSlots[selectedSlotId]?.locked) {
       assignModelToSlot(selectedSlotId, created.id);
     }
-    setNewName('');
-    setNewModelId('');
-    setModalOpen(false);
+    closeModal();
   };
 
   return (
+    <>
     <aside id="rig-model-catalog" aria-label="可用模型栏" className="model-catalog" hidden={!open}>
       <div className="catalog-title">
         <h2>可用模型 <span className="tabular-nums">{groupedModels.total}</span></h2>
-        <button type="button" onClick={() => providers.length ? setModalOpen(true) : setActiveNav('providers')} className="chrome-button" aria-label="添加可用模型">
+        <button
+          ref={addTriggerRef}
+          type="button"
+          onClick={() => {
+            if (providers.length) {
+              resetModalForm();
+              setModalOpen(true);
+            } else {
+              setActiveNav('providers');
+            }
+          }}
+          className="chrome-button"
+          aria-label="添加可用模型"
+        >
           <Plus size={15} aria-hidden="true" /> 添加
         </button>
       </div>
@@ -234,16 +334,22 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
           </section>
         ))}
       </div>
+    </aside>
 
-      {/* Quick Add Model Modal */}
+      {/* Quick Add Model Modal rendered outside hidden aside */}
       {modalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="quick-add-model-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          className="app-no-drag fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closeModal();
+          }}
         >
           <form
+            ref={modalFormRef}
+            noValidate
             onSubmit={handleQuickCreate}
             className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
           >
@@ -257,7 +363,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
               <button
                 type="button"
                 aria-label="关闭窗口"
-                onClick={() => setModalOpen(false)}
+                onClick={closeModal}
                 className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -265,6 +371,18 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
             </div>
 
             <div className="space-y-3 p-4 text-xs">
+              {formError && (
+                <p
+                  role="alert"
+                  className="rounded-lg border px-2.5 py-2 text-[var(--tone-danger-text)]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--tone-danger-text) 35%, transparent)',
+                    backgroundColor: 'var(--tone-danger-bg)',
+                  }}
+                >
+                  {formError}
+                </p>
+              )}
               <div>
                 <label
                   htmlFor="qa-provider"
@@ -276,7 +394,11 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                   <select
                     id="qa-provider"
                     value={provider?.id ?? ''}
-                    onChange={(e) => setNewProviderId(e.target.value)}
+                    onChange={(e) => {
+                      setNewProviderId(e.target.value);
+                      setNewModelId('');
+                      setFormError(null);
+                    }}
                     className="select-clean w-full cursor-pointer rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 pr-7 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                   >
                     {providers.map((p) => (
@@ -301,9 +423,13 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                 </label>
                 <input
                   id="qa-name"
+                  ref={nameInputRef}
                   required
                   value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
+                  onChange={(e) => {
+                    setNewName(e.target.value);
+                    setFormError(null);
+                  }}
                   placeholder="例如：MiniMax-M4-Pro"
                   className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
@@ -320,7 +446,10 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                   id="qa-model-id"
                   provider={provider}
                   value={newModelId}
-                  onChange={setNewModelId}
+                  onChange={(value) => {
+                    setNewModelId(value);
+                    setFormError(null);
+                  }}
                   placeholder="例如：MiniMax-M4"
                   className="font-mono-num w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
@@ -349,7 +478,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
             <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={closeModal}
                 className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)]"
               >
                 取消
@@ -364,6 +493,6 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
           </form>
         </div>
       )}
-    </aside>
+    </>
   );
 }
