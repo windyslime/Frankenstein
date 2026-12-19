@@ -60,10 +60,18 @@ function loadApp(win) {
 }
 
 // Electron can both emit did-fail-load and reject loadURL for one navigation.
-const recovering = new WeakSet();
-async function showRecoveryDialog(win, { title, message, detail, canWait = false }) {
-  if (win.isDestroyed() || recovering.has(win)) return;
-  recovering.add(win);
+const recovering = new WeakMap();
+async function showRecoveryDialog(win, issue) {
+  if (win.isDestroyed()) return;
+  const { title, message, detail, canWait = false } = issue;
+  const active = recovering.get(win);
+  if (active) {
+    // A renderer can die while the unresponsive dialog still offers "wait".
+    if (active.canWait && !canWait && (!active.next || issue.crashed)) active.next = issue;
+    return;
+  }
+  const pending = { canWait };
+  recovering.set(win, pending);
   const buttons = canWait ? ['重新加载', '继续等待', '退出'] : ['重新加载', '退出'];
   const options = {
     type: 'error',
@@ -86,6 +94,7 @@ async function showRecoveryDialog(win, { title, message, detail, canWait = false
   if (win.isDestroyed()) return;
   if (response === 0) loadApp(win);
   else if (response === buttons.length - 1) app.quit();
+  else if (pending.next) void showRecoveryDialog(win, pending.next);
 }
 
 let TARGET_URL;
@@ -177,6 +186,7 @@ function createMainWindow() {
     if (win.isDestroyed() || details.reason === 'clean-exit') return;
     showRecoveryDialog(win, {
       title: '渲染进程异常退出',
+      crashed: true,
       message: '界面已停止运行',
       detail: `原因：${details.reason}（退出码 ${details.exitCode}）`,
     });

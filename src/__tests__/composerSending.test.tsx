@@ -24,6 +24,25 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each(['deepseek:deepseek-flash', null])('never defaults a new session to a gateway when the head is %s', async modelId => {
+  const { rigSlots } = useAppStore.getState();
+  const gateway = { ...first, id: 'gateway:deepseek-flash', providerId: 'gateway', modelId: 'deepseek-flash' };
+  useAppStore.setState({
+    backendConnected: false, models: [gateway],
+    providers: [{ ...useAppStore.getState().providers[0], id: 'gateway' }],
+    rigSlots: { ...rigSlots, head: { ...rigSlots.head, modelId } },
+  });
+  expect(await useAppStore.getState().createNewTask('新项目')).toMatchObject({ ok: true });
+  expect(useAppStore.getState().tasks[0].coordinatorModelId).toBe('');
+  useAppStore.setState({ backendConnected: true });
+  render(<WorkbenchPage />);
+  edit('保留草稿');
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: gateway.id } });
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+  expect(input()).toHaveValue('保留草稿');
+});
+
 it('uses the active session’s confirmed coordinator for current roles and replay', () => {
   const { tasks, rigSlots } = useAppStore.getState();
   const event = { ...task.ledger[0], actor: '主控', model: next.name, detail: '本轮完成' };

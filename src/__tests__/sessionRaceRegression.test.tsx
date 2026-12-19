@@ -353,7 +353,7 @@ it('ignores a memory clearance response after the workspace changes', async () =
   expect(useAppStore.getState().tasks[0]).toBe(moved);
 });
 
-async function connectSessionStore() {
+function setupSessionBackend() {
   const state = useAppStore.getState();
   const snapshot = {
     providers: state.providers, models: state.models, tasks: state.tasks, rigSlots: state.rigSlots,
@@ -376,11 +376,35 @@ async function connectSessionStore() {
     constructor() { super(); sources.push(this); }
   }
   vi.stubGlobal('EventSource', Stream);
-  await state.hydrateFromBackend();
+  return { sources, fetcher };
+}
+
+async function connectSessionStore() {
+  const { sources, fetcher } = setupSessionBackend();
+  await useAppStore.getState().hydrateFromBackend();
   expect(useAppStore.getState().backendConnected).toBe(true);
   sources[0].onopen?.();
   return { source: sources[0], sources, fetcher };
 }
+
+it('prevents volatile desktop saves until the first successful bootstrap', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('frankensteinDesktop', { isElectron: true });
+  useAppStore.setState({ backendConnected: false });
+  const { sources, fetcher } = setupSessionBackend();
+  fetcher.mockRejectedValueOnce(new Error('daemon starting'));
+  const state = useAppStore.getState();
+  const pending = state.hydrateFromBackend();
+  expect(await state.createNewTask('连接中')).toMatchObject({ ok: false });
+  await pending;
+  expect(await state.createNewTask('等待重试')).toMatchObject({ ok: false });
+  expect(useAppStore.getState().tasks).toBe(state.tasks);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(30_000);
+  sources[0].onopen?.();
+  expect(useAppStore.getState()).toMatchObject({ backendConnected: true, backendReconnecting: false });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
 
 it('keeps the new session form intact instead of accepting a volatile task during a disconnect', async () => {
   const { source, fetcher } = await connectSessionStore();

@@ -357,6 +357,7 @@ function scheduleBootstrap() {
 let workspaceSwitchSeq = 0;
 let remoteMutationDepth = 0;
 const reconnectNotice = '本地引擎正在重连，请稍后重试。';
+const isDesktop = () => typeof window !== 'undefined' && window.frankensteinDesktop?.isElectron === true;
 let customProviderSeq = 0;
 const testSeqByProvider = new Map<string, number>();
 const syncSeqByProvider = new Map<string, number>();
@@ -431,7 +432,7 @@ export const useAppStore = create<AppState>()(
       theme: 'light',
       onboardingCompleted: false,
       backendConnected: false,
-      backendReconnecting: false,
+      backendReconnecting: isDesktop(),
       supportsModelEdits: false,
       activeWorkspacePath: '',
       defaultWorkspacePath: '',
@@ -494,6 +495,9 @@ export const useAppStore = create<AppState>()(
       hydrateFromBackend: async () => {
         cancelBootstrap();
         const seq = hydrateSeq;
+        if (isDesktop() && !get().backendConnected && !get().backendReconnecting) {
+          set({ backendReconnecting: true });
+        }
         const data = await fetchBootstrap();
         if (seq !== hydrateSeq) return;
         if (!data?.settings || !Array.isArray(data.tasks) || !Array.isArray(data.models) ||
@@ -1251,7 +1255,8 @@ export const useAppStore = create<AppState>()(
           wsPath = created.workspace.path;
         }
         const models = availableModels(state);
-        const headModel = models.find(m => m.id === state.rigSlots.head.modelId) ?? models[0];
+        // Catalog order cannot authorize a replacement for an unavailable coordinator.
+        const headModel = models.find(m => m.id === state.rigSlots.head.modelId);
         const headModelId = headModel?.id ?? '';
         const execModel =
           models.find((m) => m.id === state.rigSlots.right_arm.modelId) ??
