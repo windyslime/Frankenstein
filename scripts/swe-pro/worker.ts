@@ -3,7 +3,9 @@ import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { FrankensteinDatabase } from '../../server/db';
 import { SecretVault } from '../../server/keychain';
-import { FrankensteinOrchestrator } from '../../server/orchestrator';
+import { EvaluationEngine, usage } from '../evaluation/engine';
+import type { IsolatedCommand } from '../../server/tools';
+import type { CommandExecutionResult } from '../../server/policy';
 import type { ModelConfig, ProviderConfig, TaskRecord } from '../../src/types/domain';
 
 export interface Config {
@@ -17,6 +19,20 @@ const send = (value: unknown) => process.stdout.write(JSON.stringify(value) + '\
 const api = 'http://127.0.0.1/v1';
 const replies = new Map<number, (response: Response) => void>();
 let seq = 0;
+const checks = new Map<number, (output: CommandExecutionResult) => void>();
+const verify: IsolatedCommand = (command, directory, timeoutMs, signal) => {
+  signal.throwIfAborted();
+  const id = ++seq;
+  return new Promise((resolve, reject) => {
+    const cancel = () => { checks.delete(id); reject(new Error('aborted')); };
+    signal.addEventListener('abort', cancel, { once: true });
+    checks.set(id, result => {
+      signal.removeEventListener('abort', cancel);
+      resolve(result);
+    });
+    send({ id, verify: { command, directory, timeoutMs: Math.min(timeoutMs, 300_000), workdir: process.cwd() } });
+  });
+};
 globalThis.fetch = async (url, init) => {
   if (String(url) !== api + '/chat/completions' || typeof init?.body !== 'string') {
     throw new Error('Offline evaluation');
@@ -45,7 +61,7 @@ async function work({ provider, models, slots, instruction }: Config) {
     db.saveModels(models);
     db.saveRigSlots(slots);
     db.saveSettings({ activePermissionTier: 'turbo', mode: 'frankenstein' });
-    const engine = new FrankensteinOrchestrator(db, vault);
+    const engine = new EvaluationEngine(db, vault, verify);
     const task: TaskRecord = {
       id: 'pro', title: 'Repository task', mode: 'frankenstein', state: '新建', paused: false,
       workspacePath, workspaceLabel: workspacePath, branchOrCollection: '', worktreeCount: 0,
@@ -63,13 +79,13 @@ async function work({ provider, models, slots, instruction }: Config) {
       '测试角色运行最相关的本地检查，审查者对照原文及实际 diff 核对。只为具体缺陷返工。',
       '不要提交 Git、改测试来绕过失败、生成说明文档或留下临时文件。直接在工作区留下最终补丁。',
     ].join('\n');
-    const done = await engine.runTaskTurn(task.id, guide + '\n\n' + instruction);
+    const done = await engine.runRegistered(task.id, guide + '\n\n' + instruction);
     if (!done) throw new Error('No task result');
     const agents = done.stream.filter(item => item.kind === 'agent').map(item => ({
       slot: item.slotId, model: item.modelName, source: item.executionSource, tokens: item.tokens,
       tools: item.toolCalls?.map(t => ({ label: t.label, status: t.status })),
     }));
-    send({ done: { state: done.state, agents, usageEvents: done.ledger.filter(e => e.type === 'usage').length } });
+    send({ done: { ...usage(done), agents, unresolved: done.brief.openQuestions.length } });
   } finally {
     db.close();
   }
@@ -83,6 +99,9 @@ input.on('line', line => {
       console.error(error);
       process.exitCode = 1;
     }).finally(() => { input.close(); process.stdin.pause(); });
+  } else if (message.result) {
+    checks.get(message.id)?.(message.result);
+    checks.delete(message.id);
   } else {
     replies.get(message.id)?.(new Response(message.body, { status: message.status }));
     replies.delete(message.id);

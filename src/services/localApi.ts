@@ -46,7 +46,7 @@ export async function fetchBootstrap(): Promise<BootstrapPayload | null> {
   }
 }
 
-export async function syncStateToBackend(payload: Record<string, unknown>): Promise<string | undefined> {
+export async function syncStateToBackend(payload: Record<string, unknown>, acknowledge?: (version:string)=>void): Promise<string | undefined> {
   try {
     const res = await fetch('/api/state/sync', {
       method: 'PUT',
@@ -55,6 +55,11 @@ export async function syncStateToBackend(payload: Record<string, unknown>): Prom
     });
     const data = await res.json();
     if (!res.ok || data.ok !== true) return data.error || '本地引擎未确认设置同步';
+    if (acknowledge) {
+      if (typeof data.configuration!=='string' || !/^[a-f0-9]{64}$/.test(data.configuration))
+        return '本地引擎未确认权限与角色版本，请刷新后再发送';
+      acknowledge(data.configuration);
+    }
   } catch {
     return '无法同步设置，请检查本地引擎连接';
   }
@@ -133,7 +138,7 @@ export async function apiSyncProviderModels(providerId: string): Promise<{
 export async function apiInspectWorkspace(
   targetPath: string,
   taskId?: string,
-): Promise<{ ok: boolean; workspace?: WorkspaceInspection; error?: string }> {
+): Promise<{ ok: boolean; workspace?: WorkspaceInspection; task?: TaskRecord; error?: string }> {
   try {
     const res = await fetch('/api/workspace/inspect', {
       method: 'POST',
@@ -142,11 +147,11 @@ export async function apiInspectWorkspace(
     });
     const data = (await res.json()) as {
       ok?: boolean;
-      workspace?: WorkspaceInspection;
+      workspace?: WorkspaceInspection; task?: TaskRecord;
       error?: string;
     };
     if (!res.ok) return { ok: false, error: data.error || '无法读取该目录' };
-    return { ok: true, workspace: data.workspace };
+    return { ok: true, workspace: data.workspace, task: data.task };
   } catch {
     return { ok: false, error: '本地引擎未连接' };
   }
@@ -154,7 +159,7 @@ export async function apiInspectWorkspace(
 
 export async function apiCreateWorkspace(
   input: { name: string; taskId?: never } | { path: string; taskId: string },
-): Promise<{ ok: boolean; workspace?: WorkspaceInspection; error?: string }> {
+): Promise<{ ok: boolean; workspace?: WorkspaceInspection; task?: TaskRecord; error?: string }> {
   try {
     const res = await fetch('/api/workspace/create', {
       method: 'POST',
@@ -163,13 +168,13 @@ export async function apiCreateWorkspace(
     });
     const data = (await res.json()) as {
       ok?: boolean;
-      workspace?: WorkspaceInspection;
+      workspace?: WorkspaceInspection; task?: TaskRecord;
       error?: string;
     };
     if (!res.ok || data.ok !== true || !data.workspace?.path?.trim()) {
       return { ok: false, error: data.error || '无法确认新目录的路径' };
     }
-    return { ok: true, workspace: data.workspace };
+    return { ok: true, workspace: data.workspace, task: data.task };
   } catch {
     return { ok: false, error: '本地引擎未连接' };
   }
@@ -211,12 +216,15 @@ export async function apiCreateTask(task: TaskRecord): Promise<{ task: TaskRecor
 }
 
 export async function apiSendTaskMessage(
-  taskId: string, message: string | TaskDecision, selection: { coordinatorModelId: string; turnCount: number },
+  taskId: string, message: string | TaskDecision, selection: { coordinatorModelId: string; turnCount: number }, workspacePath?: string, optionsVersion = 0, configuration?: string,
 ): Promise<string | undefined> {
   try {
     const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/messages`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-frankenstein-workflow': '2' },
+      headers: { 'content-type': 'application/json', 'x-frankenstein-workflow': '2',
+        'x-frankenstein-options': String(optionsVersion),
+        ...(configuration ? { 'x-frankenstein-configuration':configuration } : {}),
+        ...(workspacePath ? { 'x-frankenstein-workspace': encodeURIComponent(workspacePath) } : {}) },
       body: JSON.stringify({ ...selection, ...(typeof message === 'string' ? { content: message } : { decision: message }) }),
     });
     const data = await res.json();
@@ -232,13 +240,13 @@ export async function apiSendTaskMessage(
 }
 
 export async function apiControlTask(
-  { id, turnCount }: TaskRecord, action: TaskControlAction,
+  { id, turnCount, runtime }: TaskRecord, action: TaskControlAction,
 ): Promise<{ task: TaskRecord } | { error: string }> {
   try {
     const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/${action}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ turnCount }),
+      body: JSON.stringify({ turnCount, runId: runtime?.runId, seq: runtime?.recovery ? runtime.seq : undefined }),
     });
     const data = await res.json() as { ok?: boolean; task?: TaskRecord; aborted?: boolean; error?: string };
     const { task } = data;
@@ -283,11 +291,15 @@ export async function apiResolvePermission(
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ decision, scope }),
+        signal: AbortSignal.timeout(10000),
       },
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as { task?: TaskRecord };
-    return data.task ?? null;
+    const data = (await res.json()) as { ok?: boolean; task?: TaskRecord };
+    const permission = data.task?.stream?.find(s=>s.id===itemId)?.permission;
+    if (data.ok !== true || data.task?.id !== taskId || permission?.decision !== decision || permission.scope !== scope)
+      return null;
+    return data.task;
   } catch {
     return null;
   }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createFrankensteinServer } from '../../server/index';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import {
   extractExcludedExecutorPattern,
   filterExecutorPool,
@@ -223,7 +223,7 @@ describe('A+C Action-Skill Scoring Engine & Adaptive Character Routing', () => {
     const wsA = makeTempDir('frankenstein-ws-a-');
     const wsB = makeTempDir('frankenstein-ws-b-');
     const dataDir = makeTempDir('frankenstein-data-iso-');
-    const instance = createFrankensteinServer({ dataDir, defaultWorkspace: wsA });
+    const instance = createHistoricalReplayServer({ dataDir, defaultWorkspace: wsA });
 
     const models = INITIAL_MODELS.map((m) => ({ ...m, providerId: 'mock-provider' }));
     const headModel = models.find((m) => m.id === 'claude-opus-4-6')!;
@@ -451,7 +451,7 @@ describe('A+C Action-Skill Scoring Engine & Adaptive Character Routing', () => {
     process.env.FRANKENSTEIN_DISABLE_KEYCHAIN = '1';
     const wsDir = makeTempDir('frankenstein-escalate-');
     const dataDir = makeTempDir('frankenstein-data-esc-');
-    const instance = createFrankensteinServer({ dataDir, defaultWorkspace: wsDir });
+    const instance = createHistoricalReplayServer({ dataDir, defaultWorkspace: wsDir });
 
     const models = INITIAL_MODELS.map((m) => ({ ...m, providerId: 'mock-provider' }));
     const stuckModel = models.find((m) => m.id === 'gpt-5-2-codex')!;

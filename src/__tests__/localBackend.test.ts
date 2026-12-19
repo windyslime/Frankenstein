@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import { createFrankensteinServer } from '../../server/index';
 import { evaluateCommandPolicy } from '../../server/policy';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
@@ -178,7 +179,7 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
   ])('handles coordinator decisions for $name through the message API', async (scenario) => {
     process.env.FRANKENSTEIN_DISABLE_KEYCHAIN = '1';
     const dataDir = makeTempDir();
-    const instance = createFrankensteinServer({ dataDir, defaultWorkspace: process.cwd() });
+    const instance = createHistoricalReplayServer({ dataDir, defaultWorkspace: process.cwd() });
     const requests: { model: string; messages: { content: string }[] }[] = [];
     const models = INITIAL_MODELS.map((model) => ({ ...model, providerId: 'test-provider' }));
     const coordinator = models.find((model) => model.id === 'claude-opus-4-6')!;
@@ -272,7 +273,7 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
 
   it('ends a request about assignments when no coordinator provider is available', async () => {
     process.env.FRANKENSTEIN_DISABLE_KEYCHAIN = '1';
-    const instance = createFrankensteinServer({ dataDir: makeTempDir(), defaultWorkspace: process.cwd() });
+    const instance = createHistoricalReplayServer({ dataDir: makeTempDir(), defaultWorkspace: process.cwd() });
     try {
       const task = structuredClone(INITIAL_TASKS[0]);
       instance.db.saveTask(task);
@@ -294,7 +295,7 @@ describe('Frankenstein Real Local Backend & Policy Engine', () => {
     const dataDir = makeTempDir();
     const repoDir = process.cwd();
 
-    const instance1 = createFrankensteinServer({
+    const instance1 = createHistoricalReplayServer({
       dataDir,
       defaultWorkspace: repoDir,
     });

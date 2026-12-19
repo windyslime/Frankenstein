@@ -1,0 +1,75 @@
+import readline from 'node:readline';
+import { stripVTControlCharacters } from 'node:util';
+import type { Readable, Writable } from 'node:stream';
+import { isPermissionTier } from '../src/data/initialPolicies';
+import type { PermissionTierId, TaskRecord } from '../src/types/domain';
+
+export function parseRun([prompt, ...args]: string[]) {
+  if (!prompt?.trim() || prompt.startsWith('--')) throw new Error('请先填写任务描述');
+  let policy: PermissionTierId | undefined;
+  let workspace: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    const eq = token.indexOf('=');
+    const name = eq < 0 ? token : token.slice(0,eq);
+    const value = eq < 0 ? args[++i] : token.slice(eq+1);
+    if (!value?.trim() || value.startsWith('--')) throw new Error('参数缺少值 ' + name);
+    if (name === '--policy' && policy === undefined && isPermissionTier(value)) policy = value;
+    else if (name === '--workspace' && workspace === undefined) workspace = value;
+    else throw new Error('无效或重复的参数 ' + name + '。权限支持 review、sandbox、auto、turbo');
+  }
+  return { prompt: prompt.trim(), policy, workspace };
+}
+
+export function ask(input: Readable, output: Writable, question: string, signal?: AbortSignal) {
+  return new Promise<string>(resolve => {
+    if (input.destroyed || input.readableEnded || signal?.aborted) return resolve('');
+    const rl = readline.createInterface({ input, output });
+    const close = () => rl.close();
+    const finish = (answer: string) => {
+      signal?.removeEventListener('abort', close);
+      resolve(answer);
+    };
+    rl.once('close', () => finish(''));
+    rl.once('SIGINT', close);
+    signal?.addEventListener('abort', close, {once:true});
+    rl.question(question, answer => { finish(answer); close(); });
+  });
+}
+
+// Exactly one live question, even when both executors request permission
+// together. A decision in another window cancels the corresponding prompt.
+export function permissionQueue(input: Readable, output: Writable, interactive: boolean,
+  decide: (id:string, decision:'approved'|'rejected') => void) {
+  const pending = new Map<string, string>();
+  const answered = new Set<string>();
+  let active: { id:string; controller:AbortController } | undefined;
+  const next = async () => {
+    if (active) return;
+    while (pending.size) {
+      const [id, detail] = pending.entries().next().value!;
+      const controller = new AbortController();
+      active = {id,controller};
+      const answer = interactive
+        ? await ask(input,output,'\n需要确认权限 ' + detail + '\n仅允许这一次吗？[y/N] ',controller.signal)
+        : '';
+      if (!interactive) output.write('非交互终端拒绝权限 ' + detail + '\n');
+      if (pending.delete(id) && !controller.signal.aborted) {
+        answered.add(id);
+        decide(id,/^y(es)?$/i.test(answer.trim()) ? 'approved' : 'rejected');
+      }
+      active = undefined;
+    }
+  };
+  return (stream: TaskRecord['stream']) => {
+    pending.clear();
+    for (const item of stream) {
+      const p = item.permission;
+      if (item.kind !== 'permission' || p?.decision !== 'pending' || answered.has(item.id)) continue;
+      const quote = (s:string) => JSON.stringify(stripVTControlCharacters(s));
+      pending.set(item.id,quote(p.commandOrResource) + '（' + quote(p.matchedRule) + '）');
+    }
+    if (active && !pending.has(active.id)) active.controller.abort();
+    return next();
+  };
+}

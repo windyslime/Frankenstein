@@ -144,3 +144,17 @@ it('only accepts the official Flash alias for the pinned Flash backend with its 
   expect(confirmResponse(frame('deepseek-flash'), flash, fingerprint)).toBe(false);
   expect(confirmResponse(frame('deepseek-v4-pro', fingerprint), flash, fingerprint)).toBe(false);
 });
+
+it('validates paid Pro commands before catalog, image or series access', async () => {
+  const { proOptions, dispatchOptions } = await import('../../scripts/swe-pro/options');
+  expect(proOptions(['regrade', 'study', 'instance_1', '3'], undefined)).toMatchObject({repetition:'3'});
+  expect(proOptions(['check'], undefined).action).toBe('check');
+  expect(() => proOptions(['run', 'study'], undefined)).toThrow(/ALLOW_PAID/);
+  expect(() => proOptions(['series', 'study'], undefined)).toThrow(/ALLOW_PAID/);
+  expect(() => proOptions(['series', 'study', '--limit=1'], '1')).toThrow();
+  expect(() => proOptions(['run', 'study', 'instance_1', '1', '--cap-cny=1'], '1')).toThrow();
+  expect(() => dispatchOptions(['study', '1'], undefined)).toThrow(/ALLOW_PAID/);
+  expect(() => dispatchOptions(['study', '1', '--limit=1'], '1')).toThrow();
+  expect(() => dispatchOptions(['study', '1'], '1', '1.5')).toThrow();
+  expect(dispatchOptions(['study', '2'], '1', '3')).toEqual({ name:'study', parallel:2, taskParallel:3 });
+});

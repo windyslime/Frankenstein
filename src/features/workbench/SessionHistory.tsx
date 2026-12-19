@@ -87,6 +87,7 @@ function HistoryRow({ task, active, onOpen }: { task: TaskRecord; active: boolea
     <div className="history-item" data-active={active} onKeyDown={event => {
       if (event.key === 'Escape' && open && !saving) {
         event.stopPropagation();
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         close();
       }
     }}>

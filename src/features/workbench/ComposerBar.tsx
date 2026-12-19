@@ -1,8 +1,9 @@
+import { ExecutionOptions, RecoveryControls } from './ExecutionControls';
 import { Archive, ArrowUp, Check, ChevronDown, FolderGit2, Shield, Square } from 'lucide-react';
 import { KeyboardEvent, useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
-import { coordinatorForTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { coordinatorForTask, draftKey, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { PermissionTierId, TaskRecord } from '../../types/domain';
 import { costCoverage, formatCost, taskCosts } from '../../services/pricing';
 
@@ -21,23 +22,25 @@ export function ComposerBar({ task }: ComposerBarProps) {
   const control = useAppStore(s => s.taskControls[task.id]);
   const summarizeTask = useAppStore(s => s.summarizeTask);
   const summary = useAppStore(s => s.summaryRequests[task.id]);
-  const hasMessages = task.stream.some(item => item.kind === 'user' && item.content?.trim());
+  const hasMessages = task.stream.some(item => item.seq >= (task.projectStartSeq ?? 0) && item.kind === 'user' && item.content?.trim());
   const models = useAvailableModels();
   const selectedId = useAppStore(s => coordinatorForTask(s, task));
   const currentId = useAppStore(s => task.coordinatorModelId || s.rigSlots.head.modelId);
   const selectNextCoordinatorModel = useAppStore((s) => s.selectNextCoordinatorModel);
 
-  const input = useAppStore(s => s.drafts[task.id]?.text ?? '');
+  const input = useAppStore(s => s.drafts[draftKey(task)]?.text ?? '');
   const setDraft = useAppStore(s => s.setDraft);
   const [pendingTurboConfirm, setPendingTurboConfirm] = useState(false);
   const permissionMenuRef = useRef<HTMLDetailsElement>(null);
-  const activeTier = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier)!;
+  const activeTier = PERMISSION_TIERS.find((tier) => tier.id === activePermissionTier) ?? PERMISSION_TIERS[0];
+  const runTier = PERMISSION_TIERS.find(tier => tier.id === task.runtime?.tier);
 
   const connected = useAppStore(s => s.backendConnected);
   const setActiveNav = useAppStore(s => s.setActiveNav);
   const coordinator = models.find(m => m.id === selectedId);
   const switching = coordinator && selectedId !== currentId;
-  const canSend = connected && coordinator && !task.running && !send?.pending;
+  const changing = useAppStore(s => s.changingRun[task.id]);
+  const canSend = connected && !changing && coordinator && !task.running && !task.runtime?.recovery && !send?.pending;
 
   const handleSend = () => {
     if (!input.trim() || !canSend) return;
@@ -45,6 +48,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       handleSend();
@@ -106,6 +110,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
           </span>
         </div>
 
+        {task.runtime?.recovery && <RecoveryControls key={task.runtime.runId + '/' + task.runtime.seq} task={task} />}
         {summary?.error && <p className="composer-notice" role="alert">生成摘要失败，{summary.error}</p>}
         {(!connected || !coordinator) && (
           <p className="composer-notice" role="status">
@@ -114,13 +119,20 @@ export function ComposerBar({ task }: ComposerBarProps) {
           </p>
         )}
         {switching && !send && <p className="composer-notice" role="status">已选 {coordinator.name}，下一条消息起生效</p>}
+        {changing && <p className="composer-notice" role="status">正在等待执行设置确认…</p>}
         {send?.error && <p className="composer-notice" role="alert">发送失败，{send.error}</p>}
         <div className="composer-input">
+          {runTier && runTier.id !== activeTier.id && (task.running || task.runtime?.recovery ||
+            (task.runtime?.policyOverride && task.runtime.state==='AwaitingConfirmation')) && (
+            <p className="px-3.5 pt-2 text-xs text-[var(--text-secondary)]" role="status">
+              本次任务使用{runTier.cnLabel}权限{task.running ? '，新设置仅用于后续任务' : '，确认或恢复前请核对权限设置'}
+            </p>
+          )}
           <textarea
             rows={2}
             aria-label="输入任务或回复"
             value={input}
-            onChange={(e) => setDraft(task.id, e.target.value)}
+            onChange={(e) => setDraft(task.id, e.target.value,task.workspacePath)}
             onKeyDown={handleKeyDown}
             placeholder={
               mode === 'frankenstein'
@@ -171,6 +183,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
               </div>
             </details>
 
+            <ExecutionOptions task={task} key={task.id} />
             <div className="composer-send-controls">
               {send?.pending ? <span className="pending-switch">等待发送确认</span>
                 : switching && <span className="pending-switch">下轮生效</span>}

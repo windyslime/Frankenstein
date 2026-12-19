@@ -1,3 +1,9 @@
+import { admissionVersion, roleBindings } from './configuration';
+import { isPermissionTier } from '../src/data/initialPolicies';
+import { createEmptyRig } from '../src/data/anatomicalSlots';
+import { projectKey } from './knowledge';
+import { parsePreferences } from './budget';
+import { isTerminal, newBoard } from './lifecycle';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -5,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   AnatomicalSlotId,
+  BenchmarkRow,
   ModelConfig,
   PermissionTierId,
   PolicyRuleItem,
@@ -21,7 +28,8 @@ import {
 } from './adapters';
 import { FrankensteinDatabase } from './db';
 import { loadWorkBuddyModelIds } from './localWorkBuddy';
-import { SecretVault } from './keychain';
+import crypto from 'node:crypto';
+import { SecretVault, normalizeSecretKey } from './keychain';
 import { FrankensteinOrchestrator } from './orchestrator';
 import { buildModelSkillSummaries } from './scoring';
 import { inspectWorkspace } from './workspace';
@@ -33,33 +41,115 @@ export interface CreateServerOptions {
   port?: number;
   serveDist?: boolean;
   workBuddyModelIds?: readonly string[];
+  allowedOrigins?: readonly string[];
+  authToken?: string;
 }
+
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 
 function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk: Buffer) => {
-      raw += chunk.toString('utf8');
-      if (raw.length > 2 * 1024 * 1024) {
-        reject(new Error('Payload too large'));
+      if (settled) return;
+      bytes += chunk.length;
+      if (bytes > MAX_JSON_BODY_BYTES) {
+        chunks.length = 0;
+        req.resume();
+        fail(new HttpError(413, 'Payload too large'));
+        return;
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
       try {
-        resolve((raw ? JSON.parse(raw) : {}) as T);
+        const parsed: unknown = raw ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          fail(new HttpError(400, '请求体必须为 JSON 对象'));
+          return;
+        }
+        settled = true;
+        resolve(parsed as T);
       } catch {
-        reject(new Error('Invalid JSON body'));
+        fail(new HttpError(400, 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => fail(err));
   });
 }
 
+function tokenMatches(expected: string, candidate: string): boolean {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(candidate, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isValidProviderEndpoint(provider: ProviderConfig): boolean {
+  if (!provider || typeof provider !== 'object') return false;
+  if (typeof provider.id !== 'string' || !provider.id.trim()) return false;
+  if (typeof provider.name !== 'string' || !provider.name.trim()) return false;
+  if (!['openai-compatible', 'responses-api', 'anthropic-messages', 'local-cli'].includes(provider.protocol)) {
+    return false;
+  }
+  if (typeof provider.baseUrl !== 'string' || !provider.baseUrl.trim()) return false;
+  if (typeof provider.apiKeyRef !== 'string') return false;
+  try { normalizeSecretKey(provider.apiKeyRef); } catch { return false; }
+  if (provider.protocol === 'local-cli') return true;
+  try {
+    const parsed = new URL(provider.baseUrl.trim());
+    return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function validRig(slots: Record<AnatomicalSlotId, RigSlotAssignment>) {
+  if (!slots || typeof slots !== 'object' || Array.isArray(slots)) return false;
+  const keys = Object.keys(createEmptyRig()) as AnatomicalSlotId[];
+  return Object.keys(slots).length === keys.length && keys.every(key => {
+    const slot = slots[key];
+    return slot?.slotId === key && typeof slot.locked === 'boolean' &&
+      [slot.modelId,slot.backupModelId].every(id => id === null || (typeof id === 'string' && id.length > 0));
+  });
+}
+
+function isValidPolicyRules(rules: unknown): rules is PolicyRuleItem[] {
+  if (!Array.isArray(rules)) return false;
+  return rules.every((rule) =>
+    rule && typeof rule === 'object' &&
+    typeof (rule as PolicyRuleItem).id === 'string' &&
+    ['allow', 'ask', 'deny'].includes((rule as PolicyRuleItem).action) &&
+    Array.isArray((rule as PolicyRuleItem).patterns) &&
+    (rule as PolicyRuleItem).patterns.every((p) => typeof p === 'string'),
+  );
+}
+
+function clientJSON(value: unknown) {
+  return JSON.stringify(value, (key, data) => key === 'reasoningText' ? undefined : data);
+}
+
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
-  const body = JSON.stringify(data);
+  const body = clientJSON(data);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...(status === 413 ? { connection: 'close' } : {}),
   });
   res.end(body);
 }
@@ -74,17 +164,31 @@ const MIME_MAP: Record<string, string> = {
 };
 
 export function createFrankensteinServer(options: CreateServerOptions = {}) {
+  return createEngineServer(options, FrankensteinOrchestrator);
+}
+
+// Dependency injection is local to the process. HTTP messages cannot select
+// an engine or opt into a historical protocol.
+export function createEngineServer(options: CreateServerOptions, Engine: typeof FrankensteinOrchestrator) {
   const workBuddyModelIds = options.serveDist || process.env.NODE_ENV === 'production'
     ? undefined : options.workBuddyModelIds;
   const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace, workBuddyModelIds);
   const vault = new SecretVault(db.dataDir);
-  const orchestrator = new FrankensteinOrchestrator(db, vault);
+  const orchestrator = new Engine(db, vault);
   const sseClients = new Set<http.ServerResponse>();
 
   orchestrator.events.on('sse', (evt: { type: string; payload: unknown }) => {
-    const frame = `event: ${evt.type}\ndata: ${JSON.stringify(evt.payload)}\n\n`;
+    const frame = `event: ${evt.type}\ndata: ${clientJSON(evt.payload)}\n\n`;
     for (const client of sseClients) {
-      client.write(frame);
+      if (client.destroyed || client.writableEnded) {
+        sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
     }
   });
 
@@ -111,7 +215,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
             ...provider,
             status: result.status,
             lastLatencyMs: result.latencyMs,
-            lastError: result.ok ? null : result.detail,
+            lastError: result.ok ? null : vault.redact(result.detail),
           }
         : provider,
     );
@@ -127,19 +231,70 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
     'dist',
   );
 
+  const configuredOrigins = new Set<string>(
+    (options.allowedOrigins ?? process.env.FRANKENSTEIN_ALLOWED_ORIGINS?.split(',') ?? [])
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
+  const authToken = (options.authToken ?? process.env.FRANKENSTEIN_API_TOKEN ?? '').trim() || undefined;
+
+  const isAllowedOrigin = (origin: string, serverPort: number | undefined): boolean => {
+    if (configuredOrigins.has(origin)) return true;
+    const allowedPorts = new Set<number>();
+    if (serverPort) allowedPorts.add(serverPort);
+    if (options.port) allowedPorts.add(options.port);
+    if (!options.serveDist && process.env.NODE_ENV !== 'production') allowedPorts.add(5173);
+    try {
+      const parsed = new URL(origin);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+      if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) return false;
+      const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+      return allowedPorts.has(port);
+    } catch {
+      return false;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
 
-    // Allow local dev origins cleanly
-    res.setHeader('access-control-allow-origin', '*');
+    const origin = req.headers.origin;
+    const secFetchSite = req.headers['sec-fetch-site'];
+    const loopbackHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+    const address = server.address();
+    const listeningPort = typeof address === 'object' && address ? address.port : undefined;
+    if (
+      !req.headers.host ||
+      !loopbackHost.test(req.headers.host) ||
+      secFetchSite === 'cross-site' ||
+      (origin && !isAllowedOrigin(origin, listeningPort))
+    ) {
+      sendJson(res, 403, { error: '仅允许本机界面访问' });
+      return;
+    }
+    if (origin) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+    }
     res.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader('access-control-allow-headers', 'content-type, x-frankenstein-workflow');
+    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-frankenstein-token, x-frankenstein-workflow, x-frankenstein-workspace, x-frankenstein-options, x-frankenstein-configuration');
     if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
+    }
+    if (authToken && pathname.startsWith('/api/') && pathname !== '/api/health') {
+      const headerToken = typeof req.headers['x-frankenstein-token'] === 'string'
+        ? req.headers['x-frankenstein-token']
+        : typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+          ? req.headers.authorization.slice(7).trim()
+          : '';
+      if (!headerToken || !tokenMatches(authToken, headerToken)) {
+        sendJson(res, 401, { error: '缺少有效的本地引擎访问令牌' });
+        return;
+      }
     }
 
     try {
@@ -176,12 +331,23 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
         sseClients.add(res);
         const hb = setInterval(() => {
-          res.write(': heartbeat\n\n');
+          if (res.destroyed || res.writableEnded) {
+            cleanup();
+            return;
+          }
+          try {
+            res.write(': heartbeat\n\n');
+          } catch {
+            cleanup();
+          }
         }, 15000);
-        req.on('close', () => {
+        const cleanup = () => {
           clearInterval(hb);
           sseClients.delete(res);
-        });
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
         return;
       }
 
@@ -206,6 +372,78 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           modelScores: buildModelSkillSummaries(db.getModels(), db.getRawModelSkillScores()),
           tasks: db.getTasks(),
         });
+        return;
+      }
+
+      const knowledge = pathname.match(/^\/api\/tasks\/([^/]+)\/(knowledge|recipes)$/);
+      if (knowledge && ['GET','POST'].includes(method)) {
+        const id = decodeURIComponent(knowledge[1]);
+        const task = db.getTask(id);
+        if (!task?.workspacePath) return sendJson(res, 404, { error: '没有绑定项目' });
+        const project = task.workspacePath;
+        if (method === 'POST') {
+          const edit = await readJsonBody<{ action:string; id:string; version:number; text?:string;
+            enabled?:boolean; approved?:boolean; turnCount:number; revision:string }>(req);
+          const sameProject = (t:TaskRecord) => !!t.workspacePath && projectKey(t.workspacePath)===projectKey(project);
+          const current = () => {
+            const latest = db.getTask(id);
+            return !!latest && sameProject(latest) && latest.turnCount===edit.turnCount &&
+              edit.revision===db.knowledge.revision(project) && !orchestrator.isTaskRunning(id) &&
+              !db.getTasks().some(t=>sameProject(t) && (t.running ||
+                (t.id!==id && db.knowledge.affectsRecovery(t,db.runs,knowledge[2],edit))));
+          };
+          if (!edit || !current())
+            return sendJson(res,409,{ error:'项目或记忆已变化，或同项目的运行中、待恢复任务仍依赖此项，请刷新后核对' });
+          try {
+            if (knowledge[2]==='recipes') await db.knowledge.manageRecipe(project,edit,vault,current);
+            else {
+              if (edit.action==='clear' && edit.approved!==true) throw new Error('需明确确认清除项目记忆');
+              db.knowledge.edit(project,edit,vault);
+              if (edit.action==='clear') {
+                db.clearProjectRoleMemory(project);
+                for (const record of db.getTasks().filter(sameProject)) {
+                  db.clearProjectRoleMemory(record.workspacePath!);
+                  record.roleMemories={};
+                  db.saveTask(record);
+                  orchestrator.events.emit('sse', { type:'task_updated',payload:record });
+                }
+              }
+            }
+          } catch(error) { return sendJson(res,422,{error:vault.redact(String(error))}); }
+        }
+        return sendJson(res,200,db.knowledge.inspect(project));
+      }
+
+      const runtimeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runtime$/);
+      if (method === 'GET' && runtimeMatch) {
+        const task = db.getTask(decodeURIComponent(runtimeMatch[1]));
+        return task ? sendJson(res, 200, { task }) : sendJson(res, 404, { error: '任务不存在' });
+      }
+
+      const eventMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/events$/);
+      if (method === 'GET' && eventMatch) {
+        const taskId = decodeURIComponent(eventMatch[1]);
+        const after = Number(url.searchParams.get('after') ?? 0);
+        if (!Number.isSafeInteger(after) || after < 0) return sendJson(res, 400, { error: '无效的事件序号' });
+        if (!db.getTask(taskId)) return sendJson(res, 404, { error: '任务不存在' });
+        return sendJson(res, 200, { events: db.runs.events(taskId, after) });
+      }
+
+      if (method === 'GET' && pathname === '/api/benchmarks') {
+        sendJson(res, 200, { ok: true, benchmarks: db.getBenchmarks() });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/benchmarks') {
+        const body = await readJsonBody<{ benchmarks?: BenchmarkRow[] }>(req);
+        if (!Array.isArray(body.benchmarks)) {
+          sendJson(res, 400, { ok: false, error: 'benchmarks must be an array' });
+          return;
+        }
+        db.saveBenchmarks(body.benchmarks);
+        const saved = db.getBenchmarks();
+        orchestrator.events.emit('sse', { type: 'benchmarks_updated', payload: saved });
+        sendJson(res, 200, { ok: true, benchmarks: saved });
         return;
       }
 
@@ -238,12 +476,52 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           activeTaskId?: string;
         }>(req);
 
+        if (body.rigSlots !== undefined && !validRig(body.rigSlots))
+          return sendJson(res, 400, {error:'无效的角色配置'});
+        if (body.activePermissionTier !== undefined && !isPermissionTier(body.activePermissionTier))
+          return sendJson(res, 400, { error: '无效的权限级别' });
+        if (body.mode !== undefined && !['frankenstein', 'shangyang'].includes(body.mode))
+          return sendJson(res, 400, { error: '无效的工作模式' });
+        if (body.policyRules !== undefined && !isValidPolicyRules(body.policyRules))
+          return sendJson(res, 400, { error: '无效的权限规则列表' });
+        if (body.providers !== undefined) {
+          if (!Array.isArray(body.providers) || !body.providers.every(isValidProviderEndpoint)) {
+            return sendJson(res, 400, { error: '无效的服务商配置或密钥引用' });
+          }
+        }
+        if (Object.hasOwn(body, 'tasks')) {
+          sendJson(res, 400, { error: '任务记录由执行内核维护，请使用会话接口' });
+          return;
+        }
         const edits = body.modelEdits ?? body.models;
+        if (edits !== undefined && !Array.isArray(edits)) {
+          return sendJson(res, 400, { error: '无效的模型列表' });
+        }
+        if (body.providers && orchestrator.hasRunningTasks()) {
+          return sendJson(res, 409, { error: '任务运行中无法修改服务商配置' });
+        }
+        if (orchestrator.hasRunningTasks()) {
+          if (body.policyRules && JSON.stringify(body.policyRules)!==JSON.stringify(db.getPolicyRules()))
+            return sendJson(res, 409, { error: '任务运行中无法修改权限规则' });
+          if (body.rigSlots && JSON.stringify(roleBindings(body.rigSlots))!==JSON.stringify(roleBindings(db.getRigSlots())))
+            return sendJson(res, 409, { error: '任务运行中无法修改角色分配' });
+        }
+        if (body.providers) {
+          const existingById = new Map(db.getProviders().map((p) => [p.id, p]));
+          for (const next of body.providers) {
+            const prev = existingById.get(next.id);
+            if (!prev) continue;
+            const changedTarget = prev.baseUrl !== next.baseUrl || prev.apiKeyRef !== next.apiKeyRef;
+            if (changedTarget && vault.getSecretStatus(prev.apiKeyRef).hasSecret) {
+              return sendJson(res, 409, { error: '已配置密钥的服务商不可直接修改地址或密钥引用，请先清除密钥' });
+            }
+          }
+        }
         if (edits?.length) {
           const providers = body.providers ? db.withModelPolicy(body.providers) : db.getProviders();
           const byId = new Map(providers.map(p => [p.id, p]));
-          if (edits.some(m => !modelAllowed(byId.get(m.providerId), m.modelId))) {
-            sendJson(res, 422, { ok: false, error: workBuddyModelError });
+          if (edits.some(m => !m || typeof m !== 'object' || !byId.has(m.providerId) || !modelAllowed(byId.get(m.providerId), m.modelId))) {
+            sendJson(res, 422, { ok: false, error: edits.some(m => m && byId.has(m.providerId)) ? workBuddyModelError : '模型关联的服务商不存在' });
             return;
           }
         }
@@ -278,13 +556,6 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           db.saveRigSlots(body.rigSlots);
         }
         if (body.policyRules) db.savePolicyRules(body.policyRules);
-        if (body.tasks) {
-          for (const t of body.tasks) {
-            if (!orchestrator.isTaskRunning(t.id)) {
-              db.saveTask(t);
-            }
-          }
-        }
         if (
           body.mode ||
           body.activePermissionTier ||
@@ -300,7 +571,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
             ...(body.activeTaskId ? { activeTaskId: body.activeTaskId } : {}),
           });
         }
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true, configuration:admissionVersion(db) });
         return;
       }
 
@@ -393,96 +664,92 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/workspace/inspect') {
-        const body = await readJsonBody<{ path?: string; taskId?: string }>(req);
-        const target = body.path?.trim() || db.getSettings().workspacePath;
+      if (method === 'POST' && (pathname === '/api/workspace/inspect' || pathname === '/api/workspace/create')) {
+        const body = await readJsonBody<{ path?: string; name?: string; taskId?: string }>(req);
+        const task = body.taskId ? db.getTask(body.taskId) : undefined;
+        if (task?.runtime?.recovery)
+          return sendJson(res, 409, { error: '请先核对并恢复或停止中断的任务，再切换工作区' });
+        if (task && (task.running || orchestrator.isTaskRunning(task.id)))
+          return sendJson(res, 409, { error: '运行中禁止切换工作区' });
+        let target = body.path?.trim() || db.getSettings().workspacePath;
+        if (pathname === '/api/workspace/create') {
+          let targetPath = body.path?.trim() ?? '';
+          if (targetPath.startsWith('~/')) {
+            targetPath = path.join(os.homedir(), targetPath.slice(2));
+          } else if (!targetPath) {
+            const rawName = (body.name?.trim() || `project-${Date.now()}`)
+              .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+              .replace(/\s+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 64);
+            if (!rawName || rawName === '.' || rawName === '..') {
+              sendJson(res, 400, { error: '请使用有效的目录名称' });
+              return;
+            }
+            targetPath = path.join(
+              os.homedir(),
+              'Documents',
+              'FrankensteinWorkspaces',
+              rawName,
+            );
+            // An isolated session reserves a new directory. Only an explicit path
+            // may switch an existing task or change the default workspace.
+            fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+            try {
+              fs.mkdirSync(targetPath);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+              sendJson(res, 409, { error: `目录“${rawName}”已存在` });
+              return;
+            }
+            sendJson(res, 200, { ok: true, workspace: inspectWorkspace(targetPath) });
+            return;
+          }
+          const resolved = path.resolve(targetPath);
+          fs.mkdirSync(resolved, { recursive: true });
+          target = resolved;
+        }
         const inspection = inspectWorkspace(target);
+        if (task) {
+          const changed = task.workspacePath !== inspection.path;
+          if (changed && task.runtime && !isTerminal(task.runtime.state)) {
+            db.runs.record(task, 'RequirementInvalidated', '已切换项目', { next: 'Cancelled' });
+          }
+          task.workspacePath = inspection.path;
+          task.workspaceLabel = inspection.label;
+          task.branchOrCollection = inspection.branch;
+          task.worktreeCount = inspection.worktreeCount;
+          task.diffFiles = inspection.diffFiles;
+          if (changed) {
+            task.alignment = task.delivery = task.deliverableMarkdown = undefined;
+            task.roleMemories = {};
+            task.roleProfiles = [];
+            task.slotAssignments = task.customRoles = task.desktopTrace = undefined;
+            task.projectStartSeq = task.stream.length + 1;
+            task.brief = { goal: task.title, scope: inspection.label, acceptanceCriteria: [], confirmedDecisions: [], openQuestions: [] };
+            task.state = '新建';
+            task.terminalOutput = { command: '', exitCode: -1, durationMs: 0, lines: [] };
+            orchestrator.taskApprovedCommands.delete(task.id);
+            task.runtime = newBoard(task, '', inspection.path, '');
+            db.runs.record(task, 'TaskCreated', '切换项目，新需求待填写', { key: 'create' });
+          } else db.saveTask(task);
+          orchestrator.events.emit('sse', { type: 'task_updated', payload: task });
+        }
         db.saveSettings({ workspacePath: inspection.path });
-
-        if (body.taskId) {
-          const task = db.getTask(body.taskId);
-          if (task) {
-            task.workspacePath = inspection.path;
-            task.workspaceLabel = inspection.label;
-            task.branchOrCollection = inspection.branch;
-            task.worktreeCount = inspection.worktreeCount;
-            task.diffFiles = inspection.diffFiles;
-            db.saveTask(task);
-            orchestrator.events.emit('sse', {
-              type: 'task_updated',
-              payload: task,
-            });
-          }
-        }
-        sendJson(res, 200, { ok: true, workspace: inspection });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/workspace/create') {
-        const body = await readJsonBody<{
-          path?: string;
-          name?: string;
-          taskId?: string;
-        }>(req);
-        let targetPath = body.path?.trim() ?? '';
-        if (targetPath.startsWith('~/')) {
-          targetPath = path.join(os.homedir(), targetPath.slice(2));
-        } else if (!targetPath) {
-          const rawName = (body.name?.trim() || `project-${Date.now()}`)
-            .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
-            .replace(/\s+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 64);
-          if (!rawName || rawName === '.' || rawName === '..') {
-            sendJson(res, 400, { error: '请使用有效的目录名称' });
-            return;
-          }
-          targetPath = path.join(
-            os.homedir(),
-            'Documents',
-            'FrankensteinWorkspaces',
-            rawName,
-          );
-          // An isolated session reserves a new directory. Only an explicit path
-          // may switch an existing task or change the default workspace.
-          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-          try {
-            fs.mkdirSync(targetPath);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-            sendJson(res, 409, { error: `目录“${rawName}”已存在` });
-            return;
-          }
-          sendJson(res, 200, { ok: true, workspace: inspectWorkspace(targetPath) });
-          return;
-        }
-        const resolved = path.resolve(targetPath);
-        fs.mkdirSync(resolved, { recursive: true });
-        const inspection = inspectWorkspace(resolved);
-        db.saveSettings({ workspacePath: inspection.path });
-
-        if (body.taskId) {
-          const task = db.getTask(body.taskId);
-          if (task) {
-            task.workspacePath = inspection.path;
-            task.workspaceLabel = inspection.label;
-            task.branchOrCollection = inspection.branch;
-            task.worktreeCount = inspection.worktreeCount;
-            task.diffFiles = inspection.diffFiles;
-            db.saveTask(task);
-            orchestrator.events.emit('sse', {
-              type: 'task_updated',
-              payload: task,
-            });
-          }
-        }
-        sendJson(res, 200, { ok: true, workspace: inspection });
+        sendJson(res, 200, { ok: true, workspace: inspection, task });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<{ task: TaskRecord }>(req);
         // A lost response can prompt a retry. Never replace an existing turn.
+        if (!body?.task || typeof body.task.id !== 'string' || !/^[\w.-]{1,140}$/.test(body.task.id) ||
+            typeof body.task.title !== 'string' || !body.task.title.trim() ||
+            !['frankenstein','shangyang'].includes(body.task.mode) ||
+            !Number.isFinite(body.task.budgetCny) || body.task.budgetCny < 0) {
+          sendJson(res, 400, { error: '无效的任务或预算' });
+          return;
+        }
         const existing = db.getTask(body.task.id);
         if (existing) {
           if (existing.title !== body.task.title ||
@@ -495,10 +762,18 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         }
         const settings = db.getSettings();
         const ws = inspectWorkspace(body.task.workspacePath || settings.workspacePath);
+        let preferences;
+        try { preferences = parsePreferences(body.task.preferences ?? {}); }
+        catch (error) { return sendJson(res, 422, { error: String(error) }); }
         const saved: TaskRecord = {
-          ...body.task,
+          preferences,
+          id: body.task.id, title: body.task.title, mode: body.task.mode, budgetCny: body.task.budgetCny,
+          coordinatorModelId: typeof body.task.coordinatorModelId === 'string' ? body.task.coordinatorModelId : '',
+          pendingCoordinatorModelId: null, state: '问清需求', paused: false, running: false, turnCount: 0,
+          spentCny: 0, stream: [], ledger: [], roleProfiles: [],
+          brief: { goal: body.task.title, scope: ws.label, acceptanceCriteria: [], confirmedDecisions: [], openQuestions: [] },
+          terminalOutput: { command: '', exitCode: -1, durationMs: 0, lines: [] },
           workflowVersion: 2,
-          alignment: undefined, delivery: undefined,
           workspacePath: ws.path,
           workspaceLabel: ws.label,
           branchOrCollection: ws.branch,
@@ -542,13 +817,44 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         return;
       }
 
+      const prefs = pathname.match(/^\/api\/tasks\/([^/]+)\/preferences$/);
+      if (method === 'PUT' && prefs) {
+        const body = await readJsonBody<{ preferences: unknown; turnCount: number; seq?: number; runId?: string; previous?: unknown;
+          budgetCny?: number; optionsVersion?: number }>(req);
+        const task = db.getTask(decodeURIComponent(prefs[1]));
+        if (!task || task.running || task.runtime?.recovery || task.turnCount !== body.turnCount ||
+            (body.seq !== undefined && (body.seq !== task.runtime?.seq || body.runId !== task.runtime?.runId)) ||
+            orchestrator.isTaskRunning(task.id)) return sendJson(res, 409, { error: '请在运行前设置执行选项' });
+        if ((body.optionsVersion !== undefined && body.optionsVersion !== (task.optionsVersion ?? 0)) ||
+            (body.previous !== undefined && JSON.stringify(body.previous) !== JSON.stringify(task.preferences ?? null)))
+          return sendJson(res, 409, { error: '执行选项已被其他窗口修改，请刷新并核对' });
+        if (body.budgetCny !== undefined) {
+          if (!Number.isFinite(body.budgetCny) || body.budgetCny < task.spentCny || body.budgetCny <= 0 ||
+              body.budgetCny > 1_000_000) return sendJson(res,422,{error:'请输入大于零且不低于已用金额的会话预算，最高 100 万元'});
+          task.budgetCny=body.budgetCny;
+        }
+        task.optionsVersion=(task.optionsVersion ?? 0)+1;
+        try { task.preferences = parsePreferences(body.preferences); }
+        catch (error) { return sendJson(res, 422, { error: String(error) }); }
+        db.saveTask(task);
+        orchestrator.events.emit('sse', { type: 'task_updated', payload: task });
+        return sendJson(res, 200, { ok: true, task });
+      }
+
       const msgMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages$/);
       if (method === 'POST' && msgMatch) {
         const taskId = decodeURIComponent(msgMatch[1]);
         const body = await readJsonBody<{
           content?: string; decision?: TaskDecision; wait?: boolean; turnCount?: number; coordinatorModelId?: string;
         }>(req);
-        const content = body.decision ?? body.content?.trim() ?? '';
+        if (body.decision !== undefined && (!body.decision || typeof body.decision !== 'object' ||
+            typeof body.decision.itemId !== 'string' || ('planId' in body.decision
+              ? typeof body.decision.planId !== 'string' || 'optionId' in body.decision
+              : typeof body.decision.optionId !== 'string' ||
+                (body.decision.customAnswer !== undefined && typeof body.decision.customAnswer !== 'string')))) {
+          return sendJson(res, 400, { error: '无效的任务选择' });
+        }
+        const content = body.decision ?? (typeof body.content === 'string' ? body.content.trim() : '');
         if (!content) {
           sendJson(res, 400, { error: 'Empty message' });
           return;
@@ -558,7 +864,16 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           return;
         }
         const current = db.getTask(taskId);
-        if (!current || (body.turnCount !== undefined && current.turnCount !== body.turnCount)) {
+        const guard = req.headers['x-frankenstein-configuration'];
+        if (guard !== undefined && guard !== admissionVersion(db))
+          return sendJson(res,409,{error:'权限、角色或模型已变更，请核对后重新发送'});
+        const optionsVersion = req.headers['x-frankenstein-options'];
+        if (optionsVersion !== undefined && optionsVersion !== String(current?.optionsVersion ?? 0))
+          return sendJson(res,409,{error:'执行选项或预算已变更，请核对最新会话后发送'});
+        const requestedWorkspace = req.headers['x-frankenstein-workspace'];
+        if (!current || current.running || current.runtime?.recovery ||
+            (requestedWorkspace && requestedWorkspace !== encodeURIComponent(current.workspacePath ?? '')) ||
+            (body.turnCount !== undefined && current.turnCount !== body.turnCount)) {
           sendJson(res, 409, { error: '会话或轮次已变更，请刷新后核对' });
           return;
         }
@@ -585,15 +900,53 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         return;
       }
 
+      const recovery = pathname.match(/^\/api\/tasks\/([^/]+)\/(recover|reconcile)$/);
+      if (method === 'POST' && recovery) {
+        const id = decodeURIComponent(recovery[1]);
+        const body = await readJsonBody<{
+          runId: string; turnCount: number; seq: number; additionalCny?: number; additionalTokens?: number; additionalMs?: number; wait?: boolean;
+          operation?: string; outcome?: string; note?: string;
+        }>(req);
+        const task = db.getTask(id);
+        const board = task?.runtime;
+        if (!task || !board?.recovery || board.state !== 'Paused' || orchestrator.isTaskRunning(id) ||
+            task.turnCount !== body.turnCount || board.runId !== body.runId || body.seq !== board.seq) {
+          return sendJson(res, 409, { error: '中断任务已变更' });
+        }
+        if (recovery[2] === 'reconcile') {
+          if (typeof body.operation !== 'string' || body.operation.startsWith('publish/') || !db.runs.unknown(board.runId).includes(body.operation) ||
+              body.outcome !== 'notApplied' || typeof body.note !== 'string' || !body.note.trim())
+            return sendJson(res, 422, { error: '请核对服务商记录并提供未生效依据' });
+          db.runs.reconcile(task, body.operation, vault.redact(body.note));
+          orchestrator.events.emit('sse', { type: 'task_updated', payload: task });
+          return sendJson(res, 200, { ok: true, task });
+        }
+        let confirm!: (error?: string) => void;
+        const admission = new Promise<string | undefined>(resolve => { confirm = resolve; });
+        const run = orchestrator.runTaskTurn(id, board.originalRequest, { recovery: body, confirm });
+        const error = await Promise.race([admission, run.then(() => '无法恢复该任务')]);
+        if (error) return sendJson(res, 409, { error });
+        return sendJson(res, body.wait ? 200 : 202, { ok: true, task: body.wait ? await run : db.getTask(id) });
+      }
+
       const control = pathname.match(/^\/api\/tasks\/([^/]+)\/(pause|resume|abort)$/);
       if (method === 'POST' && control) {
         const taskId = decodeURIComponent(control[1]);
         const action = control[2];
-        const { turnCount } = await readJsonBody<{ turnCount?: number }>(req);
+        const { turnCount, seq, runId } = await readJsonBody<{ turnCount?: number; seq?: number; runId?: string }>(req);
         const current = db.getTask(taskId);
-        if (!current || (turnCount !== undefined && current.turnCount !== turnCount)) {
+        if (!current || (turnCount !== undefined && current.turnCount !== turnCount) ||
+            (runId !== undefined && current.runtime?.runId !== runId) ||
+            (seq !== undefined && current.runtime?.seq !== seq) ||
+            (current.runtime?.recovery && (seq === undefined || !runId))) {
           sendJson(res, 409, { ok: false, error: '任务或轮次已变更，请刷新会话' });
           return;
+        }
+        if (action === 'abort' && current.runtime?.recovery && !current.running) {
+          current.runtime.recovery = undefined;
+          db.runs.record(current, 'TaskCancelled', '用户取消中断任务', { next: 'Cancelled' });
+          orchestrator.events.emit('sse', { type: 'task_updated', payload: current });
+          return sendJson(res, 200, { ok: true, aborted: true, task: current });
         }
         const ok = action === 'abort' ? await orchestrator.abortTaskRun(taskId)
           : action === 'pause' ? await orchestrator.pauseTaskRun(taskId)
@@ -625,13 +978,18 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
           decision: 'approved' | 'rejected';
           scope: 'once' | 'task' | 'whitelist';
         }>(req);
+        if (!body || !['approved', 'rejected'].includes(body.decision) || !['once','task','whitelist'].includes(body.scope)) {
+          sendJson(res, 400, { error: '无效的权限决定' });
+          return;
+        }
         const task = orchestrator.resolvePendingPermission(
           taskId,
           itemId,
           body.decision,
           body.scope,
         );
-        sendJson(res, 200, { ok: Boolean(task), task });
+        if (!task) return sendJson(res,409,{ok:false,error:'权限请求已过期或已处理，请核对最新状态'});
+        sendJson(res, 200, { ok:true, task });
         return;
       }
 
@@ -640,7 +998,7 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
         const taskId = decodeURIComponent(mergeMatch[1]);
         const body = await readJsonBody<{ itemId: string }>(req);
         const task = orchestrator.mergePatch(taskId, body.itemId);
-        sendJson(res, 200, { ok: Boolean(task), task });
+        sendJson(res, task ? 200 : 409, { ok: Boolean(task), task });
         return;
       }
 
@@ -648,11 +1006,13 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
       if (method === 'DELETE' && memMatch) {
         const taskId = decodeURIComponent(memMatch[1]);
         const roleKey = url.searchParams.get('roleKey') || undefined;
+        if (orchestrator.isTaskRunning(taskId)) return sendJson(res, 409, { error: '运行中无法清除记忆' });
         const task = db.getTask(taskId);
         if (!task) {
           sendJson(res, 404, { error: 'Task not found' });
           return;
         }
+        if (task.runtime?.recovery || task.running) return sendJson(res, 409, { error: '恢复或运行期间无法清除记忆' });
         if (roleKey && task.roleMemories) {
           const nextMemories = { ...task.roleMemories };
           delete nextMemories[roleKey];
@@ -671,27 +1031,40 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
 
       // Optional static SPA hosting for packaged Electron production builds
       if (options.serveDist && fs.existsSync(distDir)) {
-        const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        let filePath = path.join(distDir, rel);
-        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-          filePath = path.join(distDir, 'index.html');
+        const realDist = fs.realpathSync(distDir);
+        const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+        let filePath = path.resolve(realDist, rel);
+        if (!filePath.startsWith(realDist + path.sep) && filePath !== realDist) {
+          sendJson(res, 403, { error: '禁止访问该路径' });
+          return;
         }
-        const ext = path.extname(filePath);
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          filePath = path.join(realDist, 'index.html');
+        }
+        const realFile = fs.realpathSync(filePath);
+        if (!realFile.startsWith(realDist + path.sep)) {
+          sendJson(res, 403, { error: '禁止访问该路径' });
+          return;
+        }
+        const ext = path.extname(realFile);
         res.writeHead(200, {
           'content-type': MIME_MAP[ext] ?? 'application/octet-stream',
+          'x-content-type-options': 'nosniff',
         });
-        fs.createReadStream(filePath).pipe(res);
+        fs.createReadStream(realFile).pipe(res);
         return;
       }
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: msg });
+      const status = err instanceof HttpError ? err.status : 500;
+      const msg = vault.redact(err instanceof Error ? err.message : String(err));
+      sendJson(res, status, { error: msg });
     }
   });
 
   const close = async () => {
+    await orchestrator.stopAll();
     for (const c of sseClients) c.end();
     sseClients.clear();
     await new Promise<void>((resolve) => server.close(() => resolve()));

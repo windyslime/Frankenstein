@@ -12,6 +12,14 @@ import type { ModelToolCall, ToolDefinition } from './tools';
 
 export type { ModelToolCall, ToolDefinition };
 
+// OpenAI-compatible finish reasons that mean the completion ended normally.
+// Anything else (notably 'length' and 'content_filter') is an incomplete
+// response, not a successful one.
+const NORMAL_FINISH_REASONS = new Set(['stop', 'tool_calls', 'function_call']);
+// Anthropic always sends message_stop, even after max_tokens; the stop_reason
+// in message_delta decides whether the completion is complete.
+const NORMAL_STOP_REASONS = new Set(['end_turn', 'tool_use', 'stop_sequence']);
+
 export type ChatMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string; imageDataUrls?: string[] }
@@ -46,6 +54,10 @@ export interface StreamCompletionOptions {
 }
 
 export interface StreamCompletionResult {
+  outcomeUnknown?: boolean;
+  responseModels?: string[];
+  incompleteStream?: boolean;
+  finishReason?: string;
   usedRealApi: boolean;
   source: 'cloud-api' | 'local-cli' | 'local-engine';
   text: string;
@@ -119,6 +131,29 @@ async function readModelCatalog(response: Response): Promise<RemoteModel[] | nul
 }
 
 const invalidCatalog = '接口未返回有效的模型目录。请检查 Base URL、协议和模型 API Key，勿使用管理页地址。';
+
+async function readRedactedError(res: Response, vault: SecretVault, maxChars: number): Promise<string> {
+  const maxBytes = Math.max(8192, maxChars * 4);
+  if (!res.body) {
+    return vault.redact(await res.text().catch(() => '')).slice(0, maxChars);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  try {
+    while (bytes < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return vault.redact(text).slice(0, maxChars);
+}
 
 export async function testProviderConnection(
   provider: ProviderConfig,
@@ -224,7 +259,7 @@ export async function testProviderConnection(
       }
       const detail =
         candidateSecret === undefined
-          ? `接口返回 HTTP ${res.status}：${vault.redact((await res.text()).slice(0, 140))}`
+          ? `接口返回 HTTP ${res.status}：${await readRedactedError(res, vault, 140)}`
           : formatCredentialError(res.status);
       return {
         ok: false,
@@ -267,7 +302,7 @@ export async function testProviderConnection(
       latencyMs,
       detail:
         candidateSecret === undefined
-          ? `连接异常：${msg}`
+          ? `连接异常：${vault.redact(msg)}`
           : '无法连接服务商。请检查网络或接口地址后重试。',
     };
   } finally {
@@ -558,7 +593,7 @@ export async function syncModelsFromProviderEndpoint(
       ok: false,
       models: getModels(),
       addedCount: 0,
-      detail: `同步异常：${err instanceof Error ? err.message : String(err)}`,
+      detail: `同步异常：${vault.redact(err instanceof Error ? err.message : String(err))}`,
     };
   } finally {
     clearTimeout(timer);
@@ -806,21 +841,21 @@ async function runLocalCliCompletion(
       env: { ...process.env, CI: '1' },
     });
 
-    let stdout = '';
-    let stderr = '';
+    let rawStdout = '';
+    let rawStderr = '';
     bindChildLifetime(child, opts.signal, 120000);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      const piece = opts.vault.redact(chunk.toString('utf8'));
-      stdout += piece;
-      opts.onDelta({ text: piece });
+      rawStdout += chunk.toString('utf8');
+      opts.onDelta({ text: opts.vault.redact(chunk.toString('utf8')) });
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += opts.vault.redact(chunk.toString('utf8'));
+      rawStderr += chunk.toString('utf8');
     });
 
     child.on('close', (code) => {
-      const cleanOut = stdout.trim();
+      const cleanOut = opts.vault.redact(rawStdout).trim();
+      const cleanErr = opts.vault.redact(rawStderr).trim();
       if (code === 0 && cleanOut) {
         const estTokens = Math.max(32, Math.round(cleanOut.length * 0.7));
         resolve({
@@ -843,7 +878,7 @@ async function runLocalCliCompletion(
           toolCalls: [],
           tokens: 0,
           latencyMs: Date.now() - started,
-          error: stderr.trim().slice(0, 180) || `CLI exited with code ${code ?? 1}`,
+          error: cleanErr.slice(0, 180) || `CLI exited with code ${code ?? 1}`,
         });
       }
     });
@@ -857,10 +892,14 @@ async function runLocalCliCompletion(
         toolCalls: [],
         tokens: 0,
         latencyMs: Date.now() - started,
-        error: err.message,
+        error: opts.vault.redact(err.message),
       });
     });
   });
+}
+
+export function modelAccessDenied(message: string) {
+  return /model not allowed|model_not_found|model.?access.?denied|model.{0,60}(?:forbidden|not available for your account)|无权使用.{0,12}模型/i.test(message);
 }
 
 export async function streamModelCompletion(
@@ -936,6 +975,12 @@ export async function streamModelCompletion(
     let cacheCreationTokens: number | undefined;
     let outputTokens: number | undefined;
     const nativeToolCalls: ModelToolCall[] = [];
+    let transportPending = false;
+    let sawStreamError = false;
+    let sawTerminalFrame = false;
+    let finishReason: string | undefined;
+    let stopReason: string | undefined;
+    const responseModels = new Set<string>();
     const sseIdleTimeoutMs = process.env.VITEST ? 30_000 : 120_000;
 
     try {
@@ -960,6 +1005,7 @@ export async function streamModelCompletion(
           }));
         }
 
+        transportPending = true;
         const res = await fetch(`${base}/messages`, {
           method: 'POST',
           headers: {
@@ -971,8 +1017,9 @@ export async function streamModelCompletion(
           signal,
         });
 
+        transportPending = false;
         if (!res.ok || !res.body) {
-          const errBody = vault.redact((await res.text()).slice(0, 220));
+          const errBody = await readRedactedError(res, vault, 220);
           if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
             return {
               retryLowerTokens:
@@ -995,7 +1042,7 @@ export async function streamModelCompletion(
               },
             };
           }
-          if (useNativeTools && hasTools && (res.status === 400 || res.status === 422 || res.status === 501)) {
+          if (useNativeTools && hasTools && !modelAccessDenied(errBody) && (res.status === 400 || res.status === 422 || res.status === 501)) {
             return {
               retryWithoutTools: true,
               result: {
@@ -1020,7 +1067,8 @@ export async function streamModelCompletion(
               tokens: 0,
               latencyMs: Date.now() - started,
               error: `HTTP ${res.status}: ${errBody}`,
-              retryable: [408, 425, 429].includes(res.status) || res.status >= 500,
+              outcomeUnknown: res.status === 408 || res.status === 504,
+              retryable: [425, 429].includes(res.status) || (res.status >= 500 && res.status !== 504),
             },
           };
         }
@@ -1030,11 +1078,13 @@ export async function streamModelCompletion(
         const decoder = new TextDecoder();
         let buf = '';
         while (true) {
+          transportPending = true;
           const { done, value } = await readChunkWithIdleTimeout(
             reader,
             sseIdleTimeoutMs,
             signal,
           );
+          transportPending = false;
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           const lines = buf.split('\n');
@@ -1042,12 +1092,14 @@ export async function streamModelCompletion(
           for (const line of lines) {
             if (!line.startsWith('data:')) continue;
             const dataStr = line.slice(5).trim();
-            if (!dataStr || dataStr === '[DONE]') continue;
+            if (dataStr === '[DONE]') { sawTerminalFrame = true; continue; }
+            if (!dataStr) continue;
             try {
               const parsed = JSON.parse(dataStr) as {
                 type?: string;
                 index?: number;
                 message?: {
+                  model?: string;
                   usage?: {
                     input_tokens?: number;
                     cache_read_input_tokens?: number;
@@ -1062,9 +1114,15 @@ export async function streamModelCompletion(
                   text?: string;
                   thinking?: string;
                   partial_json?: string;
+                  stop_reason?: string;
                 };
               };
+              if (parsed.type === 'message_stop') sawTerminalFrame = true;
+              if (parsed.type === 'message_delta' && typeof parsed.delta?.stop_reason === 'string')
+                stopReason = parsed.delta.stop_reason;
+              if (typeof parsed.message?.model === 'string') responseModels.add(parsed.message.model);
               if (parsed.type === 'error') {
+                sawStreamError = true;
                 void reader.cancel().catch(() => {});
                 throw new Error('对话流返回错误，请检查模型权限、配额和网关状态。');
               }
@@ -1145,6 +1203,7 @@ export async function streamModelCompletion(
           payload.tool_choice = 'auto';
         }
 
+        transportPending = true;
         const res = await fetch(`${base}/chat/completions`, {
           method: 'POST',
           redirect: isWorkBuddy(provider) ? 'error' : 'follow',
@@ -1156,8 +1215,9 @@ export async function streamModelCompletion(
           signal,
         });
 
+        transportPending = false;
         if (!res.ok || !res.body) {
-          const errBody = vault.redact((await res.text()).slice(0, 220));
+          const errBody = await readRedactedError(res, vault, 220);
           if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
             return {
               retryLowerTokens:
@@ -1182,7 +1242,7 @@ export async function streamModelCompletion(
           }
           if (
             useNativeTools &&
-            hasTools &&
+            hasTools && !modelAccessDenied(errBody) &&
             (res.status === 400 || res.status === 422 || res.status === 501)
           ) {
             return {
@@ -1209,7 +1269,8 @@ export async function streamModelCompletion(
               tokens: 0,
               latencyMs: Date.now() - started,
               error: `HTTP ${res.status}: ${errBody}`,
-              retryable: [408, 425, 429].includes(res.status) || res.status >= 500,
+              outcomeUnknown: res.status === 408 || res.status === 504,
+              retryable: [425, 429].includes(res.status) || (res.status >= 500 && res.status !== 504),
             },
           };
         }
@@ -1219,11 +1280,13 @@ export async function streamModelCompletion(
         const decoder = new TextDecoder();
         let buf = '';
         while (true) {
+          transportPending = true;
           const { done, value } = await readChunkWithIdleTimeout(
             reader,
             sseIdleTimeoutMs,
             signal,
           );
+          transportPending = false;
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           const lines = buf.split('\n');
@@ -1231,9 +1294,11 @@ export async function streamModelCompletion(
           for (const line of lines) {
             if (!line.startsWith('data:')) continue;
             const dataStr = line.slice(5).trim();
-            if (!dataStr || dataStr === '[DONE]') continue;
+            if (dataStr === '[DONE]') { sawTerminalFrame = true; continue; }
+            if (!dataStr) continue;
             try {
               const parsed = JSON.parse(dataStr) as {
+                model?: string;
                 error?: unknown;
                 usage?: {
                   prompt_tokens?: number;
@@ -1254,7 +1319,14 @@ export async function streamModelCompletion(
                   };
                 }[];
               };
-              if (parsed.error || parsed.choices?.[0]?.finish_reason === 'error') {
+              if (typeof parsed.model === 'string') responseModels.add(parsed.model);
+              const reason = parsed.choices?.find(c => !!c.finish_reason)?.finish_reason;
+              if (reason) {
+                finishReason = reason;
+                if (NORMAL_FINISH_REASONS.has(reason)) sawTerminalFrame = true;
+              }
+              if (parsed.error || parsed.choices?.some(c => c.finish_reason === 'error')) {
+                sawStreamError = true;
                 void reader.cancel().catch(() => {});
                 throw new Error('对话流返回错误，请检查模型权限、配额和网关状态。');
               }
@@ -1332,9 +1404,20 @@ export async function streamModelCompletion(
         }
       }
 
+      const terminalFrame = sawTerminalFrame ||
+        (finishReason !== undefined && NORMAL_FINISH_REASONS.has(finishReason));
+      const abnormalReason =
+        finishReason !== undefined && !NORMAL_FINISH_REASONS.has(finishReason)
+          ? finishReason
+          : stopReason !== undefined && !NORMAL_STOP_REASONS.has(stopReason)
+            ? stopReason
+            : undefined;
+      const producedOutput = Boolean(finalText.trim() || finalToolCalls.length || fullReasoning.trim());
       let truncatedInReasoning = false;
       if (!finalText.trim() && !finalToolCalls.length) {
-        if (fullReasoning.trim().length > 0) {
+        if (abnormalReason) {
+          // The incomplete response below reports the truncation explicitly.
+        } else if (fullReasoning.trim().length > 0) {
           truncatedInReasoning = true;
         } else {
           throw new Error('空响应，未收到有效文本或工具调用。');
@@ -1354,11 +1437,41 @@ export async function streamModelCompletion(
         );
       const totalTokens = (inputTokens ?? 0) + estOut;
 
+      if (abnormalReason) {
+        const field = finishReason !== undefined ? 'finish_reason' : 'stop_reason';
+        return {
+          result: {
+            usedRealApi: true,
+            source: 'cloud-api',
+            text: finalText,
+            responseModels: [...responseModels],
+            incompleteStream: true,
+            finishReason: abnormalReason,
+            reasoning: fullReasoning,
+            toolCalls: finalToolCalls,
+            tokens: totalTokens,
+            inputTokens,
+            cachedInputTokens,
+            cacheCreationTokens,
+            estimatedOutput: outputTokens === undefined,
+            outputTokens: estOut,
+            latencyMs: Date.now() - started,
+            error: `响应未完整结束（${field}=${abnormalReason}）` +
+              (producedOutput ? '，已产生的输出可能计费，结果待核对' : '，未产生可用输出'),
+            outcomeUnknown: producedOutput,
+            retryable: !producedOutput,
+            ...(truncatedInReasoning ? { truncatedInReasoning: true } : {}),
+          },
+        };
+      }
+
       return {
         result: {
           usedRealApi: true,
           source: 'cloud-api',
           text: finalText,
+          responseModels: [...responseModels],
+          incompleteStream: !terminalFrame,
           reasoning: fullReasoning,
           toolCalls: finalToolCalls,
           tokens: totalTokens,
@@ -1373,7 +1486,7 @@ export async function streamModelCompletion(
       };
     } catch (err) {
       if (
-        !signal.aborted &&
+        !transportPending && !sawStreamError && !signal.aborted &&
         fullReasoning.trim().length >= 200 &&
         !fullText.trim() &&
         nativeToolCalls.length === 0
@@ -1408,7 +1521,9 @@ export async function streamModelCompletion(
           inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens,
           latencyMs: Date.now() - started,
           error: vault.redact(err instanceof Error ? err.message : String(err)),
-          retryable: !signal.aborted,
+          outcomeUnknown: transportPending,
+          responseModels: [...responseModels],
+          retryable: !signal.aborted && !transportPending,
         },
       };
     }

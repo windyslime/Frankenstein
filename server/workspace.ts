@@ -1,3 +1,4 @@
+import { skipSnapshotEntry } from './fileScope';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -7,16 +8,20 @@ import type { DiffFileEvidence, WorkspaceInspection } from '../src/types/domain'
 const IGNORED_DIRS = new Set([
   '.git',
   '.swe-pro',
+  '.swe-verified',
   'node_modules',
   'dist',
   '.next',
   '.turbo',
   'target',
   'coverage',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
 ]);
 
 const SNAPSHOT_IGNORED_DIRS = new Set([...IGNORED_DIRS, 'scratch']);
-const MAX_PREVIEW_BYTES = 256 * 1024;
+const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_HUNK_LINES = 120;
 
 function runGit(args: string[], cwd: string): string | null {
@@ -50,7 +55,7 @@ function readTextFileIfSafe(absPath: string, maxBytes = MAX_PREVIEW_BYTES): stri
 
 function isIgnoredRelPath(relPath: string): boolean {
   const parts = relPath.split(/[\\/]+/);
-  return parts.some((p) => p === '.DS_Store' || IGNORED_DIRS.has(p));
+  return parts.some((p) => skipSnapshotEntry(p) || IGNORED_DIRS.has(p));
 }
 
 export function parseUnifiedDiff(rawDiff: string, maxFiles = 16): DiffFileEvidence[] {
@@ -125,10 +130,10 @@ export function collectTopFiles(rootDir: string, limit = 48): string[] {
     } catch {
       return;
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => Number(a.isDirectory()) - Number(b.isDirectory()) || a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (results.length >= limit) break;
-      if (IGNORED_DIRS.has(entry.name) || entry.name === '.DS_Store') {
+      if (IGNORED_DIRS.has(entry.name) || skipSnapshotEntry(entry.name) || entry.isSymbolicLink()) {
         continue;
       }
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
@@ -163,7 +168,7 @@ export function captureWorkspaceSnapshot(
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (snapshot.size >= maxFiles) break;
-      if (SNAPSHOT_IGNORED_DIRS.has(entry.name) || entry.name === '.DS_Store') {
+      if (SNAPSHOT_IGNORED_DIRS.has(entry.name) || skipSnapshotEntry(entry.name) || entry.isSymbolicLink()) {
         continue;
       }
       const full = path.join(dir, entry.name);

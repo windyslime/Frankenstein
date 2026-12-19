@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFrankensteinServer } from '../../server/index';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import { evaluateFilePolicy, extractExplicitUserCommand } from '../../server/policy';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
@@ -64,7 +64,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
   ) {
     process.env.FRANKENSTEIN_DISABLE_KEYCHAIN = '1';
     const dataDir = makeTempDir('frankenstein-data-');
-    const instance = createFrankensteinServer({
+    const instance = createHistoricalReplayServer({
       dataDir,
       defaultWorkspace: workspaceDir,
     });

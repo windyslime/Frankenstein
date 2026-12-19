@@ -1,3 +1,8 @@
+import { useState } from 'react';
+import { DeliveryDetails, checkLabel } from './DeliveryDetails';
+import { RuntimeSummary, RunHistory, runLabels } from './RunInspector';
+import { KnowledgePanel } from './KnowledgePanel';
+import { RoleRequestTrace, isolationLabel } from './RoleRequestTrace';
 import { Brain, CheckCircle2, Download, Eye, EyeOff, FileCode, Terminal, Trash2 } from 'lucide-react';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { useAppStore } from '../../store/useAppStore';
@@ -27,10 +32,13 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
   const setSelectedDiffFileIdx = useAppStore((s) => s.setSelectedDiffFileIdx);
   const toggleRoleContextField = useAppStore((s) => s.toggleRoleContextField);
   const toggleRoleIsolatedView = useAppStore((s) => s.toggleRoleIsolatedView);
+  const [clearError, setClearError] = useState('');
   const clearRoleMemory = useAppStore((s) => s.clearRoleMemory);
 
   const activeDiff = task.diffFiles[selectedDiffFileIdx] ?? task.diffFiles[0];
   const estimate = taskCosts([task]);
+  const requestLog = task.runtime?.roleRequests;
+  const hasRequestLog = Array.isArray(requestLog);
 
   const handleExportReport = () => {
     const md = [
@@ -39,6 +47,15 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
       `- 状态：${task.paused ? '已暂停' : task.state}`,
       `- 工作区：${task.workspaceLabel} (${task.branchOrCollection})`,
       '',
+      ...(task.runtime ? [
+        [runLabels[task.runtime.state], task.runtime.mode, '需求 v' + task.runtime.requirementVersion, task.runtime.runId].join(' · '),
+        '工作区基线 ' + task.runtime.workspaceRevision,
+        '最佳候选 ' + (task.runtime.bestCandidateId ?? '尚未选择'),
+        ...task.runtime.errors.map(e => e.message + ' · ' + e.action),
+        ...task.runtime.warnings,
+        ...task.runtime.usedMemories.map(m => '记忆 ' + m),
+        ...(task.runtime.usedRecipes ?? []).map(r => '复用检查 ' + r),
+      ] : []),
       '## 需求目标',
       task.brief.goal,
       '',
@@ -49,7 +66,8 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
       '',
       ...(task.delivery?.candidates.flatMap(c => [
         '## 候选 '+c.id+(c.id===task.delivery?.selected ? '（已选用）' : ''),
-        ...c.checks.map(r=>[r.text,r.met?'通过':r.status==='failed'?'失败':'未验证',r.evidence?.join('、'),r.reason].join(' ')),
+        ['需求 v' + (c.requirementVersion ?? '未知'), c.workspaceRevision, c.verifiedAt].filter(Boolean).join(' · '),
+        ...c.checks.map(r=>[r.text,checkLabel(r),r.evidence?.join('、'),r.reason].join(' ')),
         ...c.blockers,
         ...c.evidence.map(e=>[e.id,e.label,e.log,e.screenshot].filter(Boolean).join('\n')),
       ]) ?? []),
@@ -117,6 +135,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
       <div className="flex-1 overflow-y-auto p-3.5 text-xs">
         {inspectorTab === 'brief' && (
           <div className="space-y-3 select-text">
+            <RuntimeSummary task={task} />
             <div className="inspector-section">
               <div className="mb-1 text-[11px] font-medium text-[var(--text-muted)]">
                 需求目标
@@ -145,7 +164,15 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     <span className="text-[12px] text-[var(--text-primary)]">
                       {ac.text}
                       {ac.status && <span className="block text-[11px] text-[var(--text-secondary)]">
-                        {ac.met ? '通过' : ac.status==='failed' ? '失败' : '未验证'} {ac.evidence?.join('、')} {ac.reason}
+                        {ac.met
+                          ? '通过'
+                          : ac.status === 'failed'
+                            ? '失败'
+                            : ac.status === 'blocked'
+                              ? '受阻'
+                              : ac.status === 'notApplicable'
+                                ? '不适用'
+                                : '未验证'} {ac.evidence?.join('、')} {ac.reason}
                       </span>}
                     </span>
                   </li>
@@ -182,6 +209,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
 
         {inspectorTab === 'evidence' && (
           <div className="space-y-3">
+            {task.delivery && <DeliveryDetails delivery={task.delivery} />}
             {task.mode === 'frankenstein' ? (
               <>
                 {task.diffFiles.length > 0 && activeDiff && (
@@ -381,13 +409,27 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
 
         {inspectorTab === 'roles' && (
           <div className="space-y-2.5">
+            <KnowledgePanel key={task.id + '/' + task.workspacePath} task={task} />
+            {hasRequestLog
+              ? <p>角色卡按本轮实际发出的模型请求显示资料和工具，不展示提示词或私有推理。盲审请求只带入当前需求、验收项与本版证据。</p>
+              : task.runtime && <p>旧运行没有逐请求记录，沿用历史角色配置视图。独立审查与回归检查分开进行。</p>}
+            {clearError === task.id && <p role="alert">清除未确认，原记忆已保留。请刷新后核对。</p>}
             {task.roleProfiles.map((rp) => {
-              const pct = Math.min(
+              const legacyPct = Math.min(
                 100,
                 Math.round((rp.usedTokens / rp.budgetTokens) * 100),
               );
               const rKey = rp.roleKey ?? `slot:${rp.slotId}`;
               const memBucket = task.roleMemories?.[rKey];
+              const roleRequests = hasRequestLog && requestLog
+                ? requestLog.filter((request) => request.roleKey === rKey || request.slotId === rp.slotId)
+                : [];
+              const actualTokens = hasRequestLog && task.runtime
+                ? task.ledger.reduce((sum, event) =>
+                  event.type === 'usage' && event.runId === task.runtime?.runId && event.slotId === rp.slotId
+                    ? sum + event.tokens : sum, 0)
+                : rp.usedTokens;
+              const latestRequest = roleRequests.at(-1);
               return (
                 <div
                   key={rp.roleId}
@@ -420,23 +462,37 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     </div>
 
                     <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={task.workflowVersion===2 && rp.slotId==='torso'}
-                        onClick={() => toggleRoleIsolatedView(task.id, rp.roleId)}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
-                          rp.isolatedReviewView
-                            ? 'border-[var(--accent-active)]/40 bg-[var(--accent-active-soft)] text-[var(--accent-active)]'
-                            : 'border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        {rp.isolatedReviewView ? (
-                          <EyeOff className="h-3 w-3" aria-hidden="true" />
-                        ) : (
-                          <Eye className="h-3 w-3" aria-hidden="true" />
-                        )}
-                        {rp.isolatedReviewView ? '盲审' : '全部可见'}
-                      </button>
+                      {hasRequestLog ? (
+                        latestRequest && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
+                            title="显示依据是实际请求记录，不是旧版可见字段设置"
+                          >
+                            {latestRequest.isolation === 'blind'
+                              ? <EyeOff className="h-3 w-3" aria-hidden="true" />
+                              : <Eye className="h-3 w-3" aria-hidden="true" />}
+                            {isolationLabel(latestRequest.isolation)}
+                          </span>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!!task.runtime || (task.workflowVersion === 2 && rp.slotId === 'torso')}
+                          onClick={() => toggleRoleIsolatedView(task.id, rp.roleId)}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                            rp.isolatedReviewView
+                              ? 'border-[var(--accent-active)]/40 bg-[var(--accent-active-soft)] text-[var(--accent-active)]'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {rp.isolatedReviewView ? (
+                            <EyeOff className="h-3 w-3" aria-hidden="true" />
+                          ) : (
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          {rp.isolatedReviewView ? '盲审' : '全部可见'}
+                        </button>
+                      )}
                       <InfoTooltip
                         label="盲审说明"
                         content="新流程先按确认的需求、改动和证据独立判断，再单独复查旧缺陷。"
@@ -445,56 +501,63 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                     </div>
                   </div>
 
-                  {/* Flat Context Bar */}
-                  <div className="mt-2.5">
-                    <div className="font-mono-num mb-1 flex justify-between text-[10px] text-[var(--text-muted)]">
-                      <span>上下文占用</span>
-                      <span>
-                        {(rp.usedTokens / 1000).toFixed(1)}K /{' '}
-                        {Math.round(rp.budgetTokens / 1000)}K ({pct}%)
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-panel)]">
-                      <div
-                        className="h-full rounded-full bg-[var(--text-secondary)] transition-all duration-300"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
+                  {hasRequestLog ? (
+                    <RoleRequestTrace requests={roleRequests} usedTokens={actualTokens} />
+                  ) : (
+                    <>
+                      {/* Legacy tasks keep the saved role-profile view. */}
+                      <div className="mt-2.5">
+                        <div className="font-mono-num mb-1 flex justify-between text-[10px] text-[var(--text-muted)]">
+                          <span>上下文占用</span>
+                          <span>
+                            {(rp.usedTokens / 1000).toFixed(1)}K /{' '}
+                            {Math.round(rp.budgetTokens / 1000)}K ({legacyPct}%)
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-panel)]">
+                          <div
+                            className="h-full rounded-full bg-[var(--text-secondary)] transition-all duration-300"
+                            style={{ width: `${legacyPct}%` }}
+                          />
+                        </div>
+                      </div>
 
-                  {/* Visible Fields Toggle Chips */}
-                  <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    {CONTEXT_FIELD_LABELS.map((f) => {
-                      const checked = rp.visibleFields[f.key];
-                      return (
-                        <label
-                          key={f.key}
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
-                            checked
-                              ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              toggleRoleContextField(task.id, rp.roleId, f.key)
-                            }
-                            className="sr-only"
-                          />
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              checked
-                                ? 'bg-[var(--accent-active)]'
-                                : 'bg-[var(--border-strong)]'
-                            }`}
-                          />
-                          {f.label}
-                        </label>
-                      );
-                    })}
-                  </div>
+                      {/* Visible Fields Toggle Chips */}
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {CONTEXT_FIELD_LABELS.map((f) => {
+                          const checked = rp.visibleFields[f.key];
+                          return (
+                            <label
+                              key={f.key}
+                              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                checked
+                                  ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                  : 'border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={!!task.runtime}
+                                onChange={() =>
+                                  toggleRoleContextField(task.id, rp.roleId, f.key)
+                                }
+                                className="sr-only"
+                              />
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  checked
+                                    ? 'bg-[var(--accent-active)]'
+                                    : 'bg-[var(--border-strong)]'
+                                }`}
+                              />
+                              {f.label}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
 
                   {/* Per-Role Persistent Memory Drawer */}
                   <details className="mt-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1.5">
@@ -506,9 +569,10 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
                       {memBucket && memBucket.entries.length > 0 && (
                         <button
                           type="button"
+                          disabled={task.running || !!task.runtime?.recovery}
                           onClick={(e) => {
                             e.preventDefault();
-                            void clearRoleMemory(task.id, rKey);
+                            void clearRoleMemory(task.id, rKey).then(ok => setClearError(ok ? '' : task.id));
                           }}
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--tone-danger-text)]"
                         >
@@ -543,6 +607,7 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
 
         {inspectorTab === 'ledger' && (
           <div className="space-y-2.5">
+            <RunHistory task={task} key={task.id} />
             <div className="flex items-center justify-between">
               <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
                 共 {task.ledger.length} 条记录

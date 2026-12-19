@@ -2,9 +2,9 @@
 import { isChatModel } from '../src/data/availableModels';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
+import { ask, parseRun, permissionQueue } from './runOptions';
 import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
-import type { PermissionTierId, TaskRecord, WorkMode } from '../src/types/domain';
+import type { TaskRecord, WorkMode } from '../src/types/domain';
 import { FrankensteinDatabase } from '../server/db';
 import { loadWorkBuddyModelIds } from '../server/localWorkBuddy';
 import { SecretVault } from '../server/keychain';
@@ -160,27 +160,10 @@ async function main() {
   }
 
   if (cmd === 'run') {
-    const policyIdx = args.indexOf('--policy');
-    if (policyIdx !== -1 && args[policyIdx + 1]) {
-      db.saveSettings({
-        activePermissionTier: args[policyIdx + 1] as PermissionTierId,
-      });
-    }
-    const wsIdx = args.indexOf('--workspace');
-    const wsArg = wsIdx !== -1 ? args[wsIdx + 1] : undefined;
-    const prompt = sub;
-    if (!prompt) {
-      console.error('用法: frankenstein run "<任务描述>" [--workspace <目录>] [--policy sandbox]');
-      process.exitCode = 1;
-      return;
-    }
-
+    const { prompt, policy, workspace } = parseRun(args.slice(1));
     const settings = db.getSettings();
-    let targetWs = wsArg ? path.resolve(wsArg) : settings.workspacePath;
-    if (wsArg) {
-      fs.mkdirSync(targetWs, { recursive: true });
-      db.saveSettings({ workspacePath: targetWs });
-    }
+    const targetWs = workspace ? path.resolve(workspace) : settings.workspacePath;
+    if (workspace) fs.mkdirSync(targetWs, { recursive: true });
     const wsInfo = inspectWorkspace(targetWs);
     const rigSlots = db.getRigSlots();
     const models = db.getModels();
@@ -231,7 +214,9 @@ async function main() {
 
     const orchestrator = new FrankensteinOrchestrator(db, vault);
     const seenToolIds = new Set<string>();
-    const seenPermIds = new Set<string>();
+    const permissions = permissionQueue(process.stdin, process.stdout, !!process.stdin.isTTY, (id, decision) => {
+      orchestrator.resolvePendingPermission(taskId, id, decision, 'once');
+    });
 
     orchestrator.events.on('sse', (evt: { type: string; payload: unknown }) => {
       if (evt.type !== 'task_updated') return;
@@ -246,41 +231,18 @@ async function main() {
             }
           }
         }
-        if (
-          item.kind === 'permission' &&
-          item.permission?.decision === 'pending' &&
-          !seenPermIds.has(item.id)
-        ) {
-          seenPermIds.add(item.id);
-          const perm = item.permission;
-          if (!process.stdin.isTTY) {
-            console.log(`  [权限拦截] 非交互终端自动拒绝：${perm.commandOrResource}`);
-            orchestrator.resolvePendingPermission(taskId, item.id, 'rejected', 'once');
-          } else {
-            const rl = readline.createInterface({
-              input: process.stdin,
-              output: process.stdout,
-            });
-            rl.question(
-              `\n需要确认权限：${perm.commandOrResource}（${perm.matchedRule}）\n允许运行吗？[y/N] `,
-              (answer) => {
-                rl.close();
-                const approved = /^y(?:es)?$/i.test(answer.trim());
-                orchestrator.resolvePendingPermission(
-                  taskId,
-                  item.id,
-                  approved ? 'approved' : 'rejected',
-                  'once',
-                );
-              },
-            );
-          }
-        }
       }
+      void permissions(t.stream).catch(error => {
+        console.error('权限确认失败', error);
+        void orchestrator.abortTaskRun(taskId);
+      });
     });
 
     console.log(`正在执行任务（${wsInfo.path}）：${prompt}`);
-    let updated = await orchestrator.runTaskTurn(taskId, prompt);
+    const request = { policy, confirm: (error?: string) => {
+      if (error) { console.error(error); process.exitCode = 1; }
+    } };
+    let updated = await orchestrator.runTaskTurn(taskId, prompt, request);
     while (updated?.state === '问清需求') {
       const item = updated.stream.find((i) => i.id === updated?.alignment?.itemId);
       if (!item?.interview) break;
@@ -291,22 +253,17 @@ async function main() {
         break;
       }
       const confirmable = item.interview.options.some((o) => o.id === 'confirm');
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      const answer = await new Promise<string>((resolve) => {
-        rl.once('close', () => resolve(''));
-        rl.question(
-          confirmable ? '输入 y 确认，或输入补充要求，回车暂停 > ' : '补充要求，回车暂停 > ',
-          resolve,
-        );
-      });
-      rl.close();
+      const answer = await ask(process.stdin, process.stdout,
+        confirmable ? '输入 y 确认，或输入补充要求，回车暂停 > ' : '补充要求，回车暂停 > ');
       if (!answer.trim()) break;
       updated = await orchestrator.runTaskTurn(
         taskId,
         confirmable && /^y(es)?$/i.test(answer.trim()) ? { itemId: item.id, optionId: 'confirm' } : answer,
+        request,
       );
     }
 
+    await permissions([]);
     if (updated) {
       for (const item of updated.stream) {
         if (item.verdict) console.log(item.verdict.recommendation);

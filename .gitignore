@@ -12,6 +12,10 @@ dist/
 
 # Local SWE-bench Pro datasets, runtime and private traces
 .swe-pro/
+.swe-verified/
 
 # Local full-history Git backups
 /Frankenstein-*.bundle
+
+# Frozen evaluations, private holdouts and blinded ballots
+.frank-eval/

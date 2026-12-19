@@ -1,3 +1,7 @@
+import { StrategyStore } from './strategy';
+import { Knowledge } from './knowledge';
+import { modelVersion } from './learning';
+import { RunStore } from './runStore';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +10,7 @@ import {
   ASSEMBLY_PRESET_ID,
   createEmptyRig,
 } from '../src/data/anatomicalSlots';
-import { INITIAL_POLICY_RULES } from '../src/data/initialPolicies';
+import { INITIAL_POLICY_RULES, isPermissionTier } from '../src/data/initialPolicies';
 import { cleanLocalSummaries, cleanBenchmarks, cleanCatalog, cleanTask, clearPlaceholderPrices } from '../src/data/legacyData';
 import { INITIAL_PROVIDERS } from '../src/data/initialProviders';
 import { isWorkBuddy, modelAllowed } from '../src/services/workbuddy';
@@ -68,6 +72,9 @@ export class FrankensteinDatabase {
   public readonly dataDir: string;
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  readonly runs: RunStore;
+  readonly knowledge: Knowledge;
+  readonly strategies: StrategyStore;
 
   constructor(dataDir?: string, defaultWorkspace?: string, private readonly workBuddyModelIds?: readonly string[]) {
     this.dataDir =
@@ -81,6 +88,11 @@ export class FrankensteinDatabase {
     this.seedIfEmpty(defaultWorkspace || process.cwd());
     this.removeStarterData();
     this.migrateModelCapabilities();
+    this.knowledge = new Knowledge(this.db);
+    this.strategies = new StrategyStore(this.db);
+    this.runs = new RunStore(this.db, task => this.saveTask(task));
+    this.runs.migrate(this.getSettings().workspacePath);
+    this.runs.interruptAbandoned();
   }
 
   private initSchema(): void {
@@ -165,16 +177,10 @@ export class FrankensteinDatabase {
       .run(key, JSON.stringify(value), now);
   }
 
-  deliveryMemory(workspace: string, entry?: Record<'user'|'project'|'model'|'experience', string>) {
-    const key = 'delivery:' + path.resolve(workspace);
-    const memory = this.getKv<Record<string,string[]>>(key) ?? {};
-    if (entry) {
-      for (const [category, text] of Object.entries(entry)) {
-        memory[category] = [...(memory[category] ?? []), text.slice(0,500)].slice(-6);
-      }
-      this.setKv(key,memory);
-    }
-    return memory;
+  // Historical unverified strings remain in kv_store for rollback. Do not
+  // import them as preferences or promote them to verified experience.
+  deliveryMemory(workspace: string, task?: TaskRecord): Record<string,string[]> {
+    return this.knowledge.recall(workspace, task);
   }
 
   public saveTaskAndRigSlots(
@@ -240,7 +246,8 @@ export class FrankensteinDatabase {
         const backup = 'before_cleanup:' + task.id;
         if (!this.getKv(backup)) this.setKv(backup, task);
         if (!cleaned) {
-          this.db.prepare('DELETE FROM tasks WHERE id = ?').run(task.id);
+          this.db.prepare('UPDATE tasks SET record_json = ? WHERE id = ?')
+            .run(JSON.stringify({ ...task, archived: true }), task.id);
         } else {
           this.db.prepare('UPDATE tasks SET record_json = ? WHERE id = ?').run(JSON.stringify(cleaned), task.id);
         }
@@ -325,7 +332,24 @@ export class FrankensteinDatabase {
   }
 
   saveModels(models: ModelConfig[]): void {
-    this.setKv('models', models);
+    const next = new Map(models.map(m => [m.id, modelVersion(m)]));
+    this.db.exec('SAVEPOINT model_catalog');
+    try {
+      for (const m of this.getStoredModels()) {
+        const old = modelVersion(m);
+        if (next.get(m.id)===old) continue;
+        const rows = this.db.prepare('SELECT action_skill,score_json FROM model_skill_scores WHERE model_id=?').all(m.id);
+        if (rows.length) this.setKv('scores-before-version/' + m.id + '/' + old + '/' + Date.now(),rows);
+        this.db.prepare('DELETE FROM model_skill_scores WHERE model_id=?').run(m.id);
+        const last=this.db.prepare('SELECT MAX(id) AS id FROM model_action_events WHERE model_id=?').get(m.id);
+        this.setKv('score-cutoff/'+m.id,Number(last?.id ?? 0));
+      }
+      this.setKv('models', models);
+      this.db.exec('RELEASE model_catalog');
+    } catch(error) {
+      this.db.exec('ROLLBACK TO model_catalog; RELEASE model_catalog');
+      throw error;
+    }
   }
 
   // The client only sees the filtered catalog. Keep the rest unless its provider was removed.
@@ -366,20 +390,20 @@ export class FrankensteinDatabase {
     return this.getKv<BenchmarkRow[]>('benchmarks') ?? [];
   }
 
+  saveBenchmarks(rows: BenchmarkRow[]): void {
+    this.setKv('benchmarks', cleanBenchmarks(rows));
+  }
+
   getSettings(): AppSettings {
-    return (
-      this.getKv<AppSettings>('settings') ?? {
-        mode: 'frankenstein',
-        activePermissionTier: 'sandbox',
-        activePresetId: ASSEMBLY_PRESET_ID,
-        activeTaskId: '',
-        workspacePath: process.cwd(),
-      }
-    );
+    const stored = this.getKv<AppSettings>('settings');
+    if (stored) return isPermissionTier(stored.activePermissionTier) ? stored : { ...stored, activePermissionTier:'review' };
+    return { mode:'frankenstein', activePermissionTier:'sandbox', activePresetId:ASSEMBLY_PRESET_ID,
+      activeTaskId:'', workspacePath:process.cwd() };
   }
 
   saveSettings(patch: Partial<AppSettings>): AppSettings {
     const next = { ...this.getSettings(), ...patch };
+    if (!isPermissionTier(next.activePermissionTier)) throw new Error('无效的权限级别');
     this.setKv('settings', next);
     return next;
   }
@@ -400,7 +424,7 @@ export class FrankensteinDatabase {
 
   saveTask(task: TaskRecord): void {
     const now = new Date().toISOString();
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO tasks (id, mode, state, record_json, updated_at)
          VALUES (?, ?, ?, ?, ?)
@@ -408,9 +432,15 @@ export class FrankensteinDatabase {
            mode = excluded.mode,
            state = excluded.state,
            record_json = excluded.record_json,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at
+         WHERE NOT EXISTS (SELECT 1 FROM run_events WHERE task_id = excluded.id)
+           OR EXISTS (SELECT 1 FROM run_events WHERE task_id = excluded.id
+             AND run_id = json_extract(excluded.record_json, '$.runtime.runId')
+             AND seq = json_extract(excluded.record_json, '$.runtime.seq')
+             AND seq = (SELECT MAX(seq) FROM run_events WHERE task_id = excluded.id))`,
       )
       .run(task.id, task.mode, task.state, JSON.stringify(task), now);
+    if (!result.changes) throw new Error('运行版本已过期，拒绝覆盖');
   }
 
   appendAuditEvent(taskId: string, ev: LedgerEvent): void {
@@ -475,7 +505,8 @@ export class FrankensteinDatabase {
     }
   }
 
-  getRawModelSkillScores(): Record<string, Partial<Record<ActionSkillId, ActionSkillScore>>> {
+  getRawModelSkillScores(project?: string): Record<string, Partial<Record<ActionSkillId, ActionSkillScore>>> {
+    if (project) return this.knowledge.scores(project,this.getModels());
     const rows = this.db
       .prepare('SELECT model_id, action_skill, score_json FROM model_skill_scores')
       .all() as { model_id: string; action_skill: string; score_json: string }[];
@@ -487,10 +518,10 @@ export class FrankensteinDatabase {
         if (parsed.avgTokens === undefined && parsed.sampleCount > 0) {
           const history = this.db.prepare(
             `SELECT AVG(tokens) AS avgTokens FROM (
-              SELECT tokens FROM model_action_events WHERE model_id = ? AND action_skill = ?
+              SELECT tokens FROM model_action_events WHERE model_id = ? AND action_skill = ? AND id > ?
               ORDER BY id DESC LIMIT 8
             )`,
-          ).get(row.model_id, row.action_skill) as { avgTokens: number | null };
+          ).get(row.model_id, row.action_skill, this.getKv<number>('score-cutoff/'+row.model_id) ?? 0) as { avgTokens: number | null };
           if (history.avgTokens !== null) parsed.avgTokens = Math.round(history.avgTokens);
         }
         if (!result[row.model_id]) result[row.model_id] = {};
@@ -623,9 +654,11 @@ export class FrankensteinDatabase {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (modelId) {
+        this.db.prepare('DELETE FROM project_scores WHERE model = ?').run(modelId);
         this.db.prepare('DELETE FROM model_skill_scores WHERE model_id = ?').run(modelId);
         this.db.prepare('DELETE FROM model_action_events WHERE model_id = ?').run(modelId);
       } else {
+        this.db.prepare('DELETE FROM project_scores').run();
         this.db.prepare('DELETE FROM model_skill_scores').run();
         this.db.prepare('DELETE FROM model_action_events').run();
       }
@@ -637,6 +670,7 @@ export class FrankensteinDatabase {
   }
 
   close(): void {
+    this.runs.close();
     this.db.close();
   }
 }

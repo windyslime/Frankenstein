@@ -12,6 +12,7 @@ export interface WebpageInspectOptions {
   viewportHeight?: number;
   waitMs?: number;
   evalScript?: string;
+  isolatedWorld?: boolean;
   screenshotAbsPath?: string;
   timeoutMs?: number;
   signal: AbortSignal;
@@ -45,6 +46,15 @@ export interface WebpageInspectResult {
   evalError?: string | null;
   screenshotSaved?: string | null;
   screenshotTiming?: 'after-eval' | 'after-eval-error' | 'after-load' | null;
+}
+
+// The live validator, specialist probes and isolated recipe trials use the
+// same renderer requirements. A missing visual observation is inconclusive.
+export function renderedPage(probe: WebpageInspectResult) {
+  return probe.ok && probe.mode === 'electron-webgl' && !!probe.screenshotSaved &&
+    probe.visualCheck?.nonBlank === true && !probe.evalError && !probe.consoleErrors.length &&
+    !probe.pageErrors.length && !probe.notFoundPaths.length && !probe.loadErrors.length &&
+    (fs.statSync(probe.screenshotSaved,{throwIfNoEntry:false})?.size ?? 0) > 0;
 }
 
 const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -134,14 +144,15 @@ export async function inspectWorkspaceWebpage(
       viewportHeight: opts.viewportHeight ?? 720,
       waitMs: opts.waitMs ?? 1500,
       evalScript: opts.evalScript,
+      isolatedWorld: opts.isolatedWorld,
       screenshotAbsPath: opts.screenshotAbsPath,
     }),
-    'utf8',
+    { encoding: 'utf8', mode: 0o600, flag: 'wx' },
   );
 
   return new Promise<WebpageInspectResult>((resolve) => {
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const cleanEnv = Object.fromEntries(['PATH','HOME','TMPDIR','LANG','DISPLAY','WAYLAND_DISPLAY',
+      'XDG_RUNTIME_DIR','SystemRoot'].map(key => [key, process.env[key]]));
 
     const child = spawn(electronBin, [probeScript, '--', specFile], {
       cwd: HOST_ROOT,

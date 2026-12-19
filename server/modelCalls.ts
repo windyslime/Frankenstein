@@ -1,0 +1,396 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
+import { estimateUsage, priceLabel } from '../src/services/pricing';
+import type {
+    AnatomicalSlotId, ModelConfig, ProviderConfig, TaskRecord
+} from '../src/types/domain';
+import type { RoleRequestAudit, RoleRequestIsolation } from '../src/types/runtime';
+import {
+    type ChatMessage,
+    type StreamCompletionResult,
+    streamModelCompletion,
+} from './adapters';
+import {
+    getToolsForRole
+} from './tools';
+
+import { assertProjectRevision, contextWindow, estimatedTokens, recordSources } from './context';
+import { envelope, publicMessages, validateResult } from './protocol';
+import { digest } from './runStore';
+import { nowTimeStr, isSlotPinned, slotRoleKey } from './routing';
+import { syncRoleUsage } from './roleContext';
+import type { AgentRuntime } from './agentRuntime';
+
+export interface ModelIdentityCheck {
+  unconfirmed: boolean;
+  missing: boolean;
+  mismatch: boolean;
+  observed: string[];
+}
+
+// A provider may echo a different model id (silent substitution) or omit it
+// (some local gateways and proxies). Compare against what was requested
+// instead of attributing the response to the requested model by default.
+export function modelIdentity(model: ModelConfig, responseModels?: string[]): ModelIdentityCheck {
+  const observed = (responseModels ?? []).filter(m => typeof m === 'string' && m.trim());
+  const confirmed = observed.length === 1 && observed[0] === model.modelId;
+  return { unconfirmed: !confirmed, missing: observed.length === 0, mismatch: observed.length > 0 && !confirmed, observed };
+}
+
+// Capture each completed call before the next checkpoint. A turn may pause,
+// switch models, or end early after a tool, with no final execution event.
+export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: AnatomicalSlotId, model: ModelConfig, res: StreamCompletionResult, operation?: string, estimatedInput?: number, candidateId?: string) {
+  if (!res.outcomeUnknown && !res.usedRealApi && !res.tokens && !res.inputTokens && !res.outputTokens && !res.error?.includes('协议')) return 0;
+  const slot = ANATOMICAL_SLOTS.find(s => s.id === slotId)!;
+  const estimate = estimateUsage(model, res);
+  const identity = modelIdentity(model, res.responseModels);
+  // Evaluation has always refused unconfirmed identities. A normal run still
+  // records the observation: a mismatch is excluded from cost accounting and
+  // warned about, while a gateway that omits the model keeps its priced usage
+  // (many local proxies and existing fixtures do this) but is marked unconfirmed.
+  const identityUnconfirmed = this.requireModelIdentity ? identity.unconfirmed
+    : identity.unconfirmed && res.usedRealApi;
+  const excludeIdentity = this.requireModelIdentity ? identity.unconfirmed : identity.mismatch && res.usedRealApi;
+  if (res.outcomeUnknown || excludeIdentity) {
+    estimate.excluded.push(model.name + (res.outcomeUnknown ? ' · 请求结果待核对'
+      : identity.mismatch ? ' · 响应模型与请求不符' : ' · 响应模型未确认'));
+    estimate.free = false;
+  }
+  const identityNote = identityUnconfirmed
+    ? identity.missing
+      ? `响应未标识模型（身份未确认，请求 ${model.modelId}）`
+      : `响应模型 ${identity.observed.join(' / ')} 与请求 ${model.modelId} 不符（身份未确认）`
+    : '';
+  if (identityUnconfirmed && task.runtime) {
+    const warning = identity.missing
+      ? `${model.name} 的响应未标识模型，模型身份未确认（请求 ${model.modelId}）`
+      : `${model.name} 的响应模型 ${identity.observed.join(' / ')} 与请求 ${model.modelId} 不符，模型身份未确认`;
+    const warnings = (task.runtime.warnings ??= []);
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
+  const event = {
+    seq: task.ledger.length + 1,
+    time: nowTimeStr(),
+    actor: task.mode === 'shangyang' ? slot.shangyangRoleTitle ?? slot.roleTitle : slot.roleTitle,
+    slotId,
+    model: model.name, candidateId, latencyMs: res.latencyMs,
+    responseModels: res.responseModels, outcomeUnknown: res.outcomeUnknown, identityUnconfirmed,
+    type: 'usage' as const, inputTokens: res.inputTokens, outputTokens: res.outputTokens,
+    modelId: model.id, modelVersion: model.version, providerId: model.providerId, estimatedInput, estimatedOutput: res.estimatedOutput, runId: task.runtime?.runId, operation,
+    detail: [
+      `第 ${task.turnCount} 轮 · ${model.name}（${model.providerName}）`,
+      `输入 ${res.inputTokens ?? '未知'}`,
+      res.cachedInputTokens ? `其中缓存命中 ${res.cachedInputTokens}` : '',
+      res.cacheCreationTokens ? `其中缓存写入 ${res.cacheCreationTokens}` : '',
+      `输出${res.estimatedOutput ? '约' : ''} ${res.outputTokens ?? '未知'} token`,
+      `每百万 token ${priceLabel(model)}`,
+      identityNote,
+    ].filter(Boolean).join(' · '),
+    tokens: res.tokens,
+    ...estimate,
+  };
+  task.ledger.push(event);
+  if (estimate.costCny !== null) task.spentCny += estimate.costCny;
+  syncRoleUsage(task);
+  if (!operation || !task.runtime) this.db.appendAuditEvent(task.id, event);
+  return estimate.excluded.length ? null : estimate.costCny;
+}
+
+const BLIND_SOURCE = /^(?:request|requirement|acceptance|criteria|artifact|verification|evidence|screenshots?|images?)(?:\/|$)/;
+
+function isolationOf(operation: string): RoleRequestIsolation {
+  return operation.startsWith('blind/') ? 'blind'
+    : operation.startsWith('history/') ? 'history'
+      : operation.startsWith('regression/') ? 'regression' : 'shared';
+}
+
+// Sources shown in the role panel are exactly the labels carried by the call
+// envelope. Blind review is deliberately restricted to the current request,
+// criteria and evidence; a future caller cannot smuggle history or identity in.
+function requestSources(task: TaskRecord, operation: string, sources?: string[]) {
+  const fallback = operation.startsWith('blind/')
+    ? ['request', 'artifact', 'verification']
+    : [task.runtime?.requirement ? 'requirement/' + task.runtime.requirementVersion : 'request'];
+  const merged = [...new Set((sources && sources.length ? sources : fallback)
+    .map(source => source.trim()).filter(Boolean))].slice(0, 128);
+  if (operation.startsWith('blind/')) for (const source of merged)
+    if (!BLIND_SOURCE.test(source)) throw new Error('盲审请求包含禁止的来源：' + source.slice(0, 80));
+  return merged;
+}
+
+interface RoleRequestDraft {
+  id: string;
+  roleKey: string;
+  slotId: AnatomicalSlotId;
+  roleTitle: string;
+  operation: string;
+  modelId: string;
+  modelName: string;
+  sources: string[];
+  tools: string[];
+  candidateId?: string;
+  isolation: RoleRequestIsolation;
+}
+
+function beginRoleRequest(task: TaskRecord, draft: RoleRequestDraft): void {
+  const list = task.runtime?.roleRequests;
+  if (!list || !draft.id) return;
+  const existing = list.find(entry => entry.id === draft.id);
+  if (existing) {
+    const attempts = existing.attempts + 1;
+    Object.assign(existing, draft, { state: 'requested' as const, attempts, at: new Date().toISOString() });
+    return;
+  }
+  list.push({
+    ...draft, at: new Date().toISOString(), state: 'requested', attempts: 1, tokens: 0, costCny: null,
+  });
+}
+
+function finishRoleRequest(task: TaskRecord, id: string | undefined, state: RoleRequestAudit['state'],
+  tokens: number, costCny: number | null): void {
+  if (!id) return;
+  const entry = task.runtime?.roleRequests?.find(item => item.id === id);
+  if (entry) Object.assign(entry, { state, tokens, costCny });
+}
+
+export async function completeForSlot(this: AgentRuntime,
+  task: TaskRecord,
+  slotId: AnatomicalSlotId,
+  primary: { model: ModelConfig; provider: ProviderConfig },
+  opts: {
+    itemId: string;
+    operation?: string;
+    sources?: string[];
+    candidateId?: string;
+    roleTitle?: string;
+    resetDelta?: () => void;
+    requireResponse?: boolean;
+    systemPrompt: string;
+    userPrompt?: string;
+    messages?: ChatMessage[];
+    imageDataUrls?: string[];
+    tools?: ReturnType<typeof getToolsForRole>;
+    cwd?: string;
+    signal: AbortSignal;
+    maxOutputTokens?: number;
+    onDelta: (delta: { text?: string; reasoning?: string }) => void;
+  },
+  allowBackup = true,
+): Promise<{
+  res: StreamCompletionResult;
+  usedModel: ModelConfig;
+  usedProvider: ProviderConfig;
+  costCny: number | null;
+}> {
+  const { itemId, resetDelta, requireResponse, operation, sources, candidateId: executionId,
+    roleTitle: requestedRoleTitle, ...request } = opts;
+  const candidateId = operation && /^(blind|history|regression)\//.test(operation)
+    ? operation.split('/')[1] : executionId;
+  const operationName = operation ?? requestedRoleTitle ?? slotId;
+  const auditSources = requestSources(task, operationName, sources);
+  const auditTools = [...new Set((request.tools ?? []).map(tool => tool.name))].slice(0, 64);
+  const slotMeta = ANATOMICAL_SLOTS.find(item => item.id === slotId)!;
+  const roleTitle = requestedRoleTitle ?? (task.mode === 'shangyang'
+    ? slotMeta.shangyangRoleTitle ?? slotMeta.roleTitle : slotMeta.roleTitle);
+  const isolation = isolationOf(operationName);
+  const card = task.stream.find(item => item.id === itemId)!;
+  const run = this.activeRuns.get(task.id)!;
+  const previousText = card.content;
+  const previousReasoning = card.reasoningText;
+  let pair = primary;
+  let costCny: number | null = 0;
+  let latencyMs = 0;
+  let tokens = 0;
+  // Only repeat the outstanding inference. Earlier tool results stay in messages.
+  for (let attempt = 0; ; attempt++) {
+    await run.checkpoint();
+    if (this.requireModelIdentity && task.ledger.some(e => e.identityUnconfirmed && e.runId === task.runtime?.runId))
+      throw new Error('评测模型身份不符，已停止后续调用');
+    opts.signal.throwIfAborted();
+    if (task.runtime?.providerId && pair.provider.id !== task.runtime.providerId)
+      throw new Error('当前模型不符合指定服务商限制，未发送需求');
+    const journal = this.db.runs;
+    const runId = task.runtime?.runId;
+    if (runId) journal.assertSettled(runId);
+    const key = operation && runId ? 'model/' + operation + '/' + pair.model.id : '';
+    const auditId = key;
+    const auditDraft: RoleRequestDraft | undefined = auditId ? {
+      id: auditId, roleKey: slotRoleKey(slotId), slotId, roleTitle, operation: operationName,
+      modelId: pair.model.id, modelName: pair.model.name, sources: auditSources, tools: auditTools,
+      candidateId, isolation,
+    } : undefined;
+    const prior = key && runId ? journal.operation<StreamCompletionResult>(runId, key) : undefined;
+    const modelInput = [
+      pair.model.modelId, pair.provider.baseUrl, task.runtime?.requirementVersion, slotId,
+      request.systemPrompt, request.userPrompt, publicMessages(request.messages),
+      request.tools, request.imageDataUrls?.map(digest),
+    ];
+    let quota: ReturnType<typeof run.budget.reserve> | undefined;
+    let estimate: number | undefined;
+    let res:StreamCompletionResult;
+    let opened=false;
+    let dispatched=false;
+    // Replays need no network capacity. A queued request has neither a
+    // reservation nor an ambiguous journal entry if the user stops it.
+    const pause=run.pauseSignal;
+    let release:(()=>void)|undefined;
+    try {
+      if (prior?.state!=='done') {
+        const signal=AbortSignal.any([opts.signal,run.controller.signal,pause]);
+        try {release=await this.modelQueue.acquire(pair.model,signal);}
+        catch(error) {if (!pause.aborted) throw error;}
+      }
+      opts.signal.throwIfAborted();
+      run.controller.signal.throwIfAborted();
+      if (pause.aborted) {attempt--;continue;}
+      if (runId) journal.assertSettled(runId);
+      if (!prior || prior.state !== 'done') {
+        if (!Number.isFinite(task.budgetCny) || !Number.isFinite(task.spentCny) || task.spentCny < 0 ||
+            task.spentCny >= task.budgetCny) throw new Error('本任务费用预算已耗尽');
+      }
+      if (operation?.startsWith('plan/') && prior?.state!=='done') assertProjectRevision(task);
+      const attemptRequest = { ...request };
+      if (key && prior?.state !== 'done') {
+        estimate = estimatedTokens(JSON.stringify([request.messages ?? [request.systemPrompt, request.userPrompt], request.tools]));
+        const room = contextWindow(pair.model) - estimate;
+        if (room < 256) throw new Error('模型剩余上下文不足，已保留完整需求并停止发送');
+        quota = run.budget.reserve(slotId, pair.model, estimate, Math.min(request.maxOutputTokens ?? 8192, room));
+        attemptRequest.maxOutputTokens = quota.maxOutputTokens;
+      }
+      if (key && runId && operation) {
+        const packet=envelope(task, slotId, operation, modelInput, undefined, null, auditSources, candidateId, auditTools);
+        const started=journal.begin<StreamCompletionResult>(runId,key,modelInput);
+        if (started.replay) {
+          quota?.release(0,0);
+          return { res: started.result, usedModel: pair.model, usedProvider: pair.provider, costCny: 0 };
+        }
+        opened=true;
+        journal.put(runId, 'request/' + key, packet);
+        const previous=task.runtime!.usedMemories.length;
+        recordSources(task,packet.input.sources);
+        if (task.runtime!.usedMemories.length>previous)
+          journal.record(task,'MemoryUsed','已载入本次请求的项目记忆 '+(task.runtime!.usedMemories.length-previous)+' 条',
+            {key:'memory/'+key});
+        if (auditDraft) {
+          beginRoleRequest(task, auditDraft);
+          this.persistAndPushTask(task);
+        }
+      }
+      const time = run.budget.timeLeft();
+      const signal = key && Number.isFinite(time)
+        ? AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, Math.ceil(time)))]) : request.signal;
+      dispatched=true;
+      res = await streamModelCompletion({ ...pair, ...attemptRequest, signal, vault: this.vault });
+    } catch(error) {
+      quota?.release(0,dispatched ? null : 0);
+      if (opened && runId) {
+        finishRoleRequest(task, auditId, dispatched ? 'unknown' : 'failed', tokens, costCny);
+        journal.settle(runId,key,dispatched?'unknown':'failed');
+      }
+      throw error;
+    } finally { release?.(); }
+    if (key) {
+      validateResult(res, request.tools);
+      if (res.incompleteStream && !res.error) {
+        res.error = '对话流缺少结束帧';
+        res.outcomeUnknown = true;
+      }
+      if (this.requireModelIdentity && res.usedRealApi && modelIdentity(pair.model, res.responseModels).unconfirmed) {
+        res.error = '评测响应模型与登记不符或没有标识';
+        res.retryable = false;
+      }
+    }
+    const before = task.ledger.length;
+    const beforeSpent = task.spentCny;
+    const beforeIssues = card.requestIssues?.length ?? 0;
+    const cost = this.recordUsage(task, slotId, pair.model, res, operation, estimate, candidateId);
+    if (!this.requireModelIdentity && res.usedRealApi) {
+      const observed = modelIdentity(pair.model, res.responseModels);
+      if (observed.mismatch) {
+        (card.requestIssues ??= []).push(
+          `${pair.model.name} · 响应模型 ${observed.observed.join(' / ')} 与请求 ${pair.model.modelId} 不符，已标记身份未确认`,
+        );
+      }
+    }
+    quota?.release(res.tokens, cost, res.inputTokens);
+    costCny = cost === null || costCny === null ? null : costCny + cost;
+    latencyMs += res.latencyMs;
+    tokens += res.tokens;
+    if (auditDraft) finishRoleRequest(task, auditId,
+      res.error ? (res.outcomeUnknown ? 'unknown' : 'failed') : 'returned', tokens, costCny);
+    if (!res.usedRealApi && !res.error && (pair !== primary || requireResponse)) {
+      res.error = '模型不可用，请检查服务商连接或本地 CLI。';
+    }
+    if (!res.error && res.usedRealApi && !res.text.trim() && !res.toolCalls.length && (!request.tools || slotId === 'head')) {
+      res.usedRealApi = false;
+      res.error = '仅收到推理过程，未返回有效结论。';
+      res.retryable = true;
+    }
+    if (runId && key) {
+      const unknown = !!res.error && (res.outcomeUnknown || opts.signal.aborted ||
+        /fetch failed|timeout|timed out|socket|ECONNRESET|network|中断|超时|断开|aborted|HTTP 408/i.test(res.error));
+      try {
+        journal.settle(runId, key, unknown ? 'unknown' : res.error ? 'failed' : 'done',
+          res.error ? null : { ...res, reasoning: '', truncatedInReasoning: res.truncatedInReasoning || !!res.reasoning }, task, () => {
+            journal.put(runId, 'response/' + key, envelope(task, slotId, operation!, modelInput, res, cost, auditSources, candidateId, auditTools));
+            if (task.ledger.length > before) this.db.appendAuditEvent(task.id, task.ledger[before]);
+          });
+      } catch (error) {
+        task.ledger.length = before;
+        task.spentCny = beforeSpent;
+        if (card.requestIssues) card.requestIssues.length = beforeIssues;
+        throw error;
+      }
+      if (unknown) {
+        finishRoleRequest(task, auditId, 'unknown', tokens, costCny);
+        throw new Error('网络中断待核对 ' + key);
+      }
+    }
+    await run.checkpoint();
+    if (!res.error) {
+      return { res: { ...res, tokens, latencyMs }, usedModel: pair.model, usedProvider: pair.provider, costCny };
+    }
+
+    // An HTTP response can carry both billable usage and an unusable payload.
+    // Keep the usage above but never hand the failed payload to a tool loop.
+    res.usedRealApi = false;
+    res.text = '';
+    res.toolCalls = [];
+    const waitMs = pair === primary && res.retryable && attempt < 2 ? 400 * 2 ** attempt : 0;
+    const rig = this.db.getRigSlots()[slotId];
+    const pinned = isSlotPinned(task, rig);
+    const alternative = !this.requireModelIdentity && !waitMs && pair === primary && allowBackup && !pinned
+      ? this.getBackupModelAndProvider(slotId, primary.model.id) : null;
+    const backup = task.runtime?.providerId && alternative?.provider.id !== task.runtime.providerId ? null : alternative;
+    const action = waitMs ? `${waitMs}ms 后重试`
+      : backup ? `切换至备用模型 ${backup.model.name}` : '请求失败，已停止重试';
+    const reason = this.vault.redact(res.error).replace(/\s+/g, ' ').slice(0, 220);
+    res.error = reason;
+    (card.requestIssues ??= []).push(`${pair.model.name} · ${reason} · ${action}`);
+    card.content = previousText;
+    card.reasoningText = previousReasoning;
+    resetDelta?.();
+    card.tokens = tokens;
+    card.latencyMs = latencyMs;
+    if (!waitMs && !backup) card.executionSource = 'local-engine';
+    if (backup) {
+      const event = {
+        seq: task.ledger.length + 1, time: nowTimeStr(), actor: '路由故障切换',
+        model: backup.model.name, type: 'config' as const,
+        detail: `${pair.model.name} 调用失败，${action}`, tokens: 0, costCny: 0,
+      };
+      task.ledger.push(event);
+      if (!operation || !task.runtime) this.db.appendAuditEvent(task.id, event);
+      pair = backup;
+      card.modelName = backup.model.name;
+    }
+    this.persistAndPushTask(task);
+    if (!waitMs && !backup) {
+      return { res: { ...res, tokens, latencyMs }, usedModel: pair.model, usedProvider: pair.provider, costCny };
+    }
+    if (waitMs) {
+      await delay(waitMs, undefined, { signal: opts.signal });
+      latencyMs += waitMs;
+    }
+  }
+}

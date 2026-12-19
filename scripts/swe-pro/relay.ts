@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { appendFileSync } from 'node:fs';
+import { verifyWorkerCopy } from '../evaluation/container';
 import { SecretVault } from '../../server/keychain';
 import { loadWorkBuddyModelIds } from '../../server/localWorkBuddy';
 import { isWorkBuddy, workBuddyConfigError } from '../../src/services/workbuddy';
@@ -29,8 +30,7 @@ export function localRig() {
     const allow = loadWorkBuddyModelIds() ?? selected.allowedModelIds;
     if (!allow?.length) throw new Error('需要非空的 WorkBuddy 开发白名单');
     const allModels = read<Config['models']>('models');
-    const models = benchmarkModels(allModels, selected.id, allow)
-      .map(m => ({ ...m, inputPricePer1M: 0, cachedInputPricePer1M: 0, outputPricePer1M: 0 }));
+    const models = benchmarkModels(allModels, selected.id, allow).map(m => ({ ...m }));
     const slots = benchmarkRig(models, process.env.SWE_PRO_HEAD);
     const provider: ProviderConfig = {
       id: selected.id, name: selected.name, protocol: selected.protocol, status: 'connected',
@@ -48,6 +48,13 @@ export function localRig() {
     if (fingerprint && (!/^[a-f0-9]{32}$/.test(fingerprint) || !directKey ||
         !allModels.some(m => m.providerId === 'deepseek' && m.modelId === 'deepseek-flash'))) {
       throw new Error('需要已配置的官方 DeepSeek Flash 及固定响应指纹');
+    }
+    if (fingerprint) {
+      const direct = allModels.find(m => m.providerId === 'deepseek' && m.modelId === 'deepseek-flash')!;
+      const model = models.find(m => m.modelId === 'deepseek-v4.1-flash')!;
+      model.inputPricePer1M = direct.inputPricePer1M;
+      model.cachedInputPricePer1M = direct.cachedInputPricePer1M;
+      model.outputPricePer1M = direct.outputPricePer1M;
     }
     const config = { provider, models, slots };
     const flash = fingerprint ? { url: 'https://api.deepseek.com/v1/chat/completions',
@@ -79,7 +86,7 @@ export function localRig() {
   }
 }
 
-export async function runEngine(container: string, rig: ReturnType<typeof localRig>, instruction: string, out: string) {
+export async function runEngine(container: string, imageId: string, rig: ReturnType<typeof localRig>, instruction: string, out: string) {
   const child = spawn('docker', ['exec', '-i', '-e', 'FRANKENSTEIN_LONG_COMMANDS=1', container, 'bash', '-c',
     'cd /app 2>/dev/null || cd /testbed || exit 2; exec timeout -k 5 3000 /tmp/frank/node /tmp/frank/agent.mjs']);
   const closed = once(child, 'close');
@@ -93,12 +100,25 @@ export async function runEngine(container: string, rig: ReturnType<typeof localR
   child.stdin.write(JSON.stringify({ config: { ...rig.config, instruction } }) + '\n');
   const pending = new Set<Promise<void>>();
   input.on('line', line => {
-    const { id, body, done: summary } = JSON.parse(line);
+    let message;
+    try { message = JSON.parse(line); } catch { abort.abort(); child.stdin.end(); return; }
+    const { id, body, verify, done: summary } = message;
+    if (verify) {
+      const call = verifyWorkerCopy(container, imageId, verify, abort.signal)
+        .catch(() => ({ exitCode: 126, command: '隔离验证', durationMs: 0, lines: ['隔离验证不可用'] }))
+        .then(result => {
+          log({ id, verification: true, exitCode: result.exitCode, ms: result.durationMs });
+          if (!abort.signal.aborted) child.stdin.write(JSON.stringify({ id, result }) + '\n');
+        });
+      pending.add(call);
+      void call.finally(() => pending.delete(call));
+      return;
+    }
     if (summary) { done = summary; return; }
     const start = Date.now();
     console.log(new Date().toISOString(), ++requests, body.model);
     const call = rig.relay(body, AbortSignal.any([abort.signal, AbortSignal.timeout(300_000)]))
-      .catch(() => ({ status: 503, body: 'relay unavailable' }))
+      .catch(() => ({ status: 408, body: 'relay outcome unknown' }))
       .then(reply => {
         const direct = body.model === 'deepseek-v4.1-flash' ? rig.flash : undefined;
         log({ id, model: body.model, status: reply.status, ms: Date.now() - start,

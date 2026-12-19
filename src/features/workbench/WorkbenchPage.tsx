@@ -164,8 +164,8 @@ export function WorkbenchPage() {
             <dl>
               {ANATOMICAL_SLOTS.map((slot) => {
                 const assignment = rigSlots[slot.id];
-                const modelId = slot.id === 'head' && activeTask?.coordinatorModelId
-                  ? activeTask.coordinatorModelId : assignment.modelId;
+                const modelId = activeTask?.runtime?.assignments[slot.id] ??
+                  (slot.id === 'head' && activeTask?.coordinatorModelId ? activeTask.coordinatorModelId : assignment.modelId);
                 const model = models.find((item) => item.id === modelId);
                 const role = (activeTask?.mode ?? mode) === 'shangyang' ? slot.shangyangRoleTitle : slot.roleTitle;
                 return (

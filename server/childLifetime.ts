@@ -33,6 +33,11 @@ export function bindChildLifetime(child: ChildProcess, signal: AbortSignal | und
   child.once('close', () => {
     clearTimeout(timer);
     clearTimeout(escalation);
+    // A shell can exit while a grandchild ignores SIGTERM and has already
+    // closed stdout. Finish the entire owned group before reporting exit.
+    if (separateProcessGroup && child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group has exited */ }
+    }
     signal?.removeEventListener('abort', terminate);
   });
   if (signal?.aborted) terminate();

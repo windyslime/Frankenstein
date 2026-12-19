@@ -1,4 +1,5 @@
-import type { TaskRecord } from '../src/types/domain';
+import { Budget } from './budget';
+import type { PolicyRuleItem, TaskRecord } from '../src/types/domain';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -13,12 +14,35 @@ export class TaskRun {
   private readonly finished = deferred<boolean>();
   private pause?: { acknowledged: ReturnType<typeof deferred<boolean>>; resume: ReturnType<typeof deferred<void>> };
   waitingForPermission = false;
+  rules?: PolicyRuleItem[];
+  readonly budget: Budget;
 
-  constructor(readonly task: TaskRecord, private readonly publish: (task: TaskRecord) => void) {}
+  private timer?: ReturnType<typeof setTimeout>;
+  private expired = false;
+  get timedOut() { return this.expired; }
+  private dispatchWindow = new AbortController();
+  get pauseSignal() { return this.dispatchWindow.signal; }
+
+  constructor(readonly task: TaskRecord, private readonly publish: (task: TaskRecord) => void) {
+    this.budget = new Budget(task);
+    const ttl = task.preferences?.timeoutMs;
+    if (ttl) {
+      this.timer = setTimeout(() => this.expire(), ttl);
+      this.timer.unref?.();
+    }
+  }
+
+  private expire() {
+    if (this.controller.signal.aborted) return;
+    this.expired = true;
+    this.controller.abort(new Error('本次运行时间预算已耗尽'));
+    this.pause?.resume.resolve();
+  }
 
   requestPause(): Promise<boolean> {
     if (this.controller.signal.aborted) return Promise.resolve(false);
     this.pause ??= { acknowledged: deferred<boolean>(), resume: deferred<void>() };
+    this.dispatchWindow.abort();
     if (this.waitingForPermission) this.acknowledgePause();
     return this.pause.acknowledged.promise;
   }
@@ -31,16 +55,19 @@ export class TaskRun {
   }
 
   async checkpoint() {
+    if (this.budget.timeLeft() <= 0) this.expire();
     this.controller.signal.throwIfAborted();
     while (this.pause) {
       this.acknowledgePause();
       await this.pause.resume.promise;
+      if (this.budget.timeLeft() <= 0) this.expire();
       this.controller.signal.throwIfAborted();
     }
   }
 
   resume(): boolean {
     if (!this.pause || !this.task.paused || this.controller.signal.aborted) return false;
+    this.dispatchWindow = new AbortController();
     this.task.paused = false;
     this.publish(this.task);
     this.pause.resume.resolve();
@@ -55,6 +82,7 @@ export class TaskRun {
   }
 
   finish() {
+    if (this.timer) clearTimeout(this.timer);
     this.pause?.acknowledged.resolve(false);
     this.finished.resolve(this.controller.signal.aborted && this.task.state === '已停止');
   }

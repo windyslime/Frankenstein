@@ -1,9 +1,10 @@
-// pnpm exec tsx scripts/verify-workbuddy.ts [--live]
+// pnpm exec tsx scripts/verify-workbuddy.ts [--live [--workflow]]
 // Read the current daemon's provider metadata only. All writes go to a disposable instance.
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { createHistoricalReplayServer } from './replay/server';
 import { createFrankensteinServer } from '../server/index';
 import { createEmptyRig } from '../src/data/anatomicalSlots';
 import { isWorkBuddy, modelAllowed, workBuddyConfigError } from '../src/services/workbuddy';
@@ -39,7 +40,9 @@ async function check() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workbuddy-check-'));
   const workspace = path.join(dir, 'workspace');
   fs.mkdirSync(workspace);
-  const app = createFrankensteinServer({
+  const factory = process.argv.includes('--live') && !process.argv.includes('--workflow')
+    ? createHistoricalReplayServer : createFrankensteinServer;
+  const app = factory({
     dataDir: path.join(dir, 'db'), defaultWorkspace: workspace, workBuddyModelIds: provider.allowedModelIds,
   });
   const { db, orchestrator, server } = app;
@@ -74,6 +77,7 @@ async function check() {
     }
     console.log(sync.detail);
     if (!process.argv.includes('--live')) return;
+    const workflow = process.argv.includes('--workflow');
 
     function select(id: string): ModelConfig {
       const model = models.find(m => m.modelId === id);
@@ -90,6 +94,10 @@ async function check() {
       slot.locked = true;
       slot.modelId = slot.slotId === 'right_arm' ? executor.id : slot.slotId === 'torso' ? reviewer.id : head.id;
     }
+    if (workflow) {
+      if (reviewer.modelId === executor.modelId) throw new Error('盲审需使用不同于执行者的模型。');
+      slots.throat.modelId = executor.id;
+    }
     db.saveRigSlots(slots);
     db.saveSettings({ activePermissionTier: 'review' });
     const handled = new Set<string>();
@@ -99,7 +107,8 @@ async function check() {
       const permission = item?.permission;
       if (!item || permission?.decision !== 'pending' || handled.has(item.id)) return;
       handled.add(item.id);
-      const decision = permission.commandOrResource === command ? 'approved' : 'rejected';
+      const allowed = workflow ? 'write_file answer.txt' : command;
+      const decision = permission.commandOrResource === allowed ? 'approved' : 'rejected';
       // The resolver is registered immediately after the event is sent.
       queueMicrotask(() => orchestrator.resolvePendingPermission(taskId, item.id, decision, 'once'));
     });
@@ -112,6 +121,36 @@ async function check() {
       stream: [], roleProfiles: [], diffFiles: [], ledger: [],
       terminalOutput: { command: '', exitCode: 0, durationMs: 0, lines: [] },
     };
+    if (workflow) {
+      await post('/tasks', { task });
+      const message = async (body: object): Promise<TaskRecord> =>
+        (await post('/tasks/' + taskId + '/messages', { ...body, wait: true })).task;
+      db.knowledge.edit(workspace, { action: 'save', text: '本项目长期偏好中文沟通' }, app.vault);
+      const draft = await message({ content: `只新建 answer.txt，内容为单行 ${marker}，可有末尾换行，不运行任何命令。` });
+      const interview = draft.stream.find(i => i.id === draft.alignment?.itemId);
+      if (draft.state !== '问清需求' || !interview?.interview?.options.some(o => o.id === 'confirm') ||
+          fs.readdirSync(workspace).length || handled.size || draft.delivery) {
+        throw new Error('需求核对未完成，或确认前已开始执行。');
+      }
+      const done = await message({ decision: { itemId: interview.id, optionId: 'confirm' } });
+      const report = done.delivery?.candidates.find(c => c.id === done.delivery?.selected);
+      const calls = done.stream.filter(i => i.kind === 'agent' && i.roleTitle !== '统一验证');
+      for (const item of calls) console.log(item.roleTitle, item.modelName, item.executionSource, item.tokens);
+      const stages = ['提取需求', '独立核对', '主控', '主执行', '全新盲审'];
+      const memory = db.deliveryMemory(workspace);
+      if (done.running || done.state !== '已完成' || !done.alignment?.confirmed ||
+          stages.some(role => !calls.some(i => i.roleTitle === role)) ||
+          calls.some(i => i.executionSource !== 'cloud-api' || !i.tokens) ||
+          !report?.passed || report.evidence.some(e => e.kind === 'command') ||
+          !report.checks.length || report.checks.some(c => !c.met || !c.evidence?.length) ||
+          ['user', 'project', 'model', 'experience'].some(key => !memory[key]?.length) ||
+          fs.readdirSync(workspace).join() !== 'answer.txt' ||
+          ![marker, marker + '\n', marker + '\r\n'].includes(fs.readFileSync(path.join(workspace, 'answer.txt'), 'utf8'))) {
+        throw new Error(`确认流程未通过（${done.state}）${done.stream.at(-1)?.verdict?.recommendation ?? ''}`);
+      }
+      console.log('确认流程通过', done.delivery?.mode, report.checks.length, '项，四类记忆已写入');
+      return;
+    }
     // This non-interactive connectivity probe exercises exactly three model
     // calls. Use the same direct task entry as other headless diagnostics.
     db.saveTask(task);

@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { syncModelsFromProviderEndpoint } from '../../server/adapters';
-import { createFrankensteinServer } from '../../server/index';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import { createEmptyRig } from '../data/anatomicalSlots';
 import { INITIAL_TASKS } from './initialTasks';
 
 it('persists unpriced, free and sub-cent calls separately across resyncs and price edits', async () => {
   vi.stubEnv('FRANKENSTEIN_DISABLE_KEYCHAIN', '1');
   const dir = mkdtempSync(join(tmpdir(), 'frankenstein-cost-'));
-  const app = createFrankensteinServer({ dataDir: dir, defaultWorkspace: dir });
+  const app = createHistoricalReplayServer({ dataDir: dir, defaultWorkspace: dir });
   try {
     const provider = {
       ...app.db.getProviders()[0], id: 'example', protocol: 'openai-compatible' as const,

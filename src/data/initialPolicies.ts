@@ -99,3 +99,7 @@ export const INITIAL_POLICY_RULES: PolicyRuleItem[] = [
     patterns: ['browser:*', 'desktop:Numbers.app', 'desktop:Finder'],
   },
 ];
+
+export function isPermissionTier(value: unknown): value is PermissionTierId {
+  return PERMISSION_TIERS.some(tier => tier.id === value);
+}

@@ -4,7 +4,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   FileDiff,
   GitBranch,
@@ -38,6 +37,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   const models = useAppStore((s) => s.models);
   const answerInterview = useAppStore((s) => s.answerInterview);
   const selectPlanCandidate = useAppStore((s) => s.selectPlanCandidate);
+  const decisions = useAppStore(s => s.permissionRequests);
+  const sending = useAppStore(s=>!!s.changingRun[task.id] || !!s.sends[task.id]?.pending);
   const resolvePermissionRequest = useAppStore((s) => s.resolvePermissionRequest);
   const mergeVerdictPatch = useAppStore((s) => s.mergeVerdictPatch);
 
@@ -45,11 +46,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   const [expandedSummaryIds, setExpandedSummaryIds] = useState<
     Record<string, boolean>
   >({});
-  const [expandedReasoningIds, setExpandedReasoningIds] = useState<
-    Record<string, boolean>
-  >({});
   const [permScopes, setPermScopes] = useState<
-    Record<string, 'once' | 'task' | 'whitelist'>
+    Record<string, 'once' | 'task'>
   >({});
   const [customInterview, setCustomInterview] = useState<Record<string, string>>({});
   const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
@@ -73,6 +71,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   }, [task.id, task.stream, filter]);
 
   const visibleItems = task.stream.filter((item) => {
+    if (item.permission?.decision === 'pending' || (item.id === task.alignment?.itemId &&
+        !task.alignment.confirmed && task.state === '问清需求')) return true;
     if (filter === 'all' || item.kind === 'task_summary' || item.kind === 'compression') return true;
     if (filter === 'dialogue') {
       return (
@@ -93,10 +93,6 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
   const toggleSummary = (id: string) => {
     setExpandedSummaryIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
-  const toggleReasoning = (id: string) => {
-    setExpandedReasoningIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
   const findModelByName = (modelName?: string) => {
@@ -354,7 +350,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'interview' && item.interview) {
               const iv = item.interview;
-              const stale = item.id.startsWith('align-') && (task.alignment?.itemId !== item.id ||
+              const stale = item.seq < (task.projectStartSeq ?? 0) || item.id.startsWith('align-') && (task.alignment?.itemId !== item.id ||
                 task.alignment.confirmed || task.alignment.workspace !== task.workspacePath || task.state !== '问清需求');
               return (
                 <div
@@ -371,7 +367,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           key={opt.id}
                           type="button"
                           onClick={() => answerInterview(task.id, item.id, opt.id)}
-                          disabled={stale || task.running}
+                          disabled={stale || task.running || sending}
                           className="interview-option disabled:opacity-50"
                           aria-pressed={selected}
                         >
@@ -398,6 +394,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                       />
                       <button
                         type="button"
+                        disabled={sending || task.running}
                         onClick={() =>
                           answerInterview(
                             task.id,
@@ -438,6 +435,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                         </div>
                         <button
                           type="button"
+                          disabled={sending || task.running || item.seq < (task.projectStartSeq ?? 0)}
                           onClick={() => selectPlanCandidate(task.id, item.id, plan.id)}
                           className="chrome-button plan-action"
                           aria-pressed={Boolean(plan.selected)}
@@ -503,7 +501,13 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'permission' && item.permission) {
               const pm = item.permission;
-              const currentScope = permScopes[item.id] ?? pm.scope;
+              const key = task.id + '/' + item.id;
+              const request = decisions[key];
+              // Whitelist prompts used to write a global policy rule, which
+              // crossed project boundaries. They are now run-scoped approvals
+              // only, so the UI no longer offers a persistent option.
+              const currentScope: 'once' | 'task' =
+                permScopes[key] ?? (pm.scope === 'task' ? 'task' : 'once');
               return (
                 <div
                   key={item.id}
@@ -558,6 +562,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
                   {pm.decision === 'pending' && (
                     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                      {request?.pending && <span role="status">正在核对权限决定…</span>}
+                      {request?.error && <span role="alert" className="text-[var(--tone-danger-text)]">{request.error}</span>}
                       <div
                         className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-0.5"
                         role="group"
@@ -566,15 +572,15 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                         {(
                           [
                             ['once', '仅这一次'],
-                            ['task', '当前任务内'],
-                            ['whitelist', '加入白名单'],
-                          ] as ['once' | 'task' | 'whitelist', string][]
+                            ['task', '本次运行内'],
+                          ] as ['once' | 'task', string][]
                         ).map(([sc, lbl]) => (
                           <button
-                            key={sc}
+                            key={sc} disabled={request?.pending}
                             type="button"
+                            title={sc === 'task' ? '仅在本次运行内生效，不写入跨项目白名单' : undefined}
                             onClick={() =>
-                              setPermScopes((prev) => ({ ...prev, [item.id]: sc }))
+                              setPermScopes((prev) => ({ ...prev, [key]: sc }))
                             }
                             className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
                               currentScope === sc
@@ -589,7 +595,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
                       <div className="flex items-center gap-2">
                         <button
-                          type="button"
+                          type="button" disabled={request?.pending}
                           onClick={() =>
                             resolvePermissionRequest(
                               task.id,
@@ -603,7 +609,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           拒绝
                         </button>
                         <button
-                          type="button"
+                          type="button" disabled={request?.pending}
                           onClick={() =>
                             resolvePermissionRequest(
                               task.id,
@@ -686,9 +692,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
             }
 
             // Standard or Live Streaming Agent Message
-            const hasReasoning = Boolean(item.reasoningText?.trim());
-            const reasoningOpen =
-              expandedReasoningIds[item.id] ?? Boolean(item.streaming && !item.content);
+
 
             return (
               <div
@@ -761,27 +765,6 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                     {issue}
                   </p>
                 ))}
-
-                {/* Collapsible Monochrome Thinking Trace */}
-                {hasReasoning && (
-                  <div className="mb-2.5">
-                    <button
-                      type="button"
-                      onClick={() => toggleReasoning(item.id)}
-                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-secondary)]"
-                    >
-                      {reasoningOpen ? (
-                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3" aria-hidden="true" />
-                      )}
-                      <span>思考过程</span>
-                    </button>
-                    {reasoningOpen && (
-                      <MarkdownContent content={item.reasoningText} className="mt-1.5 border-l-2 border-[var(--border-strong)] pl-3 text-[11.5px] text-[var(--text-muted)]" />
-                    )}
-                  </div>
-                )}
 
                 <MarkdownContent content={item.content} className="text-[14px] text-[var(--text-primary)]" />
                 {item.streaming && !task.paused && <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-[var(--text-primary)] align-middle" />}

@@ -18,7 +18,7 @@ if (!specPath || !fs.existsSync(specPath)) {
 }
 
 const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
-const workspaceRoot = path.resolve(spec.workspacePath);
+const workspaceRoot = fs.realpathSync(spec.workspacePath);
 const entryPath = (spec.entryPath || 'index.html').replace(/^\/+/, '');
 const viewportWidth = Math.max(320, Math.min(3840, Number(spec.viewportWidth) || 1280));
 const viewportHeight = Math.max(240, Math.min(2160, Number(spec.viewportHeight) || 720));
@@ -56,7 +56,8 @@ const server = http.createServer((req, res) => {
     const rawUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const decoded = decodeURIComponent(rawUrl.pathname).replace(/^\/+/, '') || 'index.html';
     const full = path.resolve(workspaceRoot, decoded);
-    if (!full.startsWith(workspaceRoot)) {
+    if ((full !== workspaceRoot && !full.startsWith(workspaceRoot + path.sep)) ||
+        decoded.split('/').some(p => /^(\.git|\.env(?:\..*)?|secrets\.json|\.ssh|\.frankenstein)$/i.test(p))) {
       res.writeHead(403);
       res.end('forbidden');
       return;
@@ -69,6 +70,11 @@ const server = http.createServer((req, res) => {
       notFoundPaths.push(`/${decoded}`);
       res.writeHead(404);
       res.end('not found');
+      return;
+    }
+    if (!fs.realpathSync(target).startsWith(workspaceRoot + path.sep)) {
+      res.writeHead(403);
+      res.end('forbidden');
       return;
     }
     const ext = path.extname(target).toLowerCase();
@@ -92,8 +98,10 @@ function sampleBitmapDiversity(nativeImage) {
     return { width: size.width, height: size.height, uniqueColorsSampled: 0, nonBlank: false };
   }
   const colors = new Set();
-  const cols = 20;
-  const rows = 20;
+  // Capture sparse controls in the header too. A coarse grid can sample
+  // only the background on wide viewports with a single line of text.
+  const cols = Math.min(size.width, 128);
+  const rows = Math.min(size.height, 128);
   for (let r = 0; r < rows; r += 1) {
     const y = Math.min(size.height - 1, Math.floor(((r + 0.5) / rows) * size.height));
     for (let c = 0; c < cols; c += 1) {
@@ -145,10 +153,23 @@ app.whenReady().then(async () => {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
+        partition: 'probe-' + process.pid,
         backgroundThrottling: false,
       },
     });
 
+    const allowed = 'http://127.0.0.1:' + port;
+    const session = win.webContents.session;
+    session.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
+    session.setPermissionCheckHandler(() => false);
+    session.on('will-download', event => event.preventDefault());
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', event => event.preventDefault());
+    session.webRequest.onBeforeRequest((details, reply) => {
+      const target = new URL(details.url);
+      reply({ cancel: target.origin !== allowed && !['data:', 'blob:', 'about:'].includes(target.protocol) });
+    });
     win.webContents.on('console-message', (...args) => {
       let level = 0;
       let message = '';
@@ -202,10 +223,10 @@ app.whenReady().then(async () => {
 
     if (spec.evalScript && typeof spec.evalScript === 'string') {
       try {
-        const evalPromise = win.webContents.executeJavaScript(
-          `(async () => { ${spec.evalScript} })()`,
-          true,
-        );
+        const code = '(async () => { '+spec.evalScript+' })()';
+        const evalPromise = spec.isolatedWorld
+          ? win.webContents.executeJavaScriptInIsolatedWorld(990, [{ code }], true)
+          : win.webContents.executeJavaScript(code, true);
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('evalScript timed out after 20s')), 20000),
         );

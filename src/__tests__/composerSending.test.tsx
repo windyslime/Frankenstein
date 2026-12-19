@@ -79,7 +79,8 @@ function delayMessages() {
   const messages: { url: string; body: Record<string, unknown>; reply: (value: Response) => void }[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
-    if (url === '/api/state/sync') return Response.json({ ok: true });
+    if (url === '/api/state/sync') return Response.json({ ok: true, configuration:'a'.repeat(64) });
+    expect(new Headers(init.headers).get('x-frankenstein-configuration')).toBe('a'.repeat(64));
     return new Promise<Response>(reply => messages.push({ url, body, reply }));
   });
   return messages;
@@ -144,7 +145,7 @@ it('sends a plan choice with the selected coordinator without saving task snapsh
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     writes.push(body);
-    return url.endsWith('messages') ? accepted() : Response.json({ ok: true });
+    return url.endsWith('messages') ? accepted() : Response.json({ ok: true, configuration:'d'.repeat(64) });
   });
   const plan = INITIAL_TASKS[0].stream.find(i => i.plans)!;
   useAppStore.setState({ tasks: [{ ...task, coordinatorModelId: next.id, stream: [plan] }] });
@@ -175,9 +176,9 @@ it('never silently falls back if a selected model disappears', () => {
 it('preserves a draft on sync errors, missing acknowledgements and network failures', async () => {
   const fetcher = vi.fn()
     .mockResolvedValueOnce(Response.json({ error: '同步被拒绝' }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ok: true, configuration:'b'.repeat(64) }))
     .mockResolvedValueOnce(Response.json({ ok: true }))
-    .mockResolvedValueOnce(Response.json({ ok: true }))
-    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ ok: true, configuration:'c'.repeat(64) }))
     .mockRejectedValueOnce(new Error('offline'));
   vi.stubGlobal('fetch', fetcher);
   render(<WorkbenchPage />);
@@ -201,4 +202,51 @@ it('keeps a newer studio selection while the previous send is awaiting confirmat
   await act(async () => messages[0].reply(accepted()));
   expect(screen.getByLabelText('切换主控模型')).toHaveValue(next.id);
   expect(screen.getByText('下轮生效')).toBeVisible();
+});
+
+it('leaves send shortcuts to the IME during composition', () => {
+  delayMessages();
+  render(<WorkbenchPage />);
+  edit('拼音');
+  expect(fireEvent.keyDown(input(), { key: 'Enter', ctrlKey: true, isComposing: true })).toBe(true);
+  expect(fireEvent.keyDown(input(), { key: 'Enter', metaKey: true, keyCode: 229 })).toBe(true);
+  expect(input()).toHaveValue('拼音');
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+});
+
+it('isolates unfinished drafts by workspace through same-session updates and acknowledgements',async()=>{
+  const store=useAppStore.getState();
+  const a={...task,workspacePath:'/repo/A'};
+  const b={...task,workspacePath:'/repo/B'};
+  useAppStore.setState({tasks:[a]});
+  const messages=delayMessages();
+  render(<WorkbenchPage/>);
+  edit('only for A');
+  act(()=>store.acceptServerTask(b));
+  expect(input()).toHaveValue('');
+  await store.sendUserMessage('a');
+  expect(messages).toHaveLength(0);
+  edit('only for B');
+  act(()=>store.acceptServerTask(a));
+  expect(input()).toHaveValue('only for A');
+  let sent!:Promise<void>;
+  await act(async()=>{sent=store.sendUserMessage('a');});
+  expect(messages[0].body.content).toBe('only for A');
+  act(()=>store.acceptServerTask(b));
+  await act(async()=>{messages[0].reply(accepted());await sent;});
+  expect(input()).toHaveValue('only for B');
+  act(()=>store.acceptServerTask(a));
+  expect(input()).toHaveValue('');
+});
+
+it('keeps the draft and does not submit without a receipt for the current rules',async()=>{
+  const fetcher=vi.fn().mockResolvedValue(Response.json({ok:true}));
+  vi.stubGlobal('fetch',fetcher);
+  render(<WorkbenchPage/>);
+  edit('尚未核对权限');
+  open(/^发送$/);
+  await act(async()=>{});
+  expect(fetcher.mock.calls.every(([url])=>url==='/api/state/sync')).toBe(true);
+  expect(input()).toHaveValue('尚未核对权限');
+  expect(screen.getByRole('alert')).toHaveTextContent('未确认权限与角色版本');
 });

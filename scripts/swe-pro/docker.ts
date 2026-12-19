@@ -18,7 +18,7 @@ export function verdict(exit: number | null, output: string, reward: string) {
 export async function inContainer<T>(imageId: string, phase: 'agent' | 'verifier',
   action: (id: string) => Promise<T>) {
   const id = docker('run', '-d', '--platform', 'linux/amd64', '--pull=never',
-    '--network', phase === 'agent' ? 'none' : 'bridge', '--memory=4g', '--cpus=1',
+    '--network', 'none', '--label', 'frankenstein.phase=' + phase, '--memory=4g', '--cpus=1',
     '--pids-limit=512', '--security-opt=no-new-privileges', '--init', '--rm',
     '--entrypoint=/bin/bash', imageId, '-c', 'exec sleep 3600').trim();
   try {

@@ -3,14 +3,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const KEYCHAIN_ACCOUNT = 'frankenstein-desktop';
+const SAFE_SECRET_KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const FORBIDDEN_SECRET_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_ENV_SECRET_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'ZHIPU_API_KEY',
+  'DASHSCOPE_API_KEY',
+  'MINIMAX_API_KEY',
+  'GEMINI_API_KEY',
+  'MOONSHOT_API_KEY',
+  'GROK_API_KEY',
+  'QWEN_API_KEY',
+  'DOUBAO_API_KEY',
+  'CODEX_SESSION',
+]);
+
+const FORBIDDEN_ENV_PREFIX_RE = /^(?:PATH|HOME|USER|LOGNAME|SHELL|TERM|PWD|TMPDIR|LANG|LC_|NODE_|NPM_|PNPM_|YARN_|LD_|DYLD_|AWS_|GCP_|GOOGLE_|AZURE_|GITHUB_|GH_|GITLAB_|SSH_|GPG_|DOCKER_|KUBE|DB_|DATABASE_|REDIS_|MONGO_|PG|MYSQL_|STRIPE_|TWILIO_|SENDGRID_)/i;
+
+function isAllowedEnvSecretKey(apiKeyRef: string, keyName: string): boolean {
+  if (ALLOWED_ENV_SECRET_KEYS.has(keyName)) return true;
+  if (/^FRANKENSTEIN_[A-Z0-9_]+_(?:API_KEY|KEY|TOKEN|SESSION)$/.test(keyName)) return true;
+  if (/^(?:LOCAL_ENV|ENV):\/\//i.test(apiKeyRef)) {
+    return /^[A-Z][A-Z0-9_]{2,127}$/.test(keyName) && !FORBIDDEN_ENV_PREFIX_RE.test(keyName);
+  }
+  return false;
+}
 
 export function normalizeSecretKey(apiKeyRef: string): string {
-  const cleaned = apiKeyRef
+  const cleaned = String(apiKeyRef ?? '')
     .replace(/^KEYCHAIN:\/\//i, '')
     .replace(/^LOCAL_ENV:\/\//i, '')
     .replace(/^ENV:\/\//i, '')
     .trim();
-  return cleaned || 'CUSTOM_API_KEY';
+  const key = cleaned || 'CUSTOM_API_KEY';
+  if (FORBIDDEN_SECRET_KEYS.has(key) || !SAFE_SECRET_KEY_RE.test(key)) {
+    throw new Error('无效的密钥引用名');
+  }
+  return key;
 }
 
 export class SecretVault {
@@ -26,17 +57,31 @@ export class SecretVault {
     try {
       if (!fs.existsSync(this.fallbackFile)) return {};
       const raw = fs.readFileSync(this.fallbackFile, 'utf8');
-      return JSON.parse(raw) as Record<string, string>;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const map: Record<string, string> = Object.create(null) as Record<string, string>;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!FORBIDDEN_SECRET_KEYS.has(k) && SAFE_SECRET_KEY_RE.test(k) && typeof v === 'string') {
+          map[k] = v;
+        }
+      }
+      return map;
     } catch {
-      return {};
+      return Object.create(null) as Record<string, string>;
     }
   }
 
   private writeFallbackMap(map: Record<string, string>): void {
-    fs.writeFileSync(this.fallbackFile, JSON.stringify(map, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    const temp = `${this.fallbackFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(temp, 0o600); } catch { /* ignore on unsupported FS */ }
+      fs.renameSync(temp, this.fallbackFile);
+      try { fs.chmodSync(this.fallbackFile, 0o600); } catch { /* ignore on unsupported FS */ }
+    } catch (error) {
+      try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch { /* best effort */ }
+      throw error;
+    }
   }
 
   setSecret(apiKeyRef: string, secret: string): { storedInKeychain: boolean } {
@@ -72,16 +117,25 @@ export class SecretVault {
       }
     }
 
-    // Always keep protected 0600 fallback in dataDir for headless / non-macOS continuity
+    // Store in protected 0600 fallback file only when Keychain is disabled or fails.
     const map = this.readFallbackMap();
-    map[keyName] = trimmed;
-    this.writeFallbackMap(map);
+    if (storedInKeychain) {
+      if (Object.prototype.hasOwnProperty.call(map, keyName)) {
+        delete map[keyName];
+        this.writeFallbackMap(map);
+      }
+    } else {
+      map[keyName] = trimmed;
+      this.writeFallbackMap(map);
+    }
 
     return { storedInKeychain };
   }
 
   deleteSecret(apiKeyRef: string): void {
     const keyName = normalizeSecretKey(apiKeyRef);
+    const existing = this.getSecret(apiKeyRef);
+    if (existing) this.knownSecrets.delete(existing);
     if (process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
       try {
         execFileSync(
@@ -100,16 +154,22 @@ export class SecretVault {
       }
     }
     const map = this.readFallbackMap();
-    delete map[keyName];
-    this.writeFallbackMap(map);
+    if (Object.prototype.hasOwnProperty.call(map, keyName)) {
+      const fallbackVal = map[keyName]?.trim();
+      if (fallbackVal) this.knownSecrets.delete(fallbackVal);
+      delete map[keyName];
+      this.writeFallbackMap(map);
+    }
   }
 
   getSecret(apiKeyRef: string): string | null {
     const keyName = normalizeSecretKey(apiKeyRef);
-    const envVal = process.env[keyName]?.trim();
-    if (envVal) {
-      this.knownSecrets.add(envVal);
-      return envVal;
+    if (isAllowedEnvSecretKey(apiKeyRef, keyName)) {
+      const envVal = process.env[keyName]?.trim();
+      if (envVal) {
+        this.knownSecrets.add(envVal);
+        return envVal;
+      }
     }
 
     if (process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {

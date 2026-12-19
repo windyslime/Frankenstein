@@ -130,3 +130,18 @@ it('keeps a newer restore when an earlier archive response arrives late', async 
   await request;
   expect(useAppStore.getState().tasks.find(t => t.id === first.id)?.archived).toBe(false);
 });
+
+it('keeps the rename draft when Escape dismisses IME candidates', () => {
+  useAppStore.setState({ backendConnected: true });
+  render(<WorkbenchPage />);
+  fireEvent.click(history().getAllByRole('button', { name: '管理会话' })[0]);
+  fireEvent.click(history().getByText('改名'));
+  const input = history().getByLabelText('修改会话标题');
+  fireEvent.change(input, { target: { value: '草稿' } });
+  expect(fireEvent.keyDown(input, { key: 'Escape', isComposing: true })).toBe(true);
+  expect(input).toBeInTheDocument();
+  fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+  expect(history().getByLabelText('修改会话标题')).toHaveValue('草稿');
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(history().queryByLabelText('修改会话标题')).toBeNull();
+});

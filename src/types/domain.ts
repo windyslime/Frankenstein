@@ -1,3 +1,5 @@
+import type { EvidenceBinding, ExecutionPreferences, Intent, RunBoard } from './runtime';
+
 export type WorkMode = 'frankenstein' | 'shangyang';
 export type TaskControlAction = 'pause' | 'resume' | 'abort';
 
@@ -111,6 +113,7 @@ export interface ModelPrices {
 }
 
 export interface ModelConfig extends ModelPrices {
+  version?: string;
   id: string;
   providerId: string;
   providerName: string;
@@ -257,30 +260,59 @@ export interface PatchCardPayload {
 
 export type DeliveryMode = 'fast' | 'standard' | 'cooperate' | 'compete';
 
-export interface Evidence {
+export interface Evidence extends Partial<EvidenceBinding> {
+  digest?: string;
+  truncated?: boolean;
+  jsonAttempted?: boolean;
   id: string;
-  kind: 'diff' | 'command' | 'browser' | 'document';
+  kind: 'diff' | 'command' | 'browser' | 'document' | 'workflow' | 'history' | 'assertion';
+  recipe?: string;
+  validator?: 'api' | 'performance' | 'data' | 'spatial' | 'interaction' | 'desktop' | 'viewport';
+  criterion?: string;
   label: string;
   log: string;
   ok: boolean;
   screenshot?: string;
   replay?: boolean;
+  historyOf?: { revision: string; candidate: string; failedCommands: string[] };
   blocked?: boolean;
   exitCode?: number;
   durationMs?: number;
 }
 
-export interface AcceptanceCheck {
+export interface AcceptanceCheck extends Partial<EvidenceBinding> {
   id: string;
   text: string;
   met: boolean;
-  status?: 'passed' | 'failed' | 'unverified';
-  requires?: 'command' | 'browser' | 'replay' | 'document' | 'diff';
+  status?: 'passed' | 'failed' | 'unverified' | 'blocked' | 'notApplicable';
+  requires?: Evidence['kind'] | 'replay';
   evidence?: string[];
   reason?: string;
 }
 
 export interface CandidateReport {
+  lane?: 'main' | 'secondary' | 'fusion';
+  reviewTokens?: number;
+  reviewCostCny?: number | null;
+  eliminatedBy?: string;
+  requirementVersion?: number;
+  workspaceRevision?: string;
+  verifiedAt?: string;
+  costCny?: number | null;
+  durationMs?: number;
+  tokens?: number;
+  authors?: string[];
+  authorIds?: string[];
+  files?: DiffFileEvidence[];
+  kind?: 'original' | 'repair' | 'fusion' | 'integrated';
+  parents?: string[];
+  confidence?: number;
+  reviewer?: string;
+  reviewAccepted?: boolean;
+  visualReview?: boolean;
+  reviewDurationMs?: number;
+  deferred?: boolean;
+  quality?: Partial<Record<'correctness' | 'stability' | 'performance' | 'maintenance' | 'usability', number>>;
   id: string;
   wave: number;
   passed: boolean;
@@ -290,10 +322,21 @@ export interface CandidateReport {
   score: number;
 }
 
+export interface CompetitionRound {
+  wave: number;
+  kind: 'restart' | 'challenger';
+  models: Partial<Record<'main'|'secondary', string>>;
+  incumbent?: string;
+  reason: string;
+}
+
 export interface Delivery {
+  rounds?: CompetitionRound[];
   mode: DeliveryMode;
   tier: PermissionTierId;
   maxWaves: number;
+  strategy?: import('./runtime').CompetitionStrategy;
+  fusion?: boolean;
   candidates: CandidateReport[];
   selected?: string;
   stop?: string;
@@ -421,6 +464,21 @@ export interface DiffFileEvidence {
 }
 
 export interface LedgerEvent {
+  candidateId?: string;
+  slotId?: AnatomicalSlotId;
+  latencyMs?: number;
+  responseModels?: string[];
+  outcomeUnknown?: boolean;
+  identityUnconfirmed?: boolean;
+  providerId?: string;
+  estimatedInput?: number;
+  estimatedOutput?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  modelId?: string;
+  runId?: string;
+  operation?: string;
+  modelVersion?: string;
   seq: number;
   time: string;
   actor: string;
@@ -470,7 +528,12 @@ export interface TaskRecord {
   spentCny: number;
   budgetCny: number;
   workflowVersion?: 2;
-  alignment?: { request: string; itemId: string; confirmed: boolean; workspace: string };
+  alignment?: { request: string; itemId: string; confirmed: boolean; workspace: string;
+    intent?: Intent; version?: number; digest?: string; workspaceRevision?: string };
+  runtime?: RunBoard;
+  preferences?: ExecutionPreferences;
+  optionsVersion?: number;
+  projectStartSeq?: number;
   delivery?: Delivery;
   coordinatorModelId: string;
   pendingCoordinatorModelId: string | null;

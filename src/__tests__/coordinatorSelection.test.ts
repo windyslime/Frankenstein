@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createFrankensteinServer } from '../../server/index';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import { createEmptyRig } from '../data/anatomicalSlots';
 import { INITIAL_TASKS } from './initialTasks';
 import { INITIAL_MODELS } from './models';
@@ -16,7 +16,7 @@ const [first, next] = INITIAL_MODELS.slice(0, 2).map((model, i) => ({
 const requests: string[] = [];
 let dir: string;
 let upstream: http.Server;
-let app: ReturnType<typeof createFrankensteinServer>;
+let app: ReturnType<typeof createHistoricalReplayServer>;
 let respond: (res: http.ServerResponse) => void;
 
 const base = (s: http.Server) => 'http://127.0.0.1:' + (s.address() as AddressInfo).port;
@@ -39,7 +39,7 @@ beforeEach(async () => {
     });
   });
   dir = mkdtempSync(join(tmpdir(), 'frankenstein-head-'));
-  app = createFrankensteinServer({ dataDir: dir, defaultWorkspace: dir });
+  app = createHistoricalReplayServer({ dataDir: dir, defaultWorkspace: dir });
   await Promise.all([listen(upstream), listen(app.server)]);
   app.db.saveProviders([{
     ...app.db.getProviders()[0], id: 'test', protocol: 'openai-compatible',

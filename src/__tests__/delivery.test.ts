@@ -37,6 +37,9 @@ it('isolates dirty input, rejects colliding writes and refuses to overwrite a co
     expect(fs.readFileSync(path.join(b, 'a.js'), 'utf8')).toBe('dirty');
     fs.writeFileSync(path.join(b, 'a.js'), 'two');
     expect(() => pool.merge(a, b)).toThrow(/冲突/);
+    // Identical bytes still mean both roles worked on the same file.
+    fs.writeFileSync(path.join(b, 'a.js'), 'one');
+    expect(() => pool.merge(a, b)).toThrow(/冲突/);
     fs.writeFileSync(file, 'user');
     expect(() => pool.publish(a)).toThrow(/变更/);
     expect(fs.readFileSync(file, 'utf8')).toBe('user');

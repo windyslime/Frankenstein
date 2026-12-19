@@ -2,6 +2,7 @@
 # Retry registry errors or an outage with no successful model responses.
 set -eu
 cd "$(dirname "$0")/../.."
+[ "$#" -le 2 ] || { echo "Expected series name and optional trial concurrency" >&2; exit 2; }
 name=${1:?Pass a series name}
 case "$name" in *[!a-z0-9_-]*|'') exit 2;; esac
 log=".swe-pro/$name.log"

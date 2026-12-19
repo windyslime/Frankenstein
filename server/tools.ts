@@ -1,3 +1,4 @@
+import { skipSnapshotEntry } from './fileScope';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import type {
 import { ALL_ACTION_SKILLS } from '../src/data/modelCharacters';
 import { inspectWorkspaceWebpage } from './headlessInspect';
 import type { SecretVault } from './keychain';
+import { normalizeToolArguments } from './protocol';
 import {
   type CommandExecutionResult,
   evaluateCommandPolicy,
@@ -38,7 +40,11 @@ export interface PermissionPromptInput {
   approvalKey: string;
 }
 
+export type IsolatedCommand = (command: string, cwd: string, timeoutMs: number,
+  signal: AbortSignal) => Promise<CommandExecutionResult>;
+
 export interface ToolExecutionContext {
+  isolatedCommand?: IsolatedCommand;
   workspacePath: string;
   mode: WorkMode;
   roleTitle: string;
@@ -87,12 +93,19 @@ export const FRANKENSTEIN_HOST_ROOT = path.resolve(
 const WALK_IGNORED_DIRS = new Set([
   '.git',
   '.swe-pro',
+  '.swe-verified',
+  '.frank-eval',
   'node_modules',
   'dist',
   '.next',
   '.turbo',
   'target',
   'coverage',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.tox',
+  '.eggs',
 ]);
 
 const READ_TOOLS: ToolDefinition[] = [
@@ -492,7 +505,8 @@ export async function executeAgentTool(
 ): Promise<ToolExecutionOutput> {
   const started = Date.now();
   const absRoot = path.resolve(ctx.workspacePath);
-  const args = call.arguments ?? {};
+  const normalizedCall = normalizeToolArguments(call, absRoot);
+  const args = normalizedCall.arguments ?? {};
 
   if (ctx.signal.aborted) {
     return {
@@ -580,7 +594,7 @@ export async function executeAgentTool(
         items.sort((a, b) => a.name.localeCompare(b.name));
         for (const item of items) {
           if (entriesOut.length >= 200) break;
-          if (item.name === '.DS_Store' || WALK_IGNORED_DIRS.has(item.name)) continue;
+          if (item.isSymbolicLink() || skipSnapshotEntry(item.name) || WALK_IGNORED_DIRS.has(item.name)) continue;
           const rel = relBase ? `${relBase}/${item.name}` : item.name;
           const full = path.join(dir, item.name);
           if (item.isDirectory()) {
@@ -735,7 +749,7 @@ export async function executeAgentTool(
       const startDir = path.resolve(absRoot, relInput);
       const matches: string[] = [];
       const walk = (dir: string, relBase: string, depth: number) => {
-        if (matches.length >= 60 || depth > 5) return;
+        if (matches.length >= 80 || depth > 10) return;
         let items: fs.Dirent[];
         try {
           items = fs.readdirSync(dir, { withFileTypes: true });
@@ -743,8 +757,8 @@ export async function executeAgentTool(
           return;
         }
         for (const item of items) {
-          if (matches.length >= 60) break;
-          if (item.name === '.DS_Store' || WALK_IGNORED_DIRS.has(item.name)) continue;
+          if (matches.length >= 80) break;
+          if (item.isSymbolicLink() || skipSnapshotEntry(item.name) || WALK_IGNORED_DIRS.has(item.name)) continue;
           const rel = relBase ? `${relBase}/${item.name}` : item.name;
           const full = path.join(dir, item.name);
           if (item.isDirectory()) {
@@ -761,11 +775,11 @@ export async function executeAgentTool(
             if (filePol.verdict !== 'allow') continue;
             try {
               const stat = fs.statSync(full);
-              if (stat.size > 256 * 1024) continue;
+              if (stat.size > 2 * 1024 * 1024) continue;
               const buf = fs.readFileSync(full);
               if (buf.subarray(0, 2048).includes(0)) continue;
               const lines = buf.toString('utf8').split('\n');
-              for (let idx = 0; idx < lines.length && matches.length < 60; idx += 1) {
+              for (let idx = 0; idx < lines.length && matches.length < 80; idx += 1) {
                 if (regex.test(lines[idx])) {
                   matches.push(`${rel}:${idx + 1}: ${lines[idx].slice(0, 200)}`);
                 }
@@ -1026,9 +1040,11 @@ export async function executeAgentTool(
         }
       }
 
-      const cmdRes = await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
+      const cmdRes = ctx.isolateCommand && ctx.isolatedCommand
+        ? await ctx.isolatedCommand(command, absRoot, timeoutMs, ctx.signal)
+        : await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
       ctx.onCommandResult?.(cmdRes);
-      const outputSummary = cmdRes.lines.slice(0, 60).join('\n');
+      const outputSummary = cmdRes.lines.slice(0, 125).join('\n');
       return {
         status: cmdRes.exitCode === 0 ? 'done' : 'error',
         label: `运行本地命令：${command}`,
@@ -1241,6 +1257,23 @@ export async function executeAgentTool(
             durationMs: Math.max(1, Date.now() - started),
             outputForModel: `截图路径 ${screenshotPath} 被拒绝（${pol.matchedRule}），请改用工作区内 scratch/ 下的路径。`,
           };
+        }
+        if (pol.verdict === 'ask') {
+          const approved = await ctx.requestPermission({
+            commandOrResource: `inspect_webpage ${screenshotPath}`,
+            matchedRule: pol.matchedRule,
+            expectedSideEffect: `将在 ${path.basename(absRoot)} 中写入页面截图 ${screenshotPath}`,
+            approvalKey: `write:${screenshotPath}`,
+          });
+          if (!approved) {
+            return {
+              status: 'blocked',
+              label: `浏览器检查：${entryPath}`,
+              detail: '用户拒绝写入截图',
+              durationMs: Math.max(1, Date.now() - started),
+              outputForModel: `用户拒绝写入截图 ${screenshotPath}，请改用不截图检查或使用工作区内允许的路径。`,
+            };
+          }
         }
         screenshotAbsPath = path.resolve(absRoot, screenshotPath);
       }

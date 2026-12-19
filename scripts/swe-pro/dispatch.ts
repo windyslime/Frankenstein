@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { catalog, root } from './catalog';
 import { report } from './report';
+import { dispatchOptions } from './options';
 import { queue, withImage } from './series';
 
 // A failed trial stops new work. The sibling must still finish and persist
@@ -46,9 +47,9 @@ export function quarantineOutages(base: string, ids: string[]) {
   return count;
 }
 
-async function dispatch(name: string, parallel: number) {
-  if (!name || !/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new Error('无效系列名');
-  if (!Number.isInteger(parallel) || parallel < 1 || parallel > 5) throw new Error('并发数必须为 1 到 5');
+async function dispatch() {
+  const { name, parallel, taskParallel } = dispatchOptions(process.argv.slice(2),
+    process.env.FRANKENSTEIN_ALLOW_PAID, process.env.SWE_PRO_TASK_PARALLEL);
   const { ids, verify } = catalog();
   const base = join(root, 'runs', name);
   mkdirSync(base, { recursive: true });
@@ -85,8 +86,6 @@ async function dispatch(name: string, parallel: number) {
       if (!batches.has(job.id)) batches.set(job.id, []);
       batches.get(job.id)!.push(job);
     }
-    const taskParallel = Math.max(1, Math.min(5,
-      Math.floor(Number(process.env.SWE_PRO_TASK_PARALLEL ?? 1)) || 1));
     const list = [...batches];
     let cursor = 0;
     let firstFailure: unknown;
@@ -120,7 +119,9 @@ async function dispatch(name: string, parallel: number) {
         catch (error) { if (!firstFailure) firstFailure = error; }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(taskParallel, list.length) }, lane));
+    // The first plan and worker must exist before any other task can open them.
+    if (!existsSync(plan) && list.length) await runTask(list[cursor++]);
+    await Promise.all(Array.from({ length: Math.min(taskParallel, list.length - cursor) }, lane));
     if (firstFailure) throw firstFailure;
     console.log(await refresh());
   } finally {
@@ -129,7 +130,7 @@ async function dispatch(name: string, parallel: number) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  dispatch(process.argv[2], Number(process.argv[3] ?? 2)).catch(error => {
+  dispatch().catch(error => {
     console.error(error.message);
     process.exitCode = 1;
   });

@@ -770,3 +770,34 @@ select option { background: var(--bg-surface); color: var(--text-primary); }
   ::view-transition-old(*),
   ::view-transition-new(*) { animation: none; }
 }
+
+/* Runtime controls use the workbench palette and the existing disclosure pattern. */
+.composer-width { container-type: inline-size; }
+.run-form.composer-permission-menu { width: min(290px, calc(100cqi - 18px)); left: -76px; padding: 12px; }
+.run-form, .run-panel { color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.run-form legend, .run-panel strong { color: var(--text-primary); font-weight: 600; }
+.run-form fieldset, .run-panel fieldset { min-width: 0; }
+.run-panel :is(details, .run-entry) { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-hairline); }
+.run-panel details details { margin-inline-start: 8px; }
+.run-panel summary { color: var(--text-primary); cursor: pointer; padding-block: 3px; }
+.run-panel p, .run-form p { margin-block: 4px; }
+.run-panel [data-diff="add"] { color: var(--tone-ok-text); }
+.run-panel [data-diff="del"], :is(.run-panel, .run-form) [role="alert"] { color: var(--tone-danger-text); }
+:is(.run-panel, .run-form) label { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-block: 6px; }
+:is(.run-panel, .run-form) :is(input:not([type="checkbox"]), textarea, select) {
+  min-width: 0; max-width: 100%; padding: 5px 7px; font-size: 12px; line-height: 1.4;
+  border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-panel); color: var(--text-primary);
+}
+.run-form :is(select, input[type="number"]) { width: 52%; }
+.run-form p, .run-entry small { font-size: 11px; color: var(--text-muted); }
+.run-panel textarea { margin-top: 6px; width: 100%; resize: vertical; }
+.recovery-panel { max-height: 26vh; overflow: auto; padding: 8px 12px; margin-bottom: 8px; background: var(--bg-surface); border: 1px solid var(--border-hairline); border-radius: 10px; }
+.recovery-panel fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.recovery-panel fieldset > :is(p, label) { width: 100%; }
+.recovery-panel input[type="number"] { width: 7em; }
+.recovery-panel input[type="text"] { flex: 1; }
+@container (max-width: 435px) {
+  .composer-permission-trigger span, .composer-send-controls .pending-switch { display: none; }
+  .run-form.composer-permission-menu { left: -42px; }
+  .composer-send-controls .coordinator-select select { max-width: 34cqi; }
+}

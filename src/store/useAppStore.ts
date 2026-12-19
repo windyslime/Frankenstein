@@ -1,3 +1,5 @@
+import { isStaleTask, runtimeTask } from '../services/runtimeApi';
+import type { RunEvent } from '../types/runtime';
 import { create } from 'zustand';
 import { transitionWorkspace } from '../services/workspaceTransition';
 import { persist } from 'zustand/middleware';
@@ -107,7 +109,7 @@ export interface AppState {
   nextCoordinators: Record<string, string | undefined>;
   drafts: Record<string, { text: string } | undefined>;
   sends: Record<string, { pending: boolean; error?: string } | undefined>;
-  setDraft: (taskId: string, text: string) => void;
+  setDraft: (taskId: string, text: string, workspacePath?: string) => void;
 
   activePermissionTier: PermissionTierId;
   policyRules: PolicyRuleItem[];
@@ -123,6 +125,7 @@ export interface AppState {
   switchWorkspacePath: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   createAndSwitchWorkspace: (path: string) => Promise<{ ok: boolean; error?: string }>;
   saveProviderSecret: (providerId: string, secret: string, verify?: boolean) => Promise<{ ok: boolean; storedInKeychain: boolean; detail?: string }>;
+  acceptServerTask: (task: TaskRecord) => void;
   controlTask: (taskId: string, action: TaskControlAction) => Promise<void>;
   setInspectorTab: (tab: 'brief' | 'evidence' | 'roles' | 'ledger') => void;
   setSelectedDiffFileIdx: (idx: number) => void;
@@ -147,7 +150,7 @@ export interface AppState {
     modelId: string,
     cap: 'toolCalls' | 'reasoning' | 'promptCache' | 'vision',
   ) => void;
-  clearRoleMemory: (taskId: string, roleKey?: string) => Promise<void>;
+  clearRoleMemory: (taskId: string, roleKey?: string) => Promise<boolean>;
 
   setActiveTaskId: (taskId: string) => void;
   editTaskHistory: (taskId: string, edit: TaskHistoryEdit) => Promise<string | undefined>;
@@ -157,6 +160,8 @@ export interface AppState {
   setTaskState: (taskId: string, state: TaskState) => void;
   selectNextCoordinatorModel: (taskId: string, modelId: string) => void;
   sendUserMessage: (taskId: string, content?: string | TaskDecision) => Promise<void>;
+  changingRun: Record<string, boolean | undefined>;
+  permissionRequests: Record<string, { pending:boolean; error?:string } | undefined>;
   summaryRequests: Record<string, { pending: boolean; error?: string } | undefined>;
   summarizeTask: (taskId: string) => Promise<void>;
   answerInterview: (taskId: string, itemId: string, optionId: string, customAnswer?: string) => void;
@@ -221,8 +226,12 @@ function selectMode(state: AppState, mode: WorkMode, task?: TaskRecord) {
   };
 }
 
+export const draftKey = (task: Pick<TaskRecord, 'id' | 'workspacePath'>) =>
+  JSON.stringify([task.id,task.workspacePath ?? '']);
+
 // Local edits and updates from another window must choose the same fallback.
 function applyTaskUpdate(state: AppState, updated: TaskRecord) {
+  if (isStaleTask(state.tasks.find(t => t.id === updated.id), updated)) return { tasks: state.tasks };
   const tasks = state.tasks.some(t => t.id === updated.id)
     ? state.tasks.map(t => t.id === updated.id ? updated : t)
     : [updated, ...state.tasks];
@@ -292,12 +301,17 @@ export const useAppStore = create<AppState>()(
 
       taskControls: {},
       summaryRequests: {},
+      changingRun: {},
+      permissionRequests: {},
       drafts: {},
       nextCoordinators: {},
       sends: {},
-      setDraft: (taskId, text) => set(state => ({
-        drafts: { ...state.drafts, [taskId]: { text } },
-      })),
+      setDraft: (taskId, text, workspacePath) => set(state => {
+        const task=state.tasks.find(t=>t.id===taskId);
+        if (!task) return state;
+        const key=draftKey({id:taskId, workspacePath:workspacePath ?? task.workspacePath});
+        return { drafts:{...state.drafts,[key]:{text}} };
+      }),
 
       activePermissionTier: 'sandbox',
       policyRules: INITIAL_POLICY_RULES,
@@ -353,12 +367,46 @@ export const useAppStore = create<AppState>()(
           const es = new EventSource('/api/events');
           activeEventSource = es;
 
+          // A compact event can arrive before a full task broadcast. Coalesce
+          // repeated hints, and fill gaps only if the full snapshot is behind.
+          const latest = new Map<string, number>();
+          const refresh = (id: string, seq: number) => {
+            const pending = latest.get(id);
+            latest.set(id, Math.max(seq, pending ?? 0));
+            if (pending !== undefined) return;
+            setTimeout(() => {
+              const wanted = latest.get(id)!;
+              latest.delete(id);
+              const previous = get().tasks.find(t => t.id === id);
+              if (es !== activeEventSource || (previous?.runtime?.seq ?? -1) >= wanted) return;
+              void runtimeTask(id).then(next => {
+                const current = get().tasks.find(t => t.id === id);
+                if (es !== activeEventSource || (current !== previous &&
+                    (current?.runtime?.seq ?? -1) >= (next.runtime?.seq ?? -1))) return;
+                get().acceptServerTask(next);
+              }).catch(() => { /* A subsequent event or reconnect resynchronizes. */ });
+            }, 120);
+          };
+          es.addEventListener('open', () => {
+            const { activeTaskId, tasks } = get();
+            for (const t of tasks) {
+              if (t.running || t.runtime?.recovery || t.id === activeTaskId) refresh(t.id, Infinity);
+            }
+          });
+          es.addEventListener('run_event', ev => {
+            try {
+              const e: RunEvent = JSON.parse((ev as MessageEvent).data);
+              if (typeof e.taskId === 'string' && Number.isSafeInteger(e.seq)) refresh(e.taskId, e.seq);
+            } catch { /* Ignore malformed notifications. */ }
+          });
+
           es.addEventListener('task_updated', (ev) => {
             try {
               const updated = cleanTask(JSON.parse((ev as MessageEvent).data) as TaskRecord);
               if (!updated) return;
               set((state) => {
                 const previous = state.tasks.find(t => t.id === updated.id);
+                if (isStaleTask(previous, updated)) return state;
                 if (!updated.workspacePath) updated.workspacePath = previous?.workspacePath || data.settings.workspacePath;
                 const control = state.taskControls[updated.id];
                 const confirmed = control && (!updated.running || updated.turnCount !== previous?.turnCount ||
@@ -437,7 +485,8 @@ export const useAppStore = create<AppState>()(
           return { ok: false, error: res.error || '目录不可用' };
         }
         const ws = res.workspace;
-        set((state) => ({
+        if (res.task?.id === activeTaskId) get().acceptServerTask(res.task);
+        else set((state) => ({
           activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
           tasks: state.tasks.map((t) =>
             t.id === activeTaskId
@@ -462,7 +511,8 @@ export const useAppStore = create<AppState>()(
           return { ok: false, error: res.error || '无法创建该目录' };
         }
         const ws = res.workspace;
-        set((state) => ({
+        if (res.task?.id === activeTaskId) get().acceptServerTask(res.task);
+        else set((state) => ({
           activeWorkspacePath: state.activeTaskId === activeTaskId ? ws.path : state.activeWorkspacePath,
           tasks: state.tasks.map((t) =>
             t.id === activeTaskId
@@ -496,10 +546,15 @@ export const useAppStore = create<AppState>()(
         return { ok: res.ok, storedInKeychain: res.storedInKeychain, detail: res.detail };
       },
 
+      acceptServerTask: (task) => {
+        const cleaned = cleanTask(task);
+        if (cleaned) set(state => applyTaskUpdate(state, cleaned));
+      },
+
       controlTask: async (taskId, action) => {
         const { tasks, taskControls, backendConnected } = get();
         const task = tasks.find(t => t.id === taskId);
-        if (!task?.running) return;
+        if (!task || !(task.running || (action === 'abort' && task.runtime?.recovery))) return;
         const current = taskControls[taskId];
         // Stop may supersede a pending pause while the current tool finishes.
         if (current && !current.error && (action !== 'abort' || current.action === 'abort')) return;
@@ -513,14 +568,15 @@ export const useAppStore = create<AppState>()(
           const controls = { ...state.taskControls };
           delete controls[taskId];
           const latest = state.tasks.find(t => t.id === taskId);
-          if (!latest?.running || latest.turnCount !== task.turnCount) return { taskControls: controls };
+          if (!latest || (!latest.running && !latest.runtime?.recovery) || latest.turnCount !== task.turnCount ||
+              ('task' in result && isStaleTask(latest, result.task))) return { taskControls: controls };
           if ('error' in result) {
             controls[taskId] = { action, error: result.error };
             return { taskControls: controls };
           }
           return {
             taskControls: controls,
-            tasks: state.tasks.map(t => t.id !== taskId ? t : action === 'abort'
+            tasks: state.tasks.map(t => t.id !== taskId ? t : action === 'abort' || result.task.runtime
               ? result.task : { ...t, paused: result.task.paused }),
           };
         });
@@ -794,12 +850,9 @@ export const useAppStore = create<AppState>()(
       clearRoleMemory: async (taskId, roleKey) => {
         if (get().backendConnected) {
           const updated = await apiClearTaskMemories(taskId, roleKey);
-          if (updated) {
-            set((state) => ({
-              tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-            }));
-            return;
-          }
+          if (!updated || updated.id !== taskId) return false;
+          get().acceptServerTask(updated);
+          return true;
         }
         set((state) => ({
           tasks: state.tasks.map((t) => {
@@ -810,6 +863,7 @@ export const useAppStore = create<AppState>()(
             return { ...t, roleMemories: nextMem };
           }),
         }));
+        return true;
       },
 
       setActiveTaskId: (taskId) => set(state => {
@@ -996,9 +1050,9 @@ export const useAppStore = create<AppState>()(
       rerunLastTurn: (taskId) => {
         const state = get();
         const task = state.tasks.find((t) => t.id === taskId);
-        if (!task || task.running) return;
-        const lastUserMsg = task.stream
-          .filter((item) => item.kind === 'user' && item.content?.trim())
+        if (!task || task.running || task.runtime?.recovery || task.runtime?.state === 'AwaitingConfirmation') return;
+        const lastUserMsg = task.runtime?.originalRequest || task.stream
+          .filter((item) => item.seq >= (task.projectStartSeq ?? 0) && item.kind === 'user' && item.content?.trim())
           .at(-1)?.content;
         if (lastUserMsg) void state.sendUserMessage(taskId, lastUserMsg);
       },
@@ -1006,7 +1060,7 @@ export const useAppStore = create<AppState>()(
       setTaskState: (taskId, nextState) =>
         set((state) => ({
           tasks: state.tasks.map((t) =>
-            t.id === taskId
+            t.id === taskId && !t.runtime && !t.running
               ? {
                   ...t,
                   state: nextState,
@@ -1044,21 +1098,24 @@ export const useAppStore = create<AppState>()(
 
       sendUserMessage: async (taskId, content) => {
         const snap = get();
-        const draft = content === undefined ? snap.drafts[taskId] : undefined;
-        const trimmed = typeof content === 'object' ? content : (content ?? draft?.text ?? '').trim();
-        if (!trimmed || !snap.backendConnected || snap.sends[taskId]?.pending) return;
         const task = snap.tasks.find(t => t.id === taskId);
-        if (!task || task.running) return;
+        if (!task || task.running || task.runtime?.recovery) return;
+        const key = draftKey(task);
+        const draft = content === undefined ? snap.drafts[key] : undefined;
+        const trimmed = typeof content === 'object' ? content : (content ?? draft?.text ?? '').trim();
+        if (!trimmed || !snap.backendConnected || snap.sends[taskId]?.pending || snap.changingRun[taskId]) return;
         const coordinatorModelId = coordinatorForTask(snap, task);
         if (!coordinatorModelId || !availableModels(snap).some(m => m.id === coordinatorModelId)) return;
         set({ sends: { ...snap.sends, [taskId]: { pending: true } } });
         await catalogWrites;
+        let configuration: string | undefined;
         const error = await syncStateToBackend({
           mode: snap.mode,
           activePermissionTier: snap.activePermissionTier,
           rigSlots: snap.rigSlots,
           policyRules: snap.policyRules,
-        }) || await apiSendTaskMessage(taskId, trimmed, { coordinatorModelId, turnCount: task.turnCount });
+        }, version => { configuration = version; }) || await apiSendTaskMessage(taskId, trimmed,
+          { coordinatorModelId, turnCount: task.turnCount }, task.workspacePath, task.optionsVersion, configuration);
         set(state => {
           if (error) return { sends: { ...state.sends, [taskId]: { pending: false, error } } };
           return {
@@ -1069,8 +1126,8 @@ export const useAppStore = create<AppState>()(
             tasks: state.tasks.map(t => t.id === taskId && t.turnCount === task.turnCount
               ? { ...t, coordinatorModelId, pendingCoordinatorModelId: null } : t),
             // A response belongs to this exact edit, even if the user retyped identical text.
-            ...(draft && state.drafts[taskId] === draft
-              ? { drafts: { ...state.drafts, [taskId]: undefined } } : {}),
+            ...(draft && state.drafts[key] === draft
+              ? { drafts: { ...state.drafts, [key]: undefined } } : {}),
           };
         });
       },
@@ -1099,23 +1156,33 @@ export const useAppStore = create<AppState>()(
         void get().sendUserMessage(taskId, { itemId, planId });
       },
 
-      resolvePermissionRequest: (taskId, itemId, decision, scope) => {
-        if (!get().backendConnected) return;
-        void apiResolvePermission(taskId, itemId, decision, scope).then((updated) => {
-          if (!updated) return;
-          set((state) => ({
-            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-          }));
-        });
+      resolvePermissionRequest: async (taskId, itemId, decision, scope) => {
+        const state = get();
+        const key = taskId + '/' + itemId;
+        const task = state.tasks.find(t => t.id===taskId);
+        if (state.permissionRequests[key]?.pending ||
+            task?.stream.find(i=>i.id===itemId)?.permission?.decision !== 'pending') return;
+        const setRequest = (value?: { pending:boolean; error?:string }) => set(s=>({
+          permissionRequests: { ...s.permissionRequests, [key]:value },
+        }));
+        if (!state.backendConnected) {
+          setRequest({pending:false,error:'未连接本地引擎，恢复连接后请核对权限状态'});
+          return;
+        }
+        setRequest({pending:true});
+        const reply = await apiResolvePermission(taskId,itemId,decision,scope);
+        const updated = reply ?? await runtimeTask(taskId).catch(()=>undefined);
+        if (updated) get().acceptServerTask(updated);
+        const latest = get().tasks.find(t=>t.id===taskId)?.stream.find(i=>i.id===itemId)?.permission;
+        setRequest(latest?.decision==='pending'
+          ? {pending:false,error:'未确认权限决定，请核对当前状态后重试'}
+          : undefined);
       },
 
       mergeVerdictPatch: (taskId, itemId) => {
         if (!get().backendConnected) return;
         void apiMergePatch(taskId, itemId).then((updated) => {
-          if (!updated) return;
-          set((state) => ({
-            tasks: state.tasks.map((t) => (t.id === updated.id ? updated : t)),
-          }));
+          if (updated?.id === taskId) get().acceptServerTask(updated);
         });
       },
 

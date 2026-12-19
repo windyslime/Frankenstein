@@ -1,3 +1,4 @@
+import { proOptions } from './options';
 import { queue, withImage } from './series';
 import { report } from './report';
 import { buildSync } from 'esbuild';
@@ -7,18 +8,15 @@ import { catalog, pilotId, revision, root, sha256 } from './catalog';
 import { docker, grade, inContainer } from './docker';
 import { localRig, runEngine } from './relay';
 
-const [action, name = 'pilot', task, repetition = '1'] = process.argv.slice(2);
-const { ids, verify } = catalog();
 const save = (file: string, value: unknown) => writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
 
 async function main() {
+  const { action, name, task, repetition } = proOptions(process.argv.slice(2), process.env.FRANKENSTEIN_ALLOW_PAID);
+  const { ids, verify } = catalog();
   if (action === 'check') {
     ids.forEach(verify);
     console.log({ revision, tasks: ids.length, pilot: pilotId(ids) });
     return;
-  }
-  if (!['controls', 'run', 'regrade', 'report', 'series'].includes(action) || !/^[a-z0-9][a-z0-9_-]*$/.test(name) || !/^[1-5]$/.test(repetition)) {
-    throw new Error('check | controls | series <name> | report <name> | run <series> [instance_id] [1-5] | regrade <series> [instance_id] [1-5]');
   }
   const base = join(root, 'runs', name);
   if (action === 'report') {
@@ -65,9 +63,9 @@ function freeze(base: string) {
   const code = buildSync({ entryPoints: ['scripts/swe-pro/worker.ts'], bundle: true, platform: 'node',
     target: 'node22', format: 'esm', write: false }).outputFiles[0].contents;
   const worker = sha256(Buffer.from(code));
-  const harness = sha256(['relay', 'rig', 'docker', 'assess', 'catalog', 'series', 'cli', 'report']
+  const harness = sha256(['relay', 'rig', 'docker', 'assess', 'catalog', 'series', 'cli', 'report', 'options', 'dispatch', '../evaluation/container', '../../server/policy']
     .map(file => sha256(readFileSync(new URL('./' + file + '.ts', import.meta.url)))).join(''));
-  const settings = { revision, worker, runtime, harness, config: rig.config, flash: rig.flash };
+  const settings = { revision, worker, runtime, harness, lockfile: sha256(readFileSync('pnpm-lock.yaml')), config: rig.config, flash: rig.flash };
   const profile = sha256(JSON.stringify(settings));
   const plan = join(base, 'plan.json');
   mkdirSync(base, { recursive: true });
@@ -79,7 +77,7 @@ function freeze(base: string) {
   return { node, rig, profile, agent };
 }
 
-async function execute(action: string, base: string, { id, dir }: ReturnType<typeof verify>, repetition: string, imageId: string, frozen?: ReturnType<typeof freeze>) {
+async function execute(action: string, base: string, { id, dir }: ReturnType<ReturnType<typeof catalog>['verify']>, repetition: string, imageId: string, frozen?: ReturnType<typeof freeze>) {
   const out = join(base, id, repetition);
   if (action === 'controls') {
     for (const expected of [0, 1]) {
@@ -103,7 +101,7 @@ async function execute(action: string, base: string, { id, dir }: ReturnType<typ
       docker('exec', container, 'mkdir', '-p', '/tmp/frank');
       docker('cp', node, container + ':/tmp/frank/node');
       docker('cp', agent, container + ':/tmp/frank/agent.mjs');
-      const result = await runEngine(container, rig, readFileSync(join(dir, 'instruction.md'), 'utf8'), out);
+      const result = await runEngine(container, imageId, rig, readFileSync(join(dir, 'instruction.md'), 'utf8'), out);
       const diff = docker('exec', container, 'bash', '-c',
         'cd /app 2>/dev/null || cd /testbed || exit 2; git add -A && git diff --cached --no-ext-diff');
       writeFileSync(patch, diff);

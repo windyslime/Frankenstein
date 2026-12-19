@@ -15,7 +15,7 @@ export function TaskStateStepper({ task }: { task: TaskRecord }) {
   const pauseTitle = task.paused ? '继续任务' : '暂停任务';
   const setTaskState = useAppStore((s) => s.setTaskState);
   const rerunLastTurn = useAppStore((s) => s.rerunLastTurn);
-  const hasPrompt = task.stream.some(item => item.kind === 'user' && item.content?.trim());
+  const hasPrompt = task.stream.some(item => item.seq >= (task.projectStartSeq ?? 0) && item.kind === 'user' && item.content?.trim());
 
   return (
     <div className="task-controlbar">
@@ -25,7 +25,7 @@ export function TaskStateStepper({ task }: { task: TaskRecord }) {
           <select
             aria-label="任务进度"
             className="select-clean"
-            disabled={task.running}
+            disabled={task.running || !!task.runtime}
             value={task.paused ? '已暂停' : task.state}
             onChange={(event) => setTaskState(task.id, event.target.value as TaskState)}
           >
@@ -40,14 +40,14 @@ export function TaskStateStepper({ task }: { task: TaskRecord }) {
           disabled={!task.running || pending} onClick={() => void controlTask(task.id, task.paused ? 'resume' : 'pause')}>
           {task.paused ? <Play size={14} /> : <Pause size={14} />}
         </button>}
-        <button type="button" disabled={task.running} className="chrome-button icon-button" aria-label="退回待规划" title="退回待规划" onClick={() => setTaskState(task.id, '待规划')}>
+        <button type="button" disabled={task.running || !!task.runtime} className="chrome-button icon-button" aria-label="退回待规划" title="退回待规划" onClick={() => setTaskState(task.id, '待规划')}>
           <Undo2 size={14} aria-hidden="true" />
         </button>
         <button
           type="button"
           className="chrome-button icon-button"
           aria-label="重新执行"
-          disabled={task.running || !hasPrompt}
+          disabled={task.running || !hasPrompt || !!task.runtime?.recovery || task.runtime?.state === 'AwaitingConfirmation'}
           title="重新执行"
           onClick={() => rerunLastTurn(task.id)}
         >

@@ -4,12 +4,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createFrankensteinServer } from '../../server/index';
+import { createHistoricalReplayServer } from '../../scripts/replay/server';
 import { INITIAL_MODELS } from './models';
 import { INITIAL_TASKS } from './initialTasks';
 
 let dir: string;
-let app: ReturnType<typeof createFrankensteinServer>;
+let app: ReturnType<typeof createHistoricalReplayServer>;
 const task = {
   ...INITIAL_TASKS[0], id: 'summary-test', stream: INITIAL_TASKS[0].stream.slice(0, 2),
   ledger: INITIAL_TASKS[0].ledger.slice(0, 2),
@@ -17,7 +17,7 @@ const task = {
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'frankenstein-summary-'));
-  app = createFrankensteinServer({ dataDir: dir, defaultWorkspace: dir });
+  app = createHistoricalReplayServer({ dataDir: dir, defaultWorkspace: dir });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));
 });
 

@@ -58,7 +58,7 @@ function globToRegex(pattern: string): RegExp {
   const escaped = pattern
     .trim()
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '.*')
+    .replace(/\*+/g, '*')
     .replace(/\*/g, '.*');
   return new RegExp(`^${escaped}$`, 'i');
 }
@@ -70,6 +70,7 @@ function matchesRule(command: string, rule: PolicyRuleItem): boolean {
     if (!clean) return false;
     if (globToRegex(clean).test(normalized)) return true;
     // Also match sub-patterns like "rm -rf" or ".env" inside compound commands
+    if (rule.action === 'allow') return false;
     const literal = clean.replace(/\*+/g, '').trim();
     return literal.length >= 3 && normalized.toLowerCase().includes(literal.toLowerCase());
   });
@@ -288,6 +289,10 @@ export function evaluateCommandPolicy(
     };
   }
 
+  if (/[;&|\x60$><\n\r]/.test(trimmed) && !trimmed.startsWith('fetch ')) {
+    return { verdict: 'ask', matchedRule: '复合命令须单独确认', sensitive: true };
+  }
+
   // Match configured policy rules (ask takes precedence over allow if multiple match)
   const askMatch = rules.find((r) => r.action === 'ask' && matchesRule(trimmed, r));
   if (askMatch) {
@@ -310,7 +315,8 @@ export function evaluateCommandPolicy(
   // Built-in safe read-only commands in sandbox/auto
   if (
     READ_ONLY_SAFE_PREFIXES.some(
-      (prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix),
+      (prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix.trim() + ' ') ||
+        (prefix.startsWith('fetch ') && trimmed.startsWith(prefix + ':') && /^fetch http:\/\/(localhost|127\.0\.0\.1):\d+(?:\/|$)/.test(trimmed)),
     ) &&
     !/[;&|`$><]/.test(trimmed)
   ) {
@@ -335,6 +341,73 @@ export interface CommandExecutionResult {
   lines: string[];
 }
 
+export interface WorkspaceContainerBinding {
+  containerId: string;
+  image?: string;
+  workdir: string;
+  envPrefix?: string;
+  rootDir: string;
+}
+
+export function resolveWorkspaceContainerBinding(
+  cwd: string,
+): WorkspaceContainerBinding | null {
+  let current = path.resolve(cwd);
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(current, '.git', 'frankenstein-container.json');
+    if (fs.existsSync(candidate)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+          containerId?: unknown;
+          image?: unknown;
+          workdir?: unknown;
+          envPrefix?: unknown;
+        };
+        if (typeof parsed.containerId === 'string' && parsed.containerId.trim()) {
+          return {
+            containerId: parsed.containerId.trim(),
+            image: typeof parsed.image === 'string' ? parsed.image.trim() : undefined,
+            workdir:
+              typeof parsed.workdir === 'string' && parsed.workdir.trim()
+                ? parsed.workdir.trim()
+                : '/testbed',
+            envPrefix:
+              typeof parsed.envPrefix === 'string' && parsed.envPrefix.trim()
+                ? parsed.envPrefix.trim()
+                : undefined,
+            rootDir: current,
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+export function formatCommandOutputLines(
+  sanitized: string,
+  timedOut: boolean,
+): string[] {
+  if (!sanitized) {
+    return [timedOut ? '命令执行超时已中止。' : '(命令已完成，无标准输出)'];
+  }
+  const allLines = sanitized.split('\n');
+  if (allLines.length <= 120) {
+    return allLines;
+  }
+  const omitted = allLines.length - 120;
+  return [
+    ...allLines.slice(0, 35),
+    `... (省略中间 ${omitted} 行，已保留首部与尾部关键输出) ...`,
+    ...allLines.slice(-85),
+  ];
+}
+
 export function commandShell(platform = process.platform, exists: (file: string) => boolean = fs.existsSync) {
   if (platform === 'win32') return 'cmd.exe';
   if (exists('/bin/zsh')) return '/bin/zsh';
@@ -347,6 +420,25 @@ export function commandShellArgs(command: string, platform = process.platform) {
   return [platform === 'linux' ? '-c' : '-lc', command];
 }
 
+function verificationProfile(cwd: string) {
+  const root = fs.realpathSync(cwd);
+  const runtime = path.dirname(path.dirname(fs.realpathSync(process.execPath)));
+  const readable = [root, '/System', '/usr', '/bin', '/sbin', '/dev', '/private/etc', '/Library/Apple',
+    '/Library/Developer', '/opt/homebrew', '/private/var/db/timezone'];
+  if (runtime.endsWith('/node') || /\/versions\/node\/[^/]+$/.test(runtime)) readable.push(runtime);
+  const deps = path.join(root, 'node_modules');
+  if (fs.existsSync(deps)) {
+    const actual = fs.realpathSync(deps);
+    if (path.basename(actual) === 'node_modules') readable.push(actual);
+  }
+  return [
+    '(version 1)(allow default)(deny file-read-data)(deny file-write*)(deny network*)',
+    '(deny signal)(allow signal (target self))(deny appleevent-send)',
+    '(allow file-read-data (literal "/") ' + readable.map(p => '(subpath ' + JSON.stringify(p) + ')').join(' ') + ')',
+    '(allow file-write* (literal "/dev/null") (subpath ' + JSON.stringify(root) + '))',
+  ].join('');
+}
+
 export function executeWorkspaceCommand(
   command: string,
   cwd: string,
@@ -357,6 +449,7 @@ export function executeWorkspaceCommand(
 ): Promise<CommandExecutionResult> {
   return new Promise((resolve) => {
     const started = Date.now();
+    const containerBinding = !isolate ? resolveWorkspaceContainerBinding(cwd) : null;
     const shell = commandShell();
     const args = commandShellArgs(command);
 
@@ -366,27 +459,68 @@ export function executeWorkspaceCommand(
       resolve({command, exitCode:126, durationMs:0, lines:['无法隔离验证命令，已跳过。']});
       return;
     }
-    const profile = isolate ? [
-      '(version 1)(allow default)(deny file-write*)(deny network*)',
-      '(allow file-write* (literal "/dev/null") (subpath ' + JSON.stringify(fs.realpathSync(cwd)) + '))',
-    ].join('') : '';
-    const child = spawn(isolate ? '/usr/bin/sandbox-exec' : shell,
-      isolate ? ['-p',profile,shell,'-c',command] : args, {
+    const profile = isolate ? verificationProfile(cwd) : '';
+
+    let spawnBin: string;
+    let spawnArgs: string[];
+    if (containerBinding) {
+      const relSubdir = path
+        .relative(containerBinding.rootDir, path.resolve(cwd))
+        .split(path.sep)
+        .filter((part) => part && part !== '.')
+        .join('/');
+      const targetWorkdir = relSubdir
+        ? path.posix.join(containerBinding.workdir, relSubdir)
+        : containerBinding.workdir;
+      const wrappedCmd = containerBinding.envPrefix
+        ? `${containerBinding.envPrefix}; ${command}`
+        : command;
+      spawnBin = 'docker';
+      spawnArgs = [
+        'exec',
+        '-w',
+        targetWorkdir,
+        containerBinding.containerId,
+        '/bin/bash',
+        '-c',
+        wrappedCmd,
+      ];
+    } else if (isolate) {
+      spawnBin = '/usr/bin/sandbox-exec';
+      spawnArgs = ['-p', profile, shell, '-c', command];
+    } else {
+      spawnBin = shell;
+      spawnArgs = args;
+    }
+
+    const child = spawn(spawnBin, spawnArgs, {
       cwd,
       env: { ...(isolate ? { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd } : process.env), CI: '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });
 
-    let buffer = '';
-    const MAX_BYTES = 64 * 1024;
+    const HEAD_MAX = 32 * 1024;
+    const TAIL_MAX = 64 * 1024;
+    let headBuf = '';
+    let tailBuf = '';
+    let overflowed = false;
     let timedOut = false;
 
     const append = (chunk: Buffer) => {
-      if (buffer.length >= MAX_BYTES) return;
-      buffer += chunk.toString('utf8');
-      if (buffer.length > MAX_BYTES) {
-        buffer = `${buffer.slice(0, MAX_BYTES)}\n... (输出超过 64KB 已截断)`;
+      const text = chunk.toString('utf8');
+      if (!overflowed) {
+        headBuf += text;
+        if (headBuf.length > HEAD_MAX + TAIL_MAX) {
+          overflowed = true;
+          tailBuf = headBuf.slice(-TAIL_MAX);
+          headBuf = headBuf.slice(0, HEAD_MAX);
+        }
+      } else {
+        tailBuf += text;
+        if (tailBuf.length > TAIL_MAX * 2) {
+          tailBuf = tailBuf.slice(-TAIL_MAX);
+        }
       }
     };
 
@@ -397,10 +531,11 @@ export function executeWorkspaceCommand(
 
     child.on('close', (code) => {
       const durationMs = Date.now() - started;
-      const sanitized = vault.redact(buffer).trimEnd();
-      const lines = sanitized
-        ? sanitized.split('\n').slice(0, 80)
-        : [timedOut ? '命令执行超时已中止。' : '(命令已完成，无标准输出)'];
+      const combined = overflowed
+        ? `${headBuf}\n... (中间输出超过 96KB 已截断，以下为尾部关键输出) ...\n${tailBuf.slice(-TAIL_MAX)}`
+        : headBuf;
+      const sanitized = vault.redact(combined).trimEnd();
+      const lines = formatCommandOutputLines(sanitized, timedOut);
 
       resolve({
         command,

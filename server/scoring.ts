@@ -260,6 +260,8 @@ export function inferTaskRequiredSkills(
 
 export interface ExecutedToolTelemetry {
   name: string;
+  context?: string;
+  completedSeq?: number;
   path?: string;
   status: 'done' | 'error' | 'blocked';
 }
