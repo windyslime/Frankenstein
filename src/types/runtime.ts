@@ -43,6 +43,36 @@ export interface FrozenRequirement {
   digest: string;
 }
 
+export interface RequirementChange {
+  fromVersion: number;
+  toVersion: number;
+  material: boolean;
+  requestChanged: boolean;
+  goalChanged: boolean;
+  whyChanged: boolean;
+  workspaceRevisionChanged: boolean;
+  addedCriteria: string[];
+  removedCriteria: string[];
+  changedCriteria: { text: string; before?: string; after?: string }[];
+  addedConstraints: string[];
+  removedConstraints: string[];
+  addedMethods: string[];
+  removedMethods: string[];
+  addedPreferences: string[];
+  removedPreferences: string[];
+}
+
+export interface RequirementVersionEntry {
+  requirement: FrozenRequirement;
+  integrityOk: boolean;
+  changeFromPrevious: RequirementChange | null;
+}
+
+export interface RequirementHistory {
+  currentVersion: number | null;
+  versions: RequirementVersionEntry[];
+}
+
 export interface WorkNode {
   id: string;
   input: string;
@@ -130,6 +160,7 @@ export interface RunBoard {
   ownerInstance?: string;
   ownerStart?: string;
   coordinatorId?: string;
+  coordinatorSwitched?: boolean;
   providerId?: string;
   tokenShortfall?: number;
   costShortfall?: number;

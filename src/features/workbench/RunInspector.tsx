@@ -3,6 +3,7 @@ import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { costCoverage, formatCny, formatCost, taskCosts } from '../../services/pricing';
 import { runEvents } from '../../services/runtimeApi';
 import { useAppStore } from '../../store/useAppStore';
+import { RequirementVersionHistory } from './RequirementVersionHistory';
 import type { TaskRecord } from '../../types/domain';
 import type { RunEvent, RunState } from '../../types/runtime';
 import { modeNames, strategyNames } from './ExecutionControls';
@@ -121,6 +122,7 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
           {cp.candidateId} · {checkpointLabels[cp.stage]} · {short(cp.workspaceRevision)}
         </p>)}
       </details>
+      <RequirementVersionHistory task={task} />
     </section>
   );
 }

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TaskRecord } from '../src/types/domain';
-import type { EventKind, RunEvent, RunState } from '../src/types/runtime';
+import type { EventKind, FrozenRequirement, RunEvent, RunState } from '../src/types/runtime';
 import { activeStates, advance, closePending, isTerminal, newBoard, transitions } from './lifecycle';
 
 export function digest(value: unknown) {
@@ -127,6 +127,12 @@ export class RunStore {
   requirement(taskId: string, version: number) {
     const row = this.sql.prepare('SELECT payload FROM requirements WHERE task_id=? AND version=?').get(taskId, version);
     return row ? JSON.parse(String(row.payload)) as NonNullable<NonNullable<TaskRecord['runtime']>['requirement']> : undefined;
+  }
+
+  requirements(taskId: string): FrozenRequirement[] {
+    const rows = this.sql.prepare('SELECT payload FROM requirements WHERE task_id=? ORDER BY version')
+      .all(taskId) as { payload: string }[];
+    return rows.map(row => JSON.parse(String(row.payload)) as FrozenRequirement);
   }
 
   record(task: TaskRecord, type: EventKind, detail: string, options: EventOptions = {}) {

@@ -1,5 +1,5 @@
 import type { TaskRecord } from '../types/domain';
-import type { ExecutionPreferences, RunEvent } from '../types/runtime';
+import type { ExecutionPreferences, RequirementHistory, RunEvent } from '../types/runtime';
 import type { ProjectKnowledge, PreferenceRole } from '../types/learning';
 
 async function request<T>(id: string, resource: string, body?: object, signal?: AbortSignal): Promise<T> {
@@ -27,6 +27,17 @@ export async function runtimeTask(id: string) {
   const { task } = await request<{ task: TaskRecord }>(id, 'runtime',undefined,AbortSignal.timeout(10000));
   if (task?.id !== id) throw new Error('会话标识不匹配');
   return task;
+}
+
+export async function requirementHistory(id: string, signal?: AbortSignal): Promise<RequirementHistory> {
+  const data = await request<RequirementHistory>(id, 'requirements', undefined, signal);
+  if (!data || (data.currentVersion !== null && typeof data.currentVersion !== 'number') ||
+      !Array.isArray(data.versions) ||
+      data.versions.some(entry => !entry?.requirement || typeof entry.requirement.version !== 'number' ||
+        !Array.isArray(entry.requirement.acceptance) || typeof entry.integrityOk !== 'boolean')) {
+    throw new Error('需求版本记录格式不正确');
+  }
+  return data;
 }
 
 export async function runEvents(id: string, after: number, signal: AbortSignal) {

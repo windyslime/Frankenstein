@@ -105,6 +105,47 @@ it('fills a gap in ordered events and displays each event only once', async () =
   expect(api.mock.calls.map(c => c[0])).toEqual(['/api/tasks/rt/events?after=0', '/api/tasks/rt/events?after=1']);
 });
 
+it('loads requirement versions on demand and shows what changed from the previous version', async () => {
+  const user = userEvent.setup();
+  const first = {
+    version: 2, request: '创建 app.js', workspace: '/repo', workspaceRevision: 'rev-1',
+    confirmedAt: '2026-12-19T10:00:00.000Z', digest: 'd2',
+    intent: { what: '创建 app.js', why: '', how: ['写入'], constraints: [], preferences: [] },
+    acceptance: [{ id: 'C1', text: '入口', met: false }, { id: 'C2', text: '兼容', met: false }],
+  };
+  const latest = {
+    ...first, version: 3, request: '创建 app.js 与回归测试', digest: 'd3',
+    acceptance: [{ id: 'C1', text: '入口', met: false }, { id: 'C3', text: '回归测试通过', met: false }],
+  };
+  api.mockResolvedValueOnce(Response.json({
+    currentVersion: 3,
+    versions: [
+      { requirement: first, integrityOk: true, changeFromPrevious: null },
+      {
+        requirement: latest, integrityOk: true,
+        changeFromPrevious: {
+          fromVersion: 2, toVersion: 3, material: true, requestChanged: true,
+          goalChanged: false, whyChanged: false, workspaceRevisionChanged: false,
+          addedCriteria: ['回归测试通过'], removedCriteria: ['兼容'], changedCriteria: [],
+          addedConstraints: [], removedConstraints: [], addedMethods: [], removedMethods: [],
+          addedPreferences: [], removedPreferences: [],
+        },
+      },
+    ],
+  }));
+
+  render(<RuntimeSummary task={task} />);
+  expect(api).not.toHaveBeenCalled();
+  await user.click(screen.getByText('需求版本历史'));
+  expect(await screen.findByText('需求版本历史 · 2')).toBeVisible();
+  expect(await screen.findByText('v3 · 当前版本')).toBeVisible();
+  expect(screen.getByText(/新增验收项：回归测试通过/)).toBeVisible();
+  expect(screen.getByText(/移除验收项：兼容/)).toBeVisible();
+  expect(screen.getByText('用户原文已修改')).toBeVisible();
+  expect(api.mock.calls[0][0]).toBe('/api/tasks/rt/requirements');
+  expect(api.mock.calls[0][1]).toMatchObject({ method: 'GET', cache: 'no-store' });
+});
+
 it('binds preference edits to the displayed project revision and preserves text on conflict', async () => {
   api.mockResolvedValueOnce(Response.json({ revision: 'r1', enabled: true, entries: [], profiles: [], pairs: [], recipes: [] }))
     .mockResolvedValueOnce(Response.json({ error: '项目记忆已变化' }, { status: 409 }));

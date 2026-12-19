@@ -17,7 +17,11 @@ export function needsMeta(task: TaskRecord, plan: CoordinatorPlan) {
     (board.requirement?.acceptance.length ?? 0) > 8;
   const expensive = board.nodes.reduce((n,s) => n + s.budgetCny, 0) >= 30 ||
     (plan.verificationCommands?.length ?? 0) >= 6 || task.spentCny >= 20;
-  return highRisk || complex || expensive;
+  // A run that has already consumed most of its budget, or that changed the
+  // coordinator since the previous execution, gets the same independent
+  // decision review as a large or high-risk plan.
+  const budgetPressure = task.budgetCny > 0 && task.spentCny >= task.budgetCny * 0.7;
+  return highRisk || complex || expensive || budgetPressure || board.coordinatorSwitched === true;
 }
 
 export function chooseMode(task: TaskRecord, plan: CoordinatorPlan, available: number): { mode: DeliveryMode; reason: string } {

@@ -33,6 +33,7 @@ import { SecretVault, normalizeSecretKey } from './keychain';
 import { FrankensteinOrchestrator } from './orchestrator';
 import { buildModelSkillSummaries } from './scoring';
 import { inspectWorkspace } from './workspace';
+import { buildRequirementHistory } from './requirementHistory';
 import { modelAllowed, workBuddyModelError } from '../src/services/workbuddy';
 
 export interface CreateServerOptions {
@@ -418,6 +419,15 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
       if (method === 'GET' && runtimeMatch) {
         const task = db.getTask(decodeURIComponent(runtimeMatch[1]));
         return task ? sendJson(res, 200, { task }) : sendJson(res, 404, { error: '任务不存在' });
+      }
+
+      const requirementMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/requirements$/);
+      if (method === 'GET' && requirementMatch) {
+        const task = db.getTask(decodeURIComponent(requirementMatch[1]));
+        if (!task) return sendJson(res, 404, { error: '任务不存在' });
+        return sendJson(res, 200, buildRequirementHistory(
+          db.runs.requirements(task.id), task.runtime?.requirementVersion ?? null,
+        ));
       }
 
       const eventMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/events$/);

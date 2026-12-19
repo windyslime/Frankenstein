@@ -177,6 +177,12 @@ export class FrankensteinOrchestrator extends AgentRuntime {
     }
 
     const switching = Boolean(requestedId && requestedId !== task.coordinatorModelId);
+    // Keep a coordinator choice made before confirmation until the plan is
+    // actually produced; a normal following turn clears the one-shot signal.
+    if (!confirming || switching) {
+      if (switching) task.runtime!.coordinatorSwitched = true;
+      else delete task.runtime!.coordinatorSwitched;
+    }
     task.pendingCoordinatorModelId = null;
     if (!switching) decision?.apply();
 
