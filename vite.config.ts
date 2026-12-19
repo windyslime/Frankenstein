@@ -19,7 +19,7 @@ export default defineConfig({
   test: {
     // Generated evaluation snapshots may contain historical copies of the
     // entire repository. They are inputs, never extra copies of this suite.
-    exclude: [...configDefaults.exclude, '**/.swe-verified/snapshot-*/**', '**/.swe-pro/snapshot-*/**'],
+    exclude: [...configDefaults.exclude, '**/.release-work/**', '**/release/**', '**/.frank-eval/**', '**/.swe-verified/snapshot-*/**', '**/.swe-pro/snapshot-*/**'],
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],

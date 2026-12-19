@@ -1,3 +1,4 @@
+import { isBeta } from '../src/data/beta';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { bindChildLifetime, separateProcessGroup } from './childLifetime';
@@ -115,7 +116,8 @@ function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
 export async function inspectWorkspaceWebpage(
   opts: WebpageInspectOptions,
 ): Promise<WebpageInspectResult> {
-  const electronBin = path.join(
+  const packaged = isBeta && !!process.versions.electron;
+  const electronBin = packaged ? process.execPath : path.join(
     HOST_ROOT,
     'node_modules',
     '.bin',
@@ -154,8 +156,8 @@ export async function inspectWorkspaceWebpage(
     const cleanEnv = Object.fromEntries(['PATH','HOME','TMPDIR','LANG','DISPLAY','WAYLAND_DISPLAY',
       'XDG_RUNTIME_DIR','SystemRoot'].map(key => [key, process.env[key]]));
 
-    const child = spawn(electronBin, [probeScript, '--', specFile], {
-      cwd: HOST_ROOT,
+    const child = spawn(electronBin, [packaged ? '--frankenstein-page-probe' : probeScript, '--', specFile], {
+      cwd: packaged ? os.tmpdir() : HOST_ROOT,
       env: cleanEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,

@@ -430,7 +430,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                     setNewName(e.target.value);
                     setFormError(null);
                   }}
-                  placeholder="例如：MiniMax-M4-Pro"
+                  placeholder="填写模型显示名称"
                   className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
               </div>
@@ -450,7 +450,7 @@ export function CandidateModelSidebar({ open, onSelectModel, searchRef }: {
                     setNewModelId(value);
                     setFormError(null);
                   }}
-                  placeholder="例如：MiniMax-M4"
+                  placeholder="填写服务商提供的模型 ID"
                   className="font-mono-num w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
               </div>

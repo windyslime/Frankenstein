@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Frankenstein Beta · @VERSION@</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <readme file="setup.html" mime-type="text/html"/>
+  <conclusion file="finish.html" mime-type="text/html"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <volume-check><allowed-os-versions><os-version min="13.0"/></allowed-os-versions></volume-check>
+  <choices-outline><line choice="desktop"/></choices-outline>
+  <choice id="desktop" visible="false" title="Frankenstein Beta">
+    <pkg-ref id="app.frankenstein.desktop.beta"/>
+  </choice>
+  <pkg-ref id="app.frankenstein.desktop.beta" version="@VERSION@" onConclusion="none">desktop.pkg</pkg-ref>
+</installer-gui-script>

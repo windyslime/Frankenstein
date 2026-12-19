@@ -14,7 +14,8 @@
     "cli": "tsx bin/frankenstein.ts",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "release:beta": "tsc -b && node packaging/build.mjs"
   },
   "dependencies": {
     "@lobehub/icons-static-svg": "^1.107.0",
@@ -28,6 +29,8 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "@resvg/resvg-js": "2.6.2",
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.3",
@@ -39,6 +42,7 @@
     "concurrently": "^10.1.0",
     "electron": "^45.7.0",
     "esbuild": "^0.28.2",
+    "fflate": "0.8.4",
     "gltf-validator": "2.0.0-dev.3.10",
     "jsdom": "^26.1.0",
     "tailwindcss": "^4.3.5",

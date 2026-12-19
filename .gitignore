@@ -19,3 +19,7 @@ dist/
 
 # Frozen evaluations, private holdouts and blinded ballots
 .frank-eval/
+
+# Desktop release staging and installers
+/.release-work/
+/release/

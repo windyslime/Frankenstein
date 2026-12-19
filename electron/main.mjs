@@ -20,6 +20,42 @@ const DEFAULT_BOUNDS = {
 };
 
 let mainWindow = null;
+let diagnostics;
+
+function registerDiagnosticsExport(dbPath) {
+  let busy = false;
+  ipcMain.handle('diagnostics:export', async (event) => {
+    assertTrustedIpcSender(event, ALLOWED_ORIGIN);
+    const win = mainWindow;
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || busy) return;
+    busy = true;
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const result = await dialog.showSaveDialog(win, {
+        title: '保存诊断日志 ZIP',
+        message: '仅保存脱敏的运行记录与系统版本，文件不会自动上传。',
+        defaultPath: path.join(app.getPath('downloads'), 'Frankenstein-logs-' + stamp + '.zip'),
+        filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
+      });
+      if (result.canceled || !result.filePath) return;
+      if (!/\.zip$/i.test(result.filePath)) throw new Error('Expected ZIP');
+      await diagnostics.save(result.filePath, dbPath);
+      if (win.isDestroyed()) return;
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'info',
+        message: '诊断日志已保存到本机',
+        detail: path.basename(result.filePath) + '\n包含系统版本、运行和任务事件，不含密钥、对话正文或项目文件。请检查后手动回传，并附上出错时间和复现步骤。',
+        buttons: ['在文件夹中显示', '完成'], defaultId: 0, cancelId: 1,
+      });
+      if (response === 0) shell.showItemInFolder(result.filePath);
+    } catch (error) {
+      diagnostics.record('export-error', { message: error.code });
+      throw new Error('Log export failed');
+    } finally {
+      busy = false;
+    }
+  });
+}
 
 function getBoundsFilePath() {
   return path.join(app.getPath('userData'), 'window-bounds.json');
@@ -99,12 +135,13 @@ async function showRecoveryDialog(win, issue) {
 
 let TARGET_URL;
 let ALLOWED_ORIGIN;
-try {
-  TARGET_URL = resolveTargetUrl({ isPackaged: app.isPackaged, env: process.env });
-  ALLOWED_ORIGIN = getAllowedOrigin(TARGET_URL);
-} catch (error) {
-  console.error('Invalid desktop target URL configuration:', error);
-  app.quit();
+if (!app.isPackaged) {
+  try {
+    TARGET_URL = resolveTargetUrl({ env: process.env });
+    ALLOWED_ORIGIN = getAllowedOrigin(TARGET_URL);
+  } catch (error) {
+    console.error('Invalid desktop target URL configuration:', error);
+  }
 }
 
 function createMainWindow() {
@@ -128,6 +165,14 @@ function createMainWindow() {
   });
 
   mainWindow = win;
+  if (diagnostics) {
+    win.webContents.on('console-message', ({ level, message, lineNumber }) => {
+      if (level === 'warning' || level === 'error') {
+        diagnostics.record('renderer-' + level, { message, line: lineNumber });
+      }
+    });
+    win.on('responsive', () => diagnostics.record('responsive'));
+  }
 
   win.once('ready-to-show', () => {
     if (!win.isDestroyed()) win.show();
@@ -175,6 +220,7 @@ function createMainWindow() {
 
   win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3 || win.isDestroyed()) return;
+    diagnostics?.record('load-error', { code: errorCode });
     showRecoveryDialog(win, {
       title: '页面加载失败',
       message: '弗兰肯斯坦界面未能加载',
@@ -184,6 +230,7 @@ function createMainWindow() {
 
   win.webContents.on('render-process-gone', (_event, details) => {
     if (win.isDestroyed() || details.reason === 'clean-exit') return;
+    diagnostics?.record('renderer-gone', { message: details.reason, code: details.exitCode });
     showRecoveryDialog(win, {
       title: '渲染进程异常退出',
       crashed: true,
@@ -194,6 +241,7 @@ function createMainWindow() {
 
   win.on('unresponsive', () => {
     if (win.isDestroyed()) return;
+    diagnostics?.record('unresponsive');
     showRecoveryDialog(win, {
       title: '窗口无响应',
       message: '当前界面暂时没有响应',
@@ -207,7 +255,7 @@ function createMainWindow() {
   return win;
 }
 
-const gotSingleInstanceLock = Boolean(ALLOWED_ORIGIN) && app.requestSingleInstanceLock();
+const gotSingleInstanceLock = (app.isPackaged || Boolean(ALLOWED_ORIGIN)) && app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
@@ -218,7 +266,34 @@ if (!gotSingleInstanceLock) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    if (app.isPackaged) {
+      const { createDiagnostics } = await import('../server/diagnostics.mjs');
+      diagnostics = createDiagnostics(app.getPath('userData'), app.getVersion());
+      diagnostics.record('startup');
+      process.on('uncaughtExceptionMonitor', error => diagnostics.record('main-error', {
+        message: error.code ?? error.name,
+        line: Number(error.stack?.match(/\.mjs:(\d+):/)?.[1]),
+      }));
+      const { startEmbeddedEngine } = await import('./embedded.mjs');
+      const engine = await startEmbeddedEngine(() => mainWindow?.webContents.id, diagnostics);
+      TARGET_URL = engine.origin;
+      ALLOWED_ORIGIN = getAllowedOrigin(TARGET_URL);
+      registerDiagnosticsExport(engine.dbPath);
+      diagnostics.record('ready');
+      let closing = false;
+      app.on('before-quit', (event) => {
+        event.preventDefault();
+        if (closing) return;
+        closing = true;
+        diagnostics.record('shutdown');
+        const timeout = setTimeout(() => app.exit(1), 10000);
+        engine.close().catch(console.error).finally(() => {
+          clearTimeout(timeout);
+          app.exit();
+        });
+      });
+    }
     ipcMain.handle('dialog:pickDirectory', async (event) => {
       assertTrustedIpcSender(event, ALLOWED_ORIGIN);
       const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined;
@@ -245,6 +320,10 @@ if (!gotSingleInstanceLock) {
         createMainWindow();
       }
     });
+  }).catch((error) => {
+    diagnostics?.record('startup-error', { message: error.code ?? error.name });
+    dialog.showErrorBox('无法启动弗兰肯斯坦', '本地引擎启动失败。请检查磁盘空间和用户目录权限。\n' + error.message);
+    app.quit();
   });
 
   app.on('window-all-closed', () => {

@@ -77,7 +77,8 @@ export interface StreamCompletionResult {
 
 export function resolveLocalCliBinary(baseUrl: string): string | null {
   const raw = baseUrl.replace(/^stdio:\/\//i, '').trim();
-  const baseName = path.basename(raw) || 'codex';
+  if (!raw) return null;
+  const baseName = path.basename(raw);
   const candidates = [
     raw,
     path.join(os.homedir(), '.local', 'bin', baseName),
@@ -155,9 +156,24 @@ async function readRedactedError(res: Response, vault: SecretVault, maxChars: nu
   return vault.redact(text).slice(0, maxChars);
 }
 
+function providerBase(provider: ProviderConfig) {
+  return provider.baseUrl.trim().replace(/\/+$/, '');
+}
+
+function fetchModelCatalog(provider: ProviderConfig, secret: string | null, signal: AbortSignal) {
+  const base = providerBase(provider);
+  const headers: Record<string, string> = {};
+  if (provider.protocol === 'anthropic-messages') {
+    headers['anthropic-version'] = '2023-06-01';
+    if (secret) headers['x-api-key'] = secret;
+  } else if (secret) {
+    headers.authorization = `Bearer ${secret}`;
+  }
+  return fetch(`${base}/models`, { method: 'GET', headers, redirect: 'error', signal });
+}
+
 export async function testProviderConnection(
   provider: ProviderConfig,
-  models: ModelConfig[],
   vault: SecretVault,
   candidateSecret?: string,
 ): Promise<ProviderTestResult> {
@@ -165,115 +181,36 @@ export async function testProviderConnection(
   const configError = workBuddyConfigError(provider);
   if (configError) return { ok: false, status: 'error', latencyMs: 0, detail: configError };
 
+  // Local executors expose no catalog. Check the file without running the user's command.
   if (provider.protocol === 'local-cli') {
     const bin = resolveLocalCliBinary(provider.baseUrl);
-    if (!bin) {
-      return {
-        ok: false,
-        status: 'error',
-        latencyMs: Date.now() - t0,
-        detail: `未在本机找到可执行文件（${provider.baseUrl}），请安装对应 CLI 或修改路径`,
-      };
-    }
     try {
-      const version = execFileSync(bin, ['--version'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 4000,
-      })
-        .trim()
-        .split('\n')[0];
+      if (!bin || !fs.statSync(bin).isFile()) throw new Error('Not a file');
+      fs.accessSync(bin, fs.constants.X_OK);
       return {
-        ok: true,
-        status: 'connected',
-        latencyMs: Math.max(1, Date.now() - t0),
-        detail: `本机 CLI 就绪（${path.basename(bin)} ${version || ''}）`.trim(),
+        ok: true, status: 'connected', latencyMs: Math.max(1, Date.now() - t0),
+        detail: `已找到本机可执行文件 ${path.basename(bin)}，未运行命令。`,
       };
     } catch {
       return {
-        ok: true,
-        status: 'connected',
-        latencyMs: Math.max(1, Date.now() - t0),
-        detail: `已检测到本机可执行文件：${bin}`,
+        ok: false, status: 'error', latencyMs: Date.now() - t0,
+        detail: `未在本机找到可执行文件（${provider.baseUrl}），请安装对应 CLI 或修改路径`,
       };
     }
   }
 
   const secret = candidateSecret ?? vault.getSecret(provider.apiKeyRef);
-  const base = provider.baseUrl.trim().replace(/\/+$/, '');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
-
   try {
+    const res = await fetchModelCatalog(provider, secret, controller.signal);
     if (!secret) {
-      const probeUrl =
-        provider.protocol === 'anthropic-messages'
-          ? `${base}/messages`
-          : `${base}/models`;
-      const res = await fetch(probeUrl, {
-        method: 'GET',
-        signal: controller.signal,
-      });
-      const latencyMs = Math.max(1, Date.now() - t0);
-      if (res.status > 0) {
-        return {
-          ok: false,
-          status: 'untested',
-          latencyMs,
-          detail: `网络可达（HTTP ${res.status} · ${latencyMs}ms），尚未配置 API Key，点击「设置密钥」即可直连`,
-        };
-      }
+      await res.body?.cancel();
       return {
-        ok: false,
-        status: 'error',
-        latencyMs,
-        detail: '无法访问接口地址，请检查网络或 Base URL',
+        ok: false, status: 'untested', latencyMs: Math.max(1, Date.now() - t0),
+        detail: `网络可达（HTTP ${res.status}），尚未配置 API Key，请点击「设置密钥」。`,
       };
     }
-
-    if (provider.protocol === 'anthropic-messages') {
-      const refModel = models[0]?.modelId ?? 'claude-3-5-sonnet-latest';
-      const res = await fetch(`${base}/messages`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': secret,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: refModel,
-          max_tokens: 4,
-          messages: [{ role: 'user', content: 'hi' }],
-        }),
-        redirect: candidateSecret === undefined ? 'follow' : 'error',
-        signal: controller.signal,
-      });
-      const latencyMs = Math.max(1, Date.now() - t0);
-      if (res.ok) {
-        return {
-          ok: true,
-          status: 'connected',
-          latencyMs,
-          detail: `Anthropic API 鉴权通过（${latencyMs}ms）`,
-        };
-      }
-      const detail =
-        candidateSecret === undefined
-          ? `接口返回 HTTP ${res.status}：${await readRedactedError(res, vault, 140)}`
-          : formatCredentialError(res.status);
-      return {
-        ok: false,
-        status: 'error',
-        latencyMs,
-        detail,
-      };
-    }
-
-    const res = await fetch(`${base}/models`, {
-      headers: { authorization: `Bearer ${secret}` },
-      redirect: candidateSecret !== undefined || isWorkBuddy(provider) ? 'error' : 'follow',
-      signal: controller.signal,
-    });
     const catalog = res.ok ? await readModelCatalog(res) : null;
     const latencyMs = Math.max(1, Date.now() - t0);
     if (catalog && (catalog.length || !isWorkBuddy(provider))) {
@@ -479,20 +416,10 @@ export async function syncModelsFromProviderEndpoint(
       detail: '尚未配置该服务商的 API Key，请先设置密钥',
     };
   }
-  const base = provider.baseUrl.trim().replace(/\/+$/, '');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const headers: Record<string, string> =
-      provider.protocol === 'anthropic-messages'
-        ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01' }
-        : { authorization: `Bearer ${secret}` };
-    const res = await fetch(`${base}/models`, {
-      method: 'GET',
-      headers,
-      redirect: isWorkBuddy(provider) ? 'error' : 'follow',
-      signal: ctrl.signal,
-    });
+    const res = await fetchModelCatalog(provider, secret, ctrl.signal);
     if (!res.ok) {
       return {
         ok: false,
@@ -513,6 +440,7 @@ export async function syncModelsFromProviderEndpoint(
           : '远端模型目录为空，请检查模型权限。',
       };
     }
+    const base = providerBase(provider);
     // Merge only after the upstream response, so concurrent edits survive.
     const existingModels = getModels();
     const byKey = new Map<string, ModelConfig>();

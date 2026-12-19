@@ -1,3 +1,4 @@
+import { isBeta } from './beta';
 import { AnatomicalSlotId, AnatomicalSlotMeta, ModelConfig, RigPreset, RigSlotAssignment } from '../types/domain';
 
 export const ANATOMICAL_SLOTS: AnatomicalSlotMeta[] = [
@@ -89,7 +90,7 @@ export const SLOT_ORDER_RIGHT: AnatomicalSlotId[] = ['eyes', 'chest', 'left_arm'
 export const ASSEMBLY_PRESET_ID = 'from-scratch';
 export const CUSTOM_PRESET_ID = 'custom';
 
-export const RIG_PRESETS: RigPreset[] = [
+export const RIG_PRESETS: RigPreset[] = isBeta ? [] : [
   {
     id: 'frankenstein-octacore',
     name: '弗兰肯斯坦 · 默认配置',
@@ -175,6 +176,7 @@ export function createEmptyRig(): Record<AnatomicalSlotId, RigSlotAssignment> {
 // A preset is selectable only if every primary assignment resolves to
 // the user's catalog. Never install a placeholder or choose an unrelated model.
 export function availablePresets(models: ModelConfig[]): RigPreset[] {
+  if (isBeta) return [];
   const normalize = (value: string) => value.toLowerCase().replaceAll('.', '-');
   const resolve = (id: string | null) => {
     if (!id) return null;

@@ -18,6 +18,7 @@ export function App() {
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
   const [guideRequested, setGuideRequested] = useState(false);
   const isOnboarding = !onboardingCompleted || guideRequested;
+  const [startAdding, setStartAdding] = useState(false);
   const mode = useAppStore((s) => s.mode);
   const theme = useAppStore((s) => s.theme);
   const hydrateFromBackend = useAppStore((s) => s.hydrateFromBackend);
@@ -30,10 +31,15 @@ export function App() {
     void hydrateFromBackend();
   }, [hydrateFromBackend]);
 
+  useEffect(() => {
+    if (activeNav !== 'providers') setStartAdding(false);
+  }, [activeNav]);
+
   const openGuide = () => transitionWorkspace(() => setGuideRequested(true));
 
   const finishOnboarding = (destination?: NavSection) => {
     transitionWorkspace(() => {
+      setStartAdding(destination === 'providers' && !useAppStore.getState().providers.length);
       if (destination) useAppStore.setState({ activeNav: destination });
       completeOnboarding();
       setGuideRequested(false);
@@ -58,7 +64,7 @@ export function App() {
             <div className="app-content">
               <ErrorBoundary key={activeNav} scopeLabel={activeNav === 'rig' ? '分工工作台' : activeNav === 'providers' ? '模型设置' : activeNav === 'permissions' ? '权限设置' : '回放与评分'}>
                 {activeNav === 'rig' && <RigStudioPage />}
-                {activeNav === 'providers' && <ProvidersPage />}
+                {activeNav === 'providers' && <ProvidersPage startAdding={startAdding} />}
                 {activeNav === 'permissions' && <PermissionsPage />}
                 {activeNav === 'benchmarks' && <BenchmarksPage />}
               </ErrorBoundary>

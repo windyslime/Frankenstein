@@ -1,3 +1,4 @@
+import { isBeta } from '../../data/beta';
 import {
   Activity,
   Calculator,
@@ -169,7 +170,7 @@ function ContextBudgetInput({
   );
 }
 
-export function ProvidersPage() {
+export function ProvidersPage({ startAdding = false }: { startAdding?: boolean } = {}) {
   const providers = useAppStore((s) => s.providers);
   const models = useAppStore((s) => s.models);
   const testProviderConnection = useAppStore((s) => s.testProviderConnection);
@@ -207,7 +208,7 @@ export function ProvidersPage() {
 
   const [pName, setPName] = useState('');
   const [pProtocol, setPProtocol] = useState<ProviderProtocol>('openai-compatible');
-  const [pBaseUrl, setPBaseUrl] = useState('https://api.example.com/v1');
+  const [pBaseUrl, setPBaseUrl] = useState(isBeta ? '' : 'https://api.example.com/v1');
   const [pKeyRef, setPKeyRef] = useState('');
   const [pError, setPError] = useState('');
 
@@ -247,16 +248,20 @@ export function ProvidersPage() {
   const openAddProvider = useCallback(() => {
     setPName('');
     setPProtocol('openai-compatible');
-    setPBaseUrl('https://api.example.com/v1');
+    setPBaseUrl(isBeta ? '' : 'https://api.example.com/v1');
     setPKeyRef(generateUniqueKeyRef(useAppStore.getState().providers));
     setPError('');
     setAddProviderOpen(true);
   }, []);
 
+  useEffect(() => {
+    if (startAdding) openAddProvider();
+  }, [startAdding, openAddProvider]);
+
   const closeAddProvider = useCallback(() => {
     setPName('');
     setPProtocol('openai-compatible');
-    setPBaseUrl('https://api.example.com/v1');
+    setPBaseUrl(isBeta ? '' : 'https://api.example.com/v1');
     setPKeyRef('');
     setPError('');
     setAddProviderOpen(false);
@@ -624,12 +629,13 @@ export function ProvidersPage() {
 
                   <button
                     type="button"
+                    title={activeProvider.protocol === 'local-cli' ? '只检查可执行文件，不运行命令' : '只查询模型目录，不发起对话或导入模型'}
                     disabled={isTesting || savingSecret}
                     onClick={() => void handleTestProvider(activeProvider.id)}
                     className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
                     <Activity className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${isTesting ? 'animate-pulse' : ''}`} aria-hidden="true" />
-                    {isTesting ? '测试中…' : '测试连接'}
+                    {isTesting ? '测试中…' : activeProvider.protocol === 'local-cli' ? '检查路径' : '测试连接'}
                   </button>
 
                   <button
@@ -662,10 +668,10 @@ export function ProvidersPage() {
                   <div className="flex items-center justify-between gap-1 text-[11px] text-[var(--text-muted)]">
                     <div className="flex items-center gap-1">
                       <KeyRound className="h-3 w-3" aria-hidden="true" />
-                      <span>API Key（系统钥匙串）</span>
+                      <span>API Key{isBeta ? '（本机加密保存）' : '（系统钥匙串）'}</span>
                       <InfoTooltip
                         label="密钥保存方式"
-                        content="API Key 存在操作系统钥匙串里，配置文件只保留引用名，导出日志时会自动脱敏。"
+                        content="密钥保存在本机，服务商配置只保留引用名。"
                       />
                     </div>
                     {activeProvider.protocol !== 'local-cli' && (
@@ -702,7 +708,7 @@ export function ProvidersPage() {
                         : 'var(--text-secondary)',
                     }}
                   >
-                    {activeProvider.hasSecret
+                    {isBeta ? (activeProvider.hasSecret ? activeProvider.secretPreview : '尚未设置') : activeProvider.hasSecret
                       ? `${activeProvider.apiKeyRef}（已存入 ${activeProvider.secretPreview}）`
                       : activeProvider.apiKeyRef}
                   </div>
@@ -797,7 +803,7 @@ export function ProvidersPage() {
               {!providerModels.length ? (
                 <p className="text-xs text-[var(--text-muted)]">
                   {activeProvider.protocol === 'local-cli'
-                    ? '测试连接后，添加本地模型。'
+                    ? '检查路径后，添加本地模型。'
                     : activeProvider.hasSecret
                       ? '尚未配置模型。点击「同步模型」获取可用目录，或手动添加模型。'
                       : '尚未配置模型。设置密钥后，点击「同步模型」或手动添加。'}
@@ -1106,17 +1112,17 @@ export function ProvidersPage() {
                   id="np-url"
                   required
                   value={pBaseUrl}
-                  placeholder={pProtocol === 'local-cli' ? 'stdio://codex' : 'https://api.example.com/v1'}
-                  aria-invalid={Boolean(configError)}
+                  placeholder={pProtocol === 'local-cli' ? '填写本地命令路径' : '填写服务商提供的接口地址'}
+                  aria-invalid={Boolean(configError && pBaseUrl)}
                   onChange={(e) => {
                     setPBaseUrl(e.target.value);
                     setPError('');
                   }}
                   className="font-mono-num w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                 />
-                {configError && <p role="alert" className="mt-1 text-[var(--tone-danger-text)]">{configError}</p>}
+                {configError && pBaseUrl && <p role="alert" className="mt-1 text-[var(--tone-danger-text)]">{configError}</p>}
               </div>
-              <div>
+              {!isBeta && <div>
                 <label htmlFor="np-key" className="mb-1 block text-[var(--text-secondary)]">
                   钥匙串引用名
                 </label>
@@ -1132,7 +1138,7 @@ export function ProvidersPage() {
                   className="font-mono-num w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                 />
                 {keyRefError && <p role="alert" className="mt-1 text-[var(--tone-danger-text)]">{keyRefError}</p>}
-              </div>
+              </div>}
               {pError && pError !== configError && pError !== keyRefError && (
                 <p role="alert" className="text-[var(--tone-danger-text)]">{pError}</p>
               )}
@@ -1246,7 +1252,7 @@ export function ProvidersPage() {
                     setMName(e.target.value);
                     setAddModelError('');
                   }}
-                  placeholder="例如：GLM-5-Turbo"
+                  placeholder="填写模型显示名称"
                   className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                 />
               </div>
@@ -1262,7 +1268,7 @@ export function ProvidersPage() {
                     setMId(val);
                     setAddModelError('');
                   }}
-                  placeholder="例如：glm-5-turbo"
+                  placeholder="填写服务商提供的模型 ID"
                   className="font-mono-num w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                 />
               </div>
@@ -1351,7 +1357,7 @@ export function ProvidersPage() {
       <ConfirmDangerDialog
         open={clearSecretTargetId !== null}
         title="确认清除本机保存的密钥？"
-        consequence="清除后将从本机钥匙串移除该服务商的 API Key。如果系统中仍配置了对应环境变量，服务商将继续使用环境变量。"
+        consequence={isBeta ? "清除后需要重新填写该服务商的 API Key。" : "清除后将从本机钥匙串移除该服务商的 API Key。如果系统中仍配置了对应环境变量，服务商将继续使用环境变量。"}
         confirmLabel="确认清除"
         pending={savingSecret}
         onConfirm={() => {

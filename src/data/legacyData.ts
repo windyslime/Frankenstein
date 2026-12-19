@@ -1,15 +1,16 @@
+import { isBeta } from './beta';
 import { ANATOMICAL_SLOTS, createEmptyRig } from './anatomicalSlots';
 import type { BenchmarkRow, ModelConfig, ProviderConfig, TaskRecord } from '../types/domain';
 
 // Only the old installer used bare IDs. Manual and synced entries have their
 // own IDs, even when their display names or remote model IDs match these.
-const starterModels = new Map([
+const starterModels = new Map<string, string>(isBeta ? [] : [
   ['claude-opus-4-6', 'anthropic'], ['gpt-5-2-codex', 'openai'],
   ['deepseek-reasoner', 'deepseek'], ['deepseek-chat', 'deepseek'],
   ['glm-5', 'zhipu'], ['qwen3-max-coder', 'bailian'],
   ['minimax-m4', 'minimax'], ['codex-local-cli', 'local-cli'],
 ]);
-const starterLatencies = new Map([
+const starterLatencies = new Map<string, number>(isBeta ? [] : [
   ['anthropic', 280], ['openai', 245], ['deepseek', 190], ['zhipu', 215],
   ['bailian', 210], ['minimax', 230], ['local-cli', 65],
 ]);

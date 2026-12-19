@@ -29,7 +29,7 @@ import {
 import { FrankensteinDatabase } from './db';
 import { loadWorkBuddyModelIds } from './localWorkBuddy';
 import crypto from 'node:crypto';
-import { SecretVault, normalizeSecretKey } from './keychain';
+import { SecretVault, normalizeSecretKey, type SecretStorage } from './keychain';
 import { FrankensteinOrchestrator } from './orchestrator';
 import { buildModelSkillSummaries } from './scoring';
 import { inspectWorkspace } from './workspace';
@@ -44,6 +44,8 @@ export interface CreateServerOptions {
   workBuddyModelIds?: readonly string[];
   allowedOrigins?: readonly string[];
   authToken?: string;
+  secretStorage?: SecretStorage;
+  diagnostics?: Pick<ReturnType<typeof import('./diagnostics').createDiagnostics>, 'record'>;
 }
 
 class HttpError extends Error {
@@ -174,7 +176,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
   const workBuddyModelIds = options.serveDist || process.env.NODE_ENV === 'production'
     ? undefined : options.workBuddyModelIds;
   const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace, workBuddyModelIds);
-  const vault = new SecretVault(db.dataDir);
+  const vault = new SecretVault(db.dataDir, options.secretStorage);
   const orchestrator = new Engine(db, vault);
   const sseClients = new Set<http.ServerResponse>();
 
@@ -601,8 +603,8 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
             sendJson(res, 400, { ok: false, storedInKeychain: false, detail: '请选择服务商并输入 API Key。' });
             return;
           }
-          const models = db.getModels().filter((model) => model.providerId === providerId);
-          const result = await testProviderConnection(provider, models, vault, secret);
+          const result = await testProviderConnection(provider, vault, secret);
+          options.diagnostics?.record('connection', { outcome: result.status, ms: result.latencyMs });
           if (!result.ok) {
             sendJson(res, 422, { ok: false, storedInKeychain: false, detail: result.detail });
             return;
@@ -634,8 +636,8 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
           sendJson(res, 404, { error: 'Provider not found' });
           return;
         }
-        const pModels = db.getModels().filter((m) => m.providerId === providerId);
-        const result = await testProviderConnection(provider, pModels, vault);
+        const result = await testProviderConnection(provider, vault);
+        options.diagnostics?.record('connection', { outcome: result.status, ms: result.latencyMs });
         if (!sameEndpoint(provider)) {
           sendJson(res, 409, { ok: false, detail: '服务商配置已更改。请刷新后重试。' });
           return;
@@ -1068,6 +1070,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
+      options.diagnostics?.record('engine-error', { status, message: err instanceof Error ? err.name : '' });
       const msg = vault.redact(err instanceof Error ? err.message : String(err));
       sendJson(res, status, { error: msg });
     }

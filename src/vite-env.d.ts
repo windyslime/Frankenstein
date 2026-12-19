@@ -7,6 +7,7 @@ declare module '*.svg?raw' {
 
 interface FrankensteinDesktopBridge {
   isElectron: boolean;
+  exportDiagnostics?: () => Promise<void>;
   pickDirectory: () => Promise<string | null>;
 }
 

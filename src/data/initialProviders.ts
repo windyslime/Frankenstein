@@ -1,6 +1,7 @@
+import { isBeta } from './beta';
 import { ProviderConfig } from '../types/domain';
 
-export const INITIAL_PROVIDERS: ProviderConfig[] = [
+export const INITIAL_PROVIDERS: ProviderConfig[] = isBeta ? [] : [
   {
     id: 'anthropic',
     name: 'Anthropic',

@@ -72,6 +72,33 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
     }
   };
 
+  if (!providers.length) {
+    return (
+      <main className="onboarding" aria-labelledby="onboarding-title">
+        <div className="onboarding-content">
+          <div className="onboarding-intro">
+            <h1 id="onboarding-title" ref={heading} tabIndex={-1}>欢迎使用弗兰肯斯坦</h1>
+            <p>从你自己的模型开始。这里没有预设服务商或模型，你也可以先浏览工作台。</p>
+          </div>
+          <ol className="onboarding-setup">
+            <li><Plug aria-hidden="true" /><div><strong>添加服务商</strong><p>选择协议，填写接口地址，保存后再设置自己的 API Key。</p></div></li>
+            <li><Network aria-hidden="true" /><div><strong>添加模型</strong><p>从服务商同步目录，或手动填写模型 ID。</p></div></li>
+            <li><MessageSquare aria-hidden="true" /><div><strong>开始会话</strong><p>在分工中指定主控模型，再选择项目并创建任务。</p></div></li>
+          </ol>
+          <div className="onboarding-actions">
+            <button type="button" className="chrome-button" onClick={() => onFinish()}>暂时跳过</button>
+            <button type="button" className="chrome-button primary-button" disabled={!backendConnected}
+              onClick={() => onFinish('providers')}>添加服务商 <ArrowRight size={16} aria-hidden="true" /></button>
+          </div>
+          {!backendConnected && <div className="onboarding-engine" role="status">
+            正在连接本地引擎…
+            <button type="button" onClick={() => void hydrateFromBackend()}>重试连接</button>
+          </div>}
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="onboarding" aria-labelledby="onboarding-title">
       <div className="onboarding-content">
@@ -90,7 +117,7 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
           <>
             <div className="onboarding-intro">
               <h1 id="onboarding-title" ref={heading} tabIndex={-1}>服务商已连接</h1>
-              <p>{connectedProvider} 连接测试通过，API Key 已保存。{catalogNotice || '请在模型设置中同步目录或手动添加模型。'}</p>
+              <p>{connectedProvider} 的模型目录可访问，API Key 已保存。对话权限需在实际使用时确认。{catalogNotice || '请在模型设置中同步目录或手动添加模型。'}</p>
             </div>
             <div className="onboarding-destinations">
               <button type="button" onClick={() => onFinish('providers')}>
@@ -114,7 +141,7 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
           <>
             <div className="onboarding-intro">
               <h1 id="onboarding-title" ref={heading} tabIndex={-1}>欢迎使用弗兰肯斯坦</h1>
-              <p>连接一个模型服务商，之后就可以在分工里安排模型，并在会话里交代任务。</p>
+              <p>测试只查询服务商的模型目录，不发起对话。保存后可在模型设置中管理模型。</p>
             </div>
 
             <form noValidate className="onboarding-form" onSubmit={(event) => void connect(event)} aria-busy={saving}>

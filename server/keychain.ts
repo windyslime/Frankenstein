@@ -44,13 +44,19 @@ export function normalizeSecretKey(apiKeyRef: string): string {
   return key;
 }
 
+export interface SecretStorage {
+  isEncryptionAvailable(): boolean;
+  encryptString(value: string): Buffer;
+  decryptString(value: Buffer): string;
+}
+
 export class SecretVault {
   private readonly fallbackFile: string;
   private readonly knownSecrets = new Set<string>();
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, private readonly storage?: SecretStorage) {
     fs.mkdirSync(dataDir, { recursive: true });
-    this.fallbackFile = path.join(dataDir, 'secrets.json');
+    this.fallbackFile = path.join(dataDir, storage ? 'secrets.encrypted.json' : 'secrets.json');
   }
 
   private readFallbackMap(): Record<string, string> {
@@ -92,10 +98,18 @@ export class SecretVault {
       return { storedInKeychain: false };
     }
 
+    if (this.storage) {
+      if (!this.storage.isEncryptionAvailable()) throw new Error('系统加密服务不可用，未保存密钥。');
+      const map = this.readFallbackMap();
+      map[keyName] = this.storage.encryptString(trimmed).toString('base64');
+      this.writeFallbackMap(map);
+      this.knownSecrets.add(trimmed);
+      return { storedInKeychain: false };
+    }
     this.knownSecrets.add(trimmed);
     let storedInKeychain = false;
 
-    if (process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
+    if (!this.storage && process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
       try {
         execFileSync(
           '/usr/bin/security',
@@ -136,7 +150,7 @@ export class SecretVault {
     const keyName = normalizeSecretKey(apiKeyRef);
     const existing = this.getSecret(apiKeyRef);
     if (existing) this.knownSecrets.delete(existing);
-    if (process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
+    if (!this.storage && process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
       try {
         execFileSync(
           '/usr/bin/security',
@@ -164,6 +178,18 @@ export class SecretVault {
 
   getSecret(apiKeyRef: string): string | null {
     const keyName = normalizeSecretKey(apiKeyRef);
+    // The installed app must never inherit development credentials.
+    if (this.storage) {
+      const value = this.readFallbackMap()[keyName];
+      if (!value) return null;
+      try {
+        const secret = this.storage.decryptString(Buffer.from(value, 'base64'));
+        if (secret) this.knownSecrets.add(secret);
+        return secret || null;
+      } catch {
+        return null;
+      }
+    }
     if (isAllowedEnvSecretKey(apiKeyRef, keyName)) {
       const envVal = process.env[keyName]?.trim();
       if (envVal) {
@@ -172,7 +198,7 @@ export class SecretVault {
       }
     }
 
-    if (process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
+    if (!this.storage && process.platform === 'darwin' && !process.env.FRANKENSTEIN_DISABLE_KEYCHAIN) {
       try {
         const out = execFileSync(
           '/usr/bin/security',

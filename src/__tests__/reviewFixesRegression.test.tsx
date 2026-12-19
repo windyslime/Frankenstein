@@ -194,7 +194,7 @@ describe('Security, kernel, migration & UI review fixes', () => {
     vault.setSecret('KEYCHAIN://BOUNDARY_KEY', secret);
 
     const server = http.createServer((req, res) => {
-      if (req.url?.includes('/messages')) {
+      if (req.url?.includes('/models')) {
         res.writeHead(500, { 'content-type': 'text/plain' });
         res.end(`${'x'.repeat(132)}${secret} tail`);
         return;
@@ -212,7 +212,7 @@ describe('Security, kernel, migration & UI review fixes', () => {
         baseUrl: base,
         apiKeyRef: 'KEYCHAIN://BOUNDARY_KEY',
       };
-      const testRes = await testProviderConnection(anthropic, [], vault);
+      const testRes = await testProviderConnection(anthropic, vault);
       expect(testRes.ok).toBe(false);
       expect(testRes.detail).not.toContain('MYSECRET');
 

@@ -1,5 +1,6 @@
-import { BookOpenText, CircleHelp, CodeXml, Moon, Shield, Sun } from 'lucide-react';
+import { BookOpenText, CircleHelp, CodeXml, FileArchive, Moon, Shield, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { isBeta } from '../../data/beta';
 import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { useAppStore } from '../../store/useAppStore';
 import { InfoTooltip } from '../ui/InfoTooltip';
@@ -18,6 +19,8 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
   const nextTheme = theme === 'dark' ? '浅色' : '深色';
   const themeHint = inStudio ? `将会话等其他页面切到${nextTheme}，分工页外观固定` : `切到${nextTheme}`;
   const [feedback, setFeedback] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportFailed, setExportFailed] = useState(false);
   useEffect(() => {
     if (!inStudio || !feedback) {
       setFeedback('');
@@ -95,6 +98,26 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
       )}
 
       <div className="app-titlebar-actions app-no-drag">
+        {isBeta && desktop?.exportDiagnostics && (
+          <button
+            type="button"
+            className="chrome-button"
+            aria-label="导出诊断日志"
+            title="将脱敏诊断日志保存为 ZIP，仅保存在本机，不会自动上传"
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              setExportFailed(false);
+              try { await desktop.exportDiagnostics?.(); }
+              catch { setExportFailed(true); }
+              finally { setExporting(false); }
+            }}
+          >
+            <FileArchive size={15} aria-hidden="true" />
+            <span>{exporting ? '导出中…' : '导出日志'}</span>
+          </button>
+        )}
+        {exportFailed && <span role="alert" className="theme-feedback">无法导出日志，请检查磁盘空间和目录权限后重试。</span>}
         {!isOnboarding && (
           <>
             <button
