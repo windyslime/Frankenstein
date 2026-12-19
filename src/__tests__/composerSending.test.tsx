@@ -250,3 +250,28 @@ it('keeps the draft and does not submit without a receipt for the current rules'
   expect(input()).toHaveValue('尚未核对权限');
   expect(screen.getByRole('alert')).toHaveTextContent('未确认权限与角色版本');
 });
+
+it.each(['model', 'provider', 'catalog'])('blocks fallback after removing the chosen coordinator via %s', async (via) => {
+  const original = { ...first, id: 'anthropic:original' };
+  useAppStore.setState({ tasks: [{ ...task, coordinatorModelId: original.id }], models: [original, next] });
+  const fetcher = vi.fn(async (url: string) => Response.json(url.endsWith('/sync-models')
+    ? { ok: true, models: [original] }
+    : { ok: true, configuration: 'a'.repeat(64) }));
+  vi.stubGlobal('fetch', fetcher);
+  render(<WorkbenchPage />);
+  edit('保留输入');
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: next.id } });
+  await act(async () => {
+    const state = useAppStore.getState();
+    if (via === 'model') state.deleteModel(next.id);
+    else if (via === 'provider') state.deleteProvider(next.providerId);
+    else await state.syncProviderModels(next.providerId);
+    await useAppStore.getState().sendUserMessage(task.id);
+  });
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/messages'))).toHaveLength(0);
+  expect(screen.getByText(/所选主控模型不可用/)).toBeVisible();
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect(input()).toHaveValue('保留输入');
+  fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: original.id } });
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+});

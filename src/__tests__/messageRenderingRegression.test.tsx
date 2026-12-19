@@ -5,7 +5,7 @@ import { ConversationStream } from '../features/workbench/ConversationStream';
 import { DeliveryDetails } from '../features/workbench/DeliveryDetails';
 import { RightInspectorPane } from '../features/workbench/RightInspectorPane';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
-import { useAppStore } from '../store/useAppStore';
+import { draftKey, useAppStore } from '../store/useAppStore';
 import type { TaskRecord } from '../types/domain';
 import { INITIAL_TASKS } from './initialTasks';
 import { INITIAL_MODELS } from './models';
@@ -252,4 +252,33 @@ it('disables empty custom interview confirm button and prevents fetch', () => {
   expect(confirmBtn).toBeDisabled();
   fireEvent.change(screen.getByLabelText('补充其他要求'), { target: { value: '自定义目标' } });
   expect(confirmBtn).toBeEnabled();
+});
+
+it('guides an unverified legacy verdict back to a draft without publishing or spending a turn', () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal('fetch', fetcher);
+  const task: TaskRecord = {
+    ...baseTask, workspacePath: '/current', projectStartSeq: 2,
+    stream: [
+      { id: 'past', seq: 1, kind: 'user', timestamp: '09:30', content: '旧工作区需求' },
+      { id: 'request', seq: 2, kind: 'user', timestamp: '10:00', content: '修复导出' },
+      { id: 'legacy', seq: 3, kind: 'verdict', timestamp: '10:01', verdict: {
+        reviewFindings: { blockers: 0, suggestions: 0 }, verificationCommand: 'pnpm test',
+        exitCode: 0, passedCases: 1, totalCases: 1, recommendation: '已完成', merged: false,
+      } },
+    ],
+  };
+  useAppStore.setState({ tasks: [task] });
+  const view = render(<ConversationStream task={task} onOpenEvidence={() => {}} />);
+  expect(screen.queryByRole('button', { name: '写入本地文件' })).toBeNull();
+  expect(screen.getByText(/旧版结果.*重新验证/)).toBeVisible();
+  const restore = () => screen.queryByRole('button', { name: '将需求填入草稿' });
+  fireEvent.click(restore()!);
+  const key = draftKey(task);
+  expect(useAppStore.getState().drafts[key]?.text).toBe('修复导出');
+  expect(restore()).toBeNull();
+  act(() => useAppStore.getState().setDraft(task.id, ''));
+  view.rerender(<ConversationStream task={{ ...task, projectStartSeq: 4 }} onOpenEvidence={() => {}} />);
+  expect(restore()).toBeNull();
+  expect(fetcher).not.toHaveBeenCalled();
 });

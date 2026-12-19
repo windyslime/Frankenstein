@@ -86,6 +86,7 @@ export interface AppState {
   theme: ThemeMode;
   onboardingCompleted: boolean;
   backendConnected: boolean;
+  backendReconnecting: boolean;
   supportsModelEdits: boolean;
   workBuddyModelIds?: readonly string[];
   activeWorkspacePath: string;
@@ -269,8 +270,11 @@ function pruneCatalogReferences(
     }
   }
   const nextCoordinators: Record<string, string | undefined> = {};
+  // An unavailable selection must still override the previous coordinator.
+  // The composer keeps the draft and asks the user to choose again.
+  const taskIds = new Set(state.tasks.map(t => t.id));
   for (const [taskId, modelId] of Object.entries(state.nextCoordinators)) {
-    if (modelId && validIds.has(modelId)) nextCoordinators[taskId] = modelId;
+    if (modelId && (validIds.has(modelId) || taskIds.has(taskId))) nextCoordinators[taskId] = modelId;
   }
   return {
     rigSlots: nextSlots,
@@ -331,9 +335,28 @@ function applyTaskUpdate(state: AppState, updated: TaskRecord) {
 
 let activeEventSource: EventSource | null = null;
 let hydrateSeq = 0;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let retryDelay = 1_000;
+
+function cancelBootstrap() {
+  hydrateSeq++;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = undefined;
+}
+
+function scheduleBootstrap() {
+  if (reconnectTimer !== undefined) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    const state = useAppStore.getState();
+    if (state.backendReconnecting) void state.hydrateFromBackend();
+  }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 30_000);
+}
+
 let workspaceSwitchSeq = 0;
 let remoteMutationDepth = 0;
-let needsReconnectSync = false;
+const reconnectNotice = '本地引擎正在重连，请稍后重试。';
 let customProviderSeq = 0;
 const testSeqByProvider = new Map<string, number>();
 const syncSeqByProvider = new Map<string, number>();
@@ -408,6 +431,7 @@ export const useAppStore = create<AppState>()(
       theme: 'light',
       onboardingCompleted: false,
       backendConnected: false,
+      backendReconnecting: false,
       supportsModelEdits: false,
       activeWorkspacePath: '',
       defaultWorkspacePath: '',
@@ -468,9 +492,15 @@ export const useAppStore = create<AppState>()(
       completeOnboarding: () => set({ onboardingCompleted: true }),
 
       hydrateFromBackend: async () => {
-        const seq = ++hydrateSeq;
+        cancelBootstrap();
+        const seq = hydrateSeq;
         const data = await fetchBootstrap();
-        if (!data || seq !== hydrateSeq) return;
+        if (seq !== hydrateSeq) return;
+        if (!data?.settings || !Array.isArray(data.tasks) || !Array.isArray(data.models) ||
+            !Array.isArray(data.providers) || !data.rigSlots || !Array.isArray(data.benchmarks)) {
+          if (get().backendReconnecting) scheduleBootstrap();
+          return;
+        }
         // Older running daemons may still send starter data until restarted.
         const catalog = cleanCatalog(data);
         // Older sessions used the daemon default. Resolve it before another
@@ -487,6 +517,7 @@ export const useAppStore = create<AppState>()(
         withRemoteMutation(() => {
           set((state) => ({
             backendConnected: true,
+            backendReconnecting: false,
             supportsModelEdits: Boolean(data.supportsModelEdits),
             workBuddyModelIds: data.workBuddyModelIds,
             defaultWorkspacePath: data.settings.workspacePath,
@@ -501,7 +532,6 @@ export const useAppStore = create<AppState>()(
           }));
         });
 
-        needsReconnectSync = false;
         if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
           activeEventSource?.close();
           const es = new EventSource('/api/events');
@@ -541,19 +571,20 @@ export const useAppStore = create<AppState>()(
           });
           es.onopen = () => {
             if (activeEventSource !== es) return;
-            const shouldResync = needsReconnectSync;
-            needsReconnectSync = false;
-            if (shouldResync) {
+            if (get().backendReconnecting) {
               void get().hydrateFromBackend();
             } else {
+              retryDelay = 1_000;
               withRemoteMutation(() => set({ backendConnected: true }));
             }
           };
 
           es.onerror = () => {
             if (activeEventSource !== es) return;
-            needsReconnectSync = true;
-            withRemoteMutation(() => set({ backendConnected: false }));
+            cancelBootstrap();
+            withRemoteMutation(() => set({ backendConnected: false, backendReconnecting: true }));
+            // A closed stream will not reconnect on its own.
+            if (es.readyState != null && es.readyState === EventSource.CLOSED) scheduleBootstrap();
           };
 
           es.addEventListener('task_updated', (ev) => {
@@ -1131,6 +1162,10 @@ export const useAppStore = create<AppState>()(
         })),
 
       clearRoleMemory: async (taskId, roleKey) => {
+        if (get().backendReconnecting) {
+          set(s => ({ memoryErrors: { ...s.memoryErrors, [taskId]: reconnectNotice } }));
+          return { ok: false, error: reconnectNotice };
+        }
         if (get().backendConnected) {
           const target = get().tasks.find((t) => t.id === taskId);
           const result = await apiClearTaskMemories(taskId, roleKey);
@@ -1182,6 +1217,7 @@ export const useAppStore = create<AppState>()(
       }),
 
       editTaskHistory: async (taskId, edit) => {
+        if (get().backendReconnecting) return reconnectNotice;
         const { tasks, backendConnected } = get();
         const target = tasks.find(t => t.id === taskId);
         if (!target) return '会话不存在';
@@ -1202,6 +1238,9 @@ export const useAppStore = create<AppState>()(
 
       createNewTask: async (title, isolated, retry) => {
         const state = get();
+        // Only a standalone preview can create in-memory sessions. Reconnecting
+        // replaces the task list with the daemon's authoritative snapshot.
+        if (state.backendReconnecting) return { ok: false, error: reconnectNotice };
         const active = findActiveTask(state.tasks, state.activeTaskId, state.mode);
         let wsPath = retry?.workspacePath || active?.workspacePath || state.activeWorkspacePath || undefined;
         if (isolated && !retry?.workspacePath) {
@@ -1622,6 +1661,10 @@ export const useAppStore = create<AppState>()(
       resetPolicyRules: () => set({ policyRules: INITIAL_POLICY_RULES }),
 
       resetModelScores: async (modelId) => {
+        if (get().backendReconnecting) {
+          set({ scoreResetState: { pending: false, error: reconnectNotice } });
+          return { ok: false, error: reconnectNotice };
+        }
         if (get().backendConnected) {
           if (get().scoreResetState.pending) {
             return { ok: false, error: '正在重置评分，请稍候。' };
@@ -1711,6 +1754,7 @@ function flushPendingSync(keepalive = false) {
 if (typeof window !== 'undefined') {
   const onBeforeUnload = () => {
     flushPendingSync(true);
+    cancelBootstrap();
     activeEventSource?.close();
     activeEventSource = null;
   };
@@ -1722,6 +1766,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('online', onOnline);
   import.meta.hot?.dispose(() => {
+    cancelBootstrap();
     window.removeEventListener('beforeunload', onBeforeUnload);
     window.removeEventListener('online', onOnline);
     activeEventSource?.close();

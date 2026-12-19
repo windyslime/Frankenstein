@@ -48,9 +48,23 @@ function writeSavedBounds(win) {
   }
 }
 
-function showRecoveryDialog(win, { title, message, detail, canWait = false }) {
+function loadApp(win) {
+  win.loadURL(TARGET_URL).catch((error) => {
+    if (error?.errno === -3 || error?.code === 'ERR_ABORTED') return;
+    showRecoveryDialog(win, {
+      title: '无法启动界面',
+      message: '加载桌面应用地址失败',
+      detail: String(error?.message || error),
+    });
+  });
+}
+
+// Electron can both emit did-fail-load and reject loadURL for one navigation.
+const recovering = new WeakSet();
+async function showRecoveryDialog(win, { title, message, detail, canWait = false }) {
+  if (win.isDestroyed() || recovering.has(win)) return;
+  recovering.add(win);
   const buttons = canWait ? ['重新加载', '继续等待', '退出'] : ['重新加载', '退出'];
-  const cancelId = canWait ? 1 : 1;
   const options = {
     type: 'error',
     title,
@@ -58,18 +72,20 @@ function showRecoveryDialog(win, { title, message, detail, canWait = false }) {
     detail,
     buttons,
     defaultId: 0,
-    cancelId,
+    cancelId: 1,
   };
-  const promise = win && !win.isDestroyed()
-    ? dialog.showMessageBox(win, options)
-    : dialog.showMessageBox(options);
-  promise.then(({ response }) => {
-    if (response === 0 && win && !win.isDestroyed()) {
-      win.loadURL(TARGET_URL).catch(() => {});
-    } else if ((!canWait && response === 1) || (canWait && response === 2)) {
-      app.quit();
-    }
-  }).catch(() => {});
+  let response;
+  try {
+    ({ response } = await dialog.showMessageBox(win, options));
+  } catch (error) {
+    console.error('Unable to show recovery dialog', error);
+    return;
+  } finally {
+    recovering.delete(win);
+  }
+  if (win.isDestroyed()) return;
+  if (response === 0) loadApp(win);
+  else if (response === buttons.length - 1) app.quit();
 }
 
 let TARGET_URL;
@@ -176,14 +192,7 @@ function createMainWindow() {
     });
   });
 
-  win.loadURL(TARGET_URL).catch((error) => {
-    if (win.isDestroyed()) return;
-    showRecoveryDialog(win, {
-      title: '无法启动界面',
-      message: '加载桌面应用地址失败',
-      detail: String(error?.message || error),
-    });
-  });
+  loadApp(win);
 
   return win;
 }

@@ -352,3 +352,92 @@ it('ignores a memory clearance response after the workspace changes', async () =
   await pending;
   expect(useAppStore.getState().tasks[0]).toBe(moved);
 });
+
+async function connectSessionStore() {
+  const state = useAppStore.getState();
+  const snapshot = {
+    providers: state.providers, models: state.models, tasks: state.tasks, rigSlots: state.rigSlots,
+    policyRules: state.policyRules, benchmarks: [], workspace: null,
+    settings: {
+      mode: state.mode, activePermissionTier: state.activePermissionTier,
+      activePresetId: state.activePresetId, activeTaskId: state.activeTaskId,
+      workspacePath: state.activeWorkspacePath,
+    },
+  };
+  const fetcher = vi.fn(async (_url: string) => Response.json(snapshot));
+  vi.stubGlobal('fetch', fetcher);
+  const sources: Stream[] = [];
+  class Stream extends EventTarget {
+    static CLOSED = 2;
+    readyState = 1;
+    onerror?: () => void;
+    onopen?: () => void;
+    close = vi.fn();
+    constructor() { super(); sources.push(this); }
+  }
+  vi.stubGlobal('EventSource', Stream);
+  await state.hydrateFromBackend();
+  expect(useAppStore.getState().backendConnected).toBe(true);
+  sources[0].onopen?.();
+  return { source: sources[0], sources, fetcher };
+}
+
+it('keeps the new session form intact instead of accepting a volatile task during a disconnect', async () => {
+  const { source, fetcher } = await connectSessionStore();
+  render(<WorkbenchPage />);
+  fireEvent.click(screen.getByRole('button', { name: '新建会话' }));
+  fireEvent.change(screen.getByLabelText('新会话标题'), { target: { value: '重连后保存' } });
+  act(() => source.onerror?.());
+  const before = useAppStore.getState().tasks;
+  await act(async () => {
+    expect(await useAppStore.getState().createNewTask('重连后保存')).toMatchObject({ ok: false });
+    expect(await useAppStore.getState().createNewTask('重连后保存', true)).toMatchObject({ ok: false });
+  });
+  expect(useAppStore.getState().tasks).toBe(before);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: '新建' })).toBeDisabled();
+  await act(async () => source.onopen?.());
+  expect(screen.getByLabelText('新会话标题')).toHaveValue('重连后保存');
+  expect(screen.getByRole('button', { name: '新建' })).toBeEnabled();
+});
+
+it('retries a failed bootstrap without another open event and stops after recovery', async () => {
+  vi.useFakeTimers();
+  const { source, sources, fetcher } = await connectSessionStore();
+  source.onerror?.();
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }))
+    .mockRejectedValueOnce(new Error('daemon starting'));
+  source.onopen?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(useAppStore.getState().backendConnected).toBe(false);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(useAppStore.getState().backendConnected).toBe(true);
+  expect(sources).toHaveLength(2);
+  expect(source.close).toHaveBeenCalledOnce();
+  source.onerror?.();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(useAppStore.getState().backendConnected).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it('reopens a permanently closed stream and cancels a scheduled retry on an earlier recovery', async () => {
+  vi.useFakeTimers();
+  const { source, sources, fetcher } = await connectSessionStore();
+  source.readyState = EventSource.CLOSED;
+  source.onerror?.();
+  await vi.advanceTimersByTimeAsync(1_100);
+  expect(sources).toHaveLength(2);
+  expect(useAppStore.getState().backendConnected).toBe(true);
+  sources[1].onopen?.();
+  sources[1].onerror?.();
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  sources[1].onopen?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(useAppStore.getState().backendConnected).toBe(false);
+  window.dispatchEvent(new Event('online'));
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(sources).toHaveLength(3);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(useAppStore.getState().backendConnected).toBe(true);
+});

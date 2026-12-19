@@ -26,6 +26,7 @@ export function WorkbenchPage() {
   const switchWorkspacePath = useAppStore((s) => s.switchWorkspacePath);
   const createAndSwitchWorkspace = useAppStore((s) => s.createAndSwitchWorkspace);
   const syncError = useAppStore((s) => s.syncError);
+  const reconnecting = useAppStore((s) => s.backendReconnecting);
   const clearSyncError = useAppStore((s) => s.clearSyncError);
   const resolvedHeadModelId = useAppStore((s) => {
     const t = findActiveTask(s.tasks, s.activeTaskId, s.mode);
@@ -99,7 +100,7 @@ export function WorkbenchPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting || !newTitle.trim()) return;
+    if (reconnecting || submitting || !newTitle.trim()) return;
     const seq = ++createSeqRef.current;
     const startMode = mode;
     setSubmitting(true);
@@ -236,8 +237,9 @@ export function WorkbenchPage() {
         {createError}。{reservation?.workspacePath ? `重试将使用目录 ${reservation.workspacePath}`
           : createIsolatedDir ? '请修改标题或重试。' : `确认使用当前目录 ${activeWorkspacePath || '（尚未选择）'}？`}
       </p>}
+      {reconnecting && <p role="status">本地引擎正在重连，连接恢复后可新建会话。</p>}
       <button type="submit" className="chrome-button primary-button"
-        disabled={submitting || !newTitle.trim() || Boolean(createError && !reservation && !createIsolatedDir && !activeWorkspacePath)}>
+        disabled={reconnecting || submitting || !newTitle.trim() || Boolean(createError && !reservation && !createIsolatedDir && !activeWorkspacePath)}>
         {submitting ? '创建中…' : !createError ? '新建' : reservation ? '重试保存会话'
           : createIsolatedDir ? '重试创建独立目录' : '确认使用当前目录并新建'}
       </button>

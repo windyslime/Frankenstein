@@ -16,13 +16,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { InfoTooltip } from '../../components/ui/InfoTooltip';
 import { DeliveryDetails } from './DeliveryDetails';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { ACTION_SKILL_SHORT_LABELS } from '../../data/modelCharacters';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
-import { coordinatorForTask, useAppStore, useAvailableModels } from '../../store/useAppStore';
+import { coordinatorForTask, draftKey, useAppStore, useAvailableModels } from '../../store/useAppStore';
 import { StreamItem, TaskRecord } from '../../types/domain';
 
 interface ConversationStreamProps {
@@ -38,7 +37,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   const availModels = useAvailableModels();
   const connected = useAppStore((s) => s.backendConnected);
   const send = useAppStore((s) => s.sends[task.id]);
-  const mergeRequests = useAppStore((s) => s.mergeRequests);
+  const hasDraft = useAppStore(s => Boolean(s.drafts[draftKey(task)]?.text));
   const coordinatorId = useAppStore((s) => coordinatorForTask(s, task));
   const coordinator = availModels.find((m) => m.id === coordinatorId);
   const canAct = connected && Boolean(coordinator) && !task.running && !send?.pending;
@@ -47,7 +46,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
   const decisions = useAppStore(s => s.permissionRequests);
   const sending = useAppStore(s=>!!s.changingRun[task.id] || !!s.sends[task.id]?.pending);
   const resolvePermissionRequest = useAppStore((s) => s.resolvePermissionRequest);
-  const mergeVerdictPatch = useAppStore((s) => s.mergeVerdictPatch);
+  const setDraft = useAppStore(s => s.setDraft);
 
   const [filter, setFilter] = useState<StreamFilter>('all');
   const [expandedSummaryIds, setExpandedSummaryIds] = useState<
@@ -57,7 +56,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
     Record<string, 'once' | 'task'>
   >({});
   const [customInterview, setCustomInterview] = useState<Record<string, string>>({});
-  const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
+  const lastRequest = task.stream.filter(i => i.kind === 'user' && i.seq >= (task.projectStartSeq ?? 0)).at(-1);
+  const lastVerdict = task.stream.filter(i => i.kind === 'verdict').at(-1);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const followingLatest = useRef(true);
@@ -671,7 +671,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'verdict' && item.verdict) {
               const v = item.verdict;
-              const mergeReq = mergeRequests[task.id + '/' + item.id];
+              const previousRequest = item === lastVerdict && lastRequest && lastRequest.seq < item.seq
+                ? lastRequest.content : undefined;
               const verdictOk = v.delivery
                 ? v.delivery.candidates.some(c => c.id === v.delivery?.selected && c.passed)
                 : v.exitCode === 0 && v.passedCases >= v.totalCases && v.reviewFindings.blockers === 0;
@@ -722,21 +723,17 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                         已写入本地文件
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={Boolean(mergeReq?.pending) || !connected}
-                        onClick={() => setMergeTargetId(item.id)}
-                        className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
-                      >
-                        写入本地文件
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>旧版结果缺少可发布的快照。请核对需求并重新发送，完成重新验证后再写入。</span>
+                        {previousRequest?.trim() && !hasDraft && !task.running && !sending && !task.runtime?.recovery && (
+                          <button type="button" className="chrome-button"
+                            onClick={() => setDraft(task.id, previousRequest, task.workspacePath)}>
+                            将需求填入草稿
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
-                  {mergeReq?.error && (
-                    <p role="alert" className="mt-2 break-words text-[11px] text-[var(--tone-danger-text)]">
-                      {mergeReq.error}
-                    </p>
-                  )}
                 </div>
               );
             }
@@ -823,29 +820,6 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
           })}
         </div>
       </div>
-
-      <ConfirmDangerDialog
-        open={mergeTargetId !== null}
-        pending={Boolean(mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.pending)}
-        title="确认将改动写入本地项目？"
-        consequence={
-          mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.error
-            ? `写入失败：${mergeRequests[task.id + '/' + mergeTargetId]!.error}。会把工作区 ${task.workspaceLabel} 中的文件改动确认合并到本地项目目录，并清理临时工作区。请确认已查看代码改动与测试结果。`
-            : `会把工作区 ${task.workspaceLabel} 中的文件改动确认合并到本地项目目录，并清理临时工作区。请确认已查看代码改动与测试结果。`
-        }
-        confirmLabel="写入本地"
-        onConfirm={() => {
-          if (!mergeTargetId || mergeRequests[task.id + '/' + mergeTargetId]?.pending) return;
-          const targetId = mergeTargetId;
-          void mergeVerdictPatch(task.id, targetId).then((res) => {
-            if (res.ok) setMergeTargetId((curr) => (curr === targetId ? null : curr));
-          });
-        }}
-        onCancel={() => {
-          if (mergeTargetId && mergeRequests[task.id + '/' + mergeTargetId]?.pending) return;
-          setMergeTargetId(null);
-        }}
-      />
     </div>
   );
 }
