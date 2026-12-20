@@ -26,3 +26,6 @@ dist/
 
 # Local diagnostic exports
 /.local-logs/
+
+# Private project documentation
+/docs/

@@ -28,5 +28,3 @@ Open the local URL printed by Vite. Configure a provider in the app before runni
 Run `pnpm build` to type-check and build the UI. Run `pnpm test` for the test suite. Compare first attempts separately from retries, and count the cost of failed runs.
 
 比较单智能体和团队时，请统一任务、预算与评分方式，分别报告首次成绩和重试结果。多智能体的收益仍在验证中。
-
-
