@@ -101,7 +101,6 @@ describe('SWE-bench Verified kernel upgrades', () => {
         touchedFiles: new Set(),
         vault: new SecretVault(root),
         signal: new AbortController().signal,
-        allowHostRepoEdits: false,
         requestPermission: async () => true,
       },
     );

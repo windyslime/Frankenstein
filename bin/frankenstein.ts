@@ -1,9 +1,9 @@
 #!/usr/bin/env tsx
-import { isChatModel } from '../src/data/availableModels';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ask, parseRun, permissionQueue } from './runOptions';
-import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
+import { stripVTControlCharacters } from 'node:util';
+import { ask, parseProviderAdd, parseRun, permissionQueue } from './runOptions';
+import { ANATOMICAL_SLOTS, DIRECT_FLASH_ID } from '../src/data/anatomicalSlots';
 import type { TaskRecord, WorkMode } from '../src/types/domain';
 import { FrankensteinDatabase } from '../server/db';
 import { loadWorkBuddyModelIds } from '../server/localWorkBuddy';
@@ -21,12 +21,12 @@ function printHelp() {
 用法:
   frankenstein init
   frankenstein provider list
-  frankenstein provider add <名称> <BaseURL> <钥匙串引用>
+  frankenstein provider add <名称> <BaseURL> [钥匙串引用] [--workbuddy]
   frankenstein model list
   frankenstein role list
   frankenstein mode set <frankenstein|shangyang>
   frankenstein policy list
-  frankenstein run "<任务描述>" [--workspace <目录>] [--policy review|sandbox|auto|turbo]
+  frankenstein run "<任务描述>" [--workspace <目录>] [--provider <服务商ID>] [--policy review|sandbox|auto|turbo]
   frankenstein task list
   frankenstein task show <task-id>
   frankenstein task replay <task-id>`);
@@ -60,20 +60,15 @@ async function main() {
   }
 
   if (cmd === 'provider' && sub === 'add') {
-    const [name, baseUrl, apiKeyRef] = rest;
-    if (!name || !baseUrl) {
-      console.error('用法: frankenstein provider add <名称> <BaseURL> [钥匙串引用]');
-      process.exitCode = 1;
-      return;
-    }
+    const {id, name, baseUrl, apiKeyRef, gateway} = parseProviderAdd(rest);
     const providers = db.getProviders();
-    const id = `custom-${Date.now()}`;
     providers.push({
       id,
       name,
+      gateway,
       protocol: 'openai-compatible',
       baseUrl,
-      apiKeyRef: apiKeyRef || `KEYCHAIN://${name.toUpperCase()}_API_KEY`,
+      apiKeyRef,
       accentColor: '#98a0ae',
       status: 'untested',
       cacheProfile: {
@@ -160,15 +155,27 @@ async function main() {
   }
 
   if (cmd === 'run') {
-    const { prompt, policy, workspace } = parseRun(args.slice(1));
+    const { prompt, policy, workspace, providerId } = parseRun(args.slice(1));
     const settings = db.getSettings();
     const targetWs = workspace ? path.resolve(workspace) : settings.workspacePath;
     if (workspace) fs.mkdirSync(targetWs, { recursive: true });
     const wsInfo = inspectWorkspace(targetWs);
     const rigSlots = db.getRigSlots();
-    const models = db.getModels();
-    const chatModels = models.filter(isChatModel);
-    const headModelId = chatModels.find(m => m.id === rigSlots.head.modelId)?.id ?? chatModels[0]?.id;
+    const orchestrator = new FrankensteinOrchestrator(db, vault);
+    orchestrator.requireModelIdentity = process.env.FRANKENSTEIN_REQUIRE_MODEL_IDENTITY === '1';
+    const chatModels = orchestrator.getConnectedModels().filter(m=>!providerId || providerId===m.providerId);
+    const configuredHead = chatModels.find(m => m.id === rigSlots.head.modelId);
+    if (!configuredHead && rigSlots.head.modelId === DIRECT_FLASH_ID && (!providerId || providerId === 'deepseek')) {
+      console.error('DeepSeek Flash 独立渠道不可用。请检查直连服务商的连接和模型目录。');
+      process.exitCode = 1;
+      return;
+    }
+    if (rigSlots.head.locked && !chatModels.some(m => m.id === rigSlots.head.modelId)) {
+      console.error('锁定主控不可用或与服务商限制不一致，请在分工页核对。');
+      process.exitCode = 1;
+      return;
+    }
+    const headModelId = configuredHead?.id ?? chatModels[0]?.id;
     if (!headModelId) {
       console.error('暂无对话模型，请先在模型设置中同步或添加模型。');
       process.exitCode = 1;
@@ -189,6 +196,7 @@ async function main() {
       spentCny: 0,
       budgetCny: 5.0,
       workflowVersion: 2,
+      preferences:providerId ? {providerId} : undefined,
       coordinatorModelId: headModelId,
       pendingCoordinatorModelId: null,
       brief: {
@@ -212,7 +220,6 @@ async function main() {
     db.saveTask(newTask);
     db.saveSettings({ activeTaskId: taskId });
 
-    const orchestrator = new FrankensteinOrchestrator(db, vault);
     const seenToolIds = new Set<string>();
     const permissions = permissionQueue(process.stdin, process.stdout, !!process.stdin.isTTY, (id, decision) => {
       orchestrator.resolvePendingPermission(taskId, id, decision, 'once');
@@ -252,9 +259,9 @@ async function main() {
         process.exitCode = 2;
         break;
       }
-      const confirmable = item.interview.options.some((o) => o.id === 'confirm');
+      const confirmable = item.interview.options.find((o) => o.id === 'confirm');
       const answer = await ask(process.stdin, process.stdout,
-        confirmable ? '输入 y 确认，或输入补充要求，回车暂停 > ' : '补充要求，回车暂停 > ');
+        confirmable ? confirmable.label + '，输入 y 确认，或输入补充要求，回车暂停 > ' : '补充要求，回车暂停 > ');
       if (!answer.trim()) break;
       updated = await orchestrator.runTaskTurn(
         taskId,
@@ -271,10 +278,18 @@ async function main() {
           console.log(`\n[${item.roleTitle ?? '系统'} · ${item.modelName ?? ''}]\n${item.content}`);
         }
       }
-      console.log(
-        `\n最终状态：${updated.state} | 改动文件：${updated.diffFiles.length} | 终端退出码：${updated.terminalOutput.exitCode}`,
-      );
-    }
+      const state = updated.runtime?.state;
+      const local = updated.runtime?.executionPath === 'local';
+      if ((local || state !== 'Completed') && updated.terminalOutput.lines.length) {
+        console.log(stripVTControlCharacters(vault.redact(updated.terminalOutput.lines.join('\n'))));
+      }
+      const status = local ? '仅运行检查，工作区未修改'
+        : updated.delivery?.published === false ? '候选预览，未写入工作区' : '改动文件 ' + updated.diffFiles.length;
+      const exit = updated.terminalOutput.exitCode;
+      console.log(`\n最终状态 ${updated.state} | ${status}` + (exit < 0 ? '' : ' | 终端退出码 ' + exit));
+      if (state === 'AwaitingConfirmation') process.exitCode = 2;
+      else if (state !== 'Completed') process.exitCode = 1;
+    } else process.exitCode = 1;
     return;
   }
 

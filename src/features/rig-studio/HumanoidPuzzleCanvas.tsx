@@ -15,7 +15,7 @@ import {
 import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
 import { type CostEstimate, costCoverage, formatCost, priceLabel, rigBasis } from '../../services/pricing';
-import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, availablePresets } from '../../data/anatomicalSlots';
+import { ANATOMICAL_SLOTS, ASSEMBLY_PRESET_ID, DEFAULT_RIG, FLASH_RIG, availablePresets } from '../../data/anatomicalSlots';
 import { useAppStore, useAvailableModels } from '../../store/useAppStore';
 import type { AnatomicalSlotId } from '../../types/domain';
 import { HumanoidHeroFigure } from './HumanoidOutline';
@@ -26,8 +26,18 @@ const MODEL_DRAG_TYPE = 'application/x-frankenstein-model';
 const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'] as const;
 
 const PRESET_DESCRIPTIONS: Record<string, { tag: string; summary: string; emblem: 'tri' | 'dual' | 'amber' | 'scratch' }> = {
+  [DEFAULT_RIG.id]: {
+    tag: '默认分工',
+    summary: 'DeepSeek 主控、执行和测试，GLM 监督、规划和审查，MiniMax 提取需求并辅助执行。',
+    emblem: 'tri',
+  },
+  [FLASH_RIG.id]: {
+    tag: '单模型分工',
+    summary: '简单改动由一个 Agent 完成。复杂项目由多个 Flash 分工实现、联调和盲审。只使用直连渠道。',
+    emblem: 'dual',
+  },
   'frankenstein-octacore': {
-    tag: '推荐配置',
+    tag: '多模型组合',
     summary: '八部位均衡配置，主控决策与盲审分离，适合日常工程开发与重构。',
     emblem: 'tri',
   },
@@ -250,17 +260,14 @@ export function HumanoidPuzzleCanvas({
       id: p.id,
       name: p.name,
       mode: p.mode,
-      headModelId: p.assignments.head.modelId,
-      execModelId: p.assignments.right_arm.modelId,
-      reviewModelId: p.assignments.torso.modelId,
+      previewModelIds: [...new Set([p.assignments.head.modelId, p.assignments.right_arm.modelId,
+        p.assignments.torso.modelId, p.assignments.throat.modelId])].slice(0, 3),
     })),
     {
       id: ASSEMBLY_PRESET_ID,
       name: '从头组装',
       mode,
-      headModelId: null,
-      execModelId: null,
-      reviewModelId: null,
+      previewModelIds: [],
     },
   ];
 
@@ -440,16 +447,9 @@ export function HumanoidPuzzleCanvas({
               {presetCards.map((card, idx) => {
                 const meta = PRESET_DESCRIPTIONS[card.id] ?? PRESET_DESCRIPTIONS[ASSEMBLY_PRESET_ID];
                 const isCurrent = activePresetId === card.id;
-                const previewModels = ([
-                  ['head', card.headModelId],
-                  ['exec', card.execModelId],
-                  ['review', card.reviewModelId],
-                ] as const)
-                  .map(([slotKey, id]) => {
-                    const model = models.find((m) => m.id === id);
-                    return model ? { slotKey, model } : null;
-                  })
-                  .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+                const previewModels = card.previewModelIds
+                  .map((id) => models.find((m) => m.id === id))
+                  .filter((m): m is NonNullable<typeof m> => Boolean(m));
 
                 return (
                   <button
@@ -481,8 +481,8 @@ export function HumanoidPuzzleCanvas({
                       <span className="du-preset-summary">{meta.summary}</span>
                       {previewModels.length > 0 && (
                         <span className="du-preset-chips">
-                          {previewModels.map(({ slotKey, model }) => (
-                            <span key={`${slotKey}-${model.id}`} className="du-preset-chip">
+                          {previewModels.map((model) => (
+                            <span key={model.id} className="du-preset-chip">
                               <span>{model.name}</span>
                             </span>
                           ))}

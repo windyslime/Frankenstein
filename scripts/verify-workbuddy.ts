@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createHistoricalReplayServer } from './replay/server';
 import { createFrankensteinServer } from '../server/index';
 import { createEmptyRig } from '../src/data/anatomicalSlots';
-import { isWorkBuddy, modelAllowed, workBuddyConfigError } from '../src/services/workbuddy';
+import { isWorkBuddy, workBuddyConfigError } from '../src/services/workbuddy';
 import type { ModelConfig, ProviderConfig, TaskRecord } from '../src/types/domain';
 
 const marker = 'WORKBUDDY_OK';
@@ -84,9 +84,9 @@ async function check() {
       if (!model) throw new Error(`同步目录缺少 ${id}，请检查网关模型授权或指定其他模型。`);
       return model;
     }
-    const head = select(process.env.WORKBUDDY_HEAD || 'minimax-m4');
-    const defaultExecutor = modelAllowed(provider, 'deepseek-v4-pro') ? 'deepseek-v4-pro' : 'deepseek-v4.1-flash';
-    const executor = select(process.env.WORKBUDDY_EXECUTOR || defaultExecutor);
+    // This diagnostic exercises one gateway only. Direct Flash belongs to the full rig.
+    const head = select(process.env.WORKBUDDY_HEAD || 'glm-5.4');
+    const executor = select(process.env.WORKBUDDY_EXECUTOR || 'minimax-m4');
     const reviewer = select(process.env.WORKBUDDY_REVIEWER || 'glm-5.4');
     if (head.id === executor.id) throw new Error('主控和主执行需使用不同模型。');
     const slots = createEmptyRig();

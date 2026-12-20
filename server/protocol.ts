@@ -74,7 +74,8 @@ export function envelope(task: TaskRecord, agentId: AnatomicalSlotId, operation:
       agentId === 'torso' ? 'verdict' : agentId === 'legs' ? 'verification' :
       agentId.endsWith('_arm') ? 'artifacts' : 'advice',
     acceptanceCriteria: board.requirement?.acceptance.map(c => c.id) ?? [],
-    constraints: board.requirement?.intent.constraints ?? [],
+    constraints: [...(board.requirement?.intent.constraints ?? []),
+      ...Object.entries(board.requirement?.constraints ?? {}).map(([key, value]) => key + '=' + value)],
     dependencies: blind ? [] : board.nodes.filter(n => n.owner === agentId).flatMap(n => n.dependencies),
     evidence: checkpoint ? [checkpoint.id] : [], errors: result?.error ? [result.error.slice(0, 400)] : [],
     status: !result ? 'requested' : result.error ? 'rejected' : 'returned', cost,
@@ -112,24 +113,41 @@ function conforms(value: unknown, schema: unknown, depth = 0): boolean {
 // even though tool schemas ask for a relative path. Accept that spelling only
 // when it resolves inside the workspace; it is equivalent to the relative
 // path and all traversal, symlink and allowed-file checks still apply.
-export function normalizeToolArguments(call: ModelToolCall, root: string): ModelToolCall {
+export function normalizeToolArguments(
+  call: ModelToolCall,
+  root: string,
+  sourceRoot?: string,
+): ModelToolCall {
   if (!plain(call.arguments)) return call;
-  const rootAbs = path.resolve(root);
+  const roots = [path.resolve(root)];
+  if (sourceRoot) {
+    const sourceAbs = path.resolve(sourceRoot);
+    if (sourceAbs !== roots[0]) roots.push(sourceAbs);
+  }
   const args: Record<string, unknown> = { ...call.arguments };
   let changed = false;
   for (const key of ['path', 'saveAsFile', 'entryPath', 'screenshotPath']) {
     const value = args[key];
     if (typeof value !== 'string' || !path.isAbsolute(value.trim())) continue;
-    const rel = path.relative(rootAbs, path.resolve(value.trim()));
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
-    args[key] = rel.split(path.sep).join('/');
-    changed = true;
+    for (const candidateRoot of roots) {
+      const rel = path.relative(candidateRoot, path.resolve(value.trim()));
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      args[key] = rel.split(path.sep).join('/');
+      changed = true;
+      break;
+    }
   }
   return changed ? { ...call, arguments: args } : call;
 }
 
-export function allowedCall(call: ModelToolCall, tools: ToolDefinition[], root: string, allowedFiles?: string[]) {
-  const normalized = normalizeToolArguments(call, root);
+export function allowedCall(
+  call: ModelToolCall,
+  tools: ToolDefinition[],
+  root: string,
+  allowedFiles?: string[],
+  sourceRoot?: string,
+) {
+  const normalized = normalizeToolArguments(call, root, sourceRoot);
   const spec = tools.find(t => t.name === normalized.name);
   if (!spec || !validId(normalized.id) || !conforms(normalized.arguments, spec.parameters)) return false;
   const args = normalized.arguments;
@@ -163,6 +181,9 @@ export function validateResult(result: StreamCompletionResult, tools?: ToolDefin
       (!tools?.length && result.toolCalls.length > 0) ||
       invalidUsage) {
     result.error = '模型响应格式不符合协议';
+    result.invalidResponse = true;
+    result.failureCause = 'model';
+    result.retryable = false;
     result.usedRealApi = false;
     result.toolCalls = [];
     result.text = '';
@@ -170,5 +191,9 @@ export function validateResult(result: StreamCompletionResult, tools?: ToolDefin
 }
 
 export function publicMessages(messages: ChatMessage[] | undefined) {
-  return messages?.map(m => m.role === 'assistant' ? { ...m, reasoning: undefined } : m);
+  return messages?.map(m => {
+    if (m.role !== 'assistant') return m;
+    const { contextTokens, reasoning, ...publicTurn } = m;
+    return publicTurn;
+  });
 }

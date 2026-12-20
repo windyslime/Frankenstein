@@ -274,7 +274,6 @@ describe('Security, kernel, migration & UI review fixes', () => {
         taskApprovedResources: new Set<string>(),
         touchedFiles: new Set<string>(),
         vault: new SecretVault(makeTempDir()),
-        allowHostRepoEdits: false,
         signal: new AbortController().signal,
         requestPermission,
       },

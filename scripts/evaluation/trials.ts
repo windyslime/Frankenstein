@@ -41,7 +41,7 @@ export function violations(f: Freeze, a: Attempt, billedCny?: number) {
     call.modelId === m.provider+':'+m.model && call.responseModels?.length === 1 && call.responseModels[0] === m.model)))
     problems.push('模型身份未核准');
   if (a.timedOut || a.durationMs > limit.timeoutMs) problems.push('超时');
-  if (a.metering.tokens > limit.tokenLimit) problems.push('Token 超额');
+  if (limit.tokenLimit != null && a.metering.tokens > limit.tokenLimit) problems.push('Token 超额');
   if (a.metering.costUnknown) problems.push('用量未确认');
   if (a.metering.pricedCny > limit.budgetCny || (billedCny ?? 0) > limit.budgetCny) problems.push('费用超额');
   return problems;

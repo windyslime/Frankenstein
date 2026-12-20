@@ -154,6 +154,23 @@ it('protects the owner of the first event and resumes an interrupted startup as 
   expect(()=>checkResume(stopped,db.runs,{runId:board.runId,turnCount:stopped.turnCount,seq:board.seq})).not.toThrow();
 });
 
+it('requires a new confirmation before resuming a legacy text-only requirement', async () => {
+  const { checkResume } = await import('../../server/recovery');
+  const board = task.runtime = newBoard(task, '请打开页面并截图', workspace, workspaceRevision(workspace));
+  board.state = 'Paused';
+  board.recovery = { previousState: 'Reviewing', reason: 'interrupted', unresolved: [] };
+  board.requirement = {
+    version: 1, workspace, workspaceRevision: board.workspaceRevision, request: board.originalRequest,
+    acceptance: [{ id: 'C1', text: board.originalRequest, met: false, requires: 'browser' }],
+    intent: { what: board.originalRequest, why: '', how: [], constraints: [], preferences: [] },
+    digest: 'legacy', confirmedAt: new Date().toISOString(),
+  };
+  expect(() => checkResume(task, db.runs, {
+    runId: board.runId, seq: board.seq, turnCount: task.turnCount,
+  })).toThrow(/旧任务缺少.*重新确认/);
+  expect(board.state).toBe('Paused');
+});
+
 it('materializes a repair from the frozen base after a partial publication and replacement',async()=>{
   const {Recovery}=await import('../../server/recovery');
   const {Snapshots}=await import('../../server/snapshots');
@@ -266,13 +283,15 @@ it('preserves a multi-wave recovery branch and replays the exact replan input af
     },
   });
   expect((await run())?.report.wave).toBe(1);
-  expect(fs.readdirSync(workspace)).toEqual(['wave1']);
+  expect(task.delivery.published).toBe(false);
+  expect(fs.readdirSync(workspace)).toEqual([]);
   phase=2;
   board.recovering=true;
   task.delivery.stop=undefined;
   await expect(run()).rejects.toThrow('interrupted');
   expect(paid).toEqual([2,3]);
   expect(attempts).toEqual([1,2]);
+  expect(fs.readdirSync(workspace)).toEqual([]);
   phase=3;
   const done=await run();
   expect(done?.report.passed).toBe(true);

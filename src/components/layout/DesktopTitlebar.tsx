@@ -74,8 +74,10 @@ export function DesktopTitlebar({ isOnboarding, onOpenGuide }: DesktopTitlebarPr
       <span className="titlebar-tint" aria-hidden="true" />
       <div className="app-identity">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 10V5l4-2h8l4 2v5l-3 2v6l-5 3-5-3v-6z" stroke="currentColor" strokeWidth="1.45" strokeLinejoin="round" />
-          <path d="M7 12h10M9 7h6M12 13v4M4 15H2m18 0h2" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+          <rect x="3.5" y="3" width="4.8" height="8.3" rx="0.8" fill="currentColor" />
+          <rect x="3.5" y="12.7" width="4.8" height="8.3" rx="0.8" fill="currentColor" opacity="0.45" />
+          <rect x="9.9" y="3" width="10.6" height="4.6" rx="0.8" fill="currentColor" />
+          <rect x="9.9" y="9.7" width="8.3" height="4.6" rx="0.8" fill="#e5a93c" />
         </svg>
         <span>弗兰肯斯坦</span>
       </div>

@@ -162,7 +162,7 @@ it('records an auditable ledger tool event for a real tool execution and counts 
     const params = {
       task, slotId: 'right_arm' as const, roleKey: 'right_arm', roleTitle: '主执行', roleKind: 'executor' as const,
       allowRoleSpawn: false, primary: { model, provider }, systemPrompt: '执行工程师', initialUserPrompt: '创建 app.js',
-      workspacePath: dir, allowHostRepoEdits: false, maxSteps: 6, maxOutputTokens: 4096,
+      workspacePath: dir, maxSteps: 6, maxOutputTokens: 4096,
       explicitFallbackCommand: null, operation: 'execute/1/main', candidate: { files: ['app.js'], allowFetch: false },
       changes: new WorkspaceChanges(dir), signal: new AbortController().signal, touchedFiles: new Set<string>(),
     };

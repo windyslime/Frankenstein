@@ -1,16 +1,17 @@
 import type { ProviderConfig } from '../types/domain';
+import { permittedModelId } from '../data/availableModels';
 
-type Endpoint = Pick<ProviderConfig, 'name' | 'protocol' | 'baseUrl'> & { id?: string };
+type Endpoint = Pick<ProviderConfig, 'gateway' | 'protocol' | 'baseUrl'> & { id?: string };
 
-export function isWorkBuddy(provider: Pick<Endpoint, 'name' | 'id'>): boolean {
-  return provider.id === 'workbuddy-gateway' || /work[\s_-]*buddy/i.test(provider.name);
+export function isWorkBuddy(provider: Pick<Endpoint, 'gateway' | 'id'>): boolean {
+  return provider.id === 'workbuddy-gateway' || provider.gateway === 'workbuddy';
 }
 
 export function modelAllowed(provider: ProviderConfig | undefined, modelId: string): boolean {
-  return provider?.allowedModelIds?.includes(modelId) ?? true;
+  return permittedModelId(modelId) && (provider?.allowedModelIds?.includes(modelId) ?? true);
 }
 
-export const workBuddyModelError = '模型 ID 不在本机 WorkBuddy 白名单内。';
+export const workBuddyModelError = '模型 ID 已停用或不在本机白名单内。';
 
 export function workBuddyConfigError(provider: Endpoint): string | null {
   if (!isWorkBuddy(provider)) return null;

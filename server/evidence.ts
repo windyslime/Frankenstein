@@ -2,12 +2,27 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { AcceptanceCheck, CandidateReport, Evidence } from '../src/types/domain';
 import type { EvidenceBinding } from '../src/types/runtime';
-import { supportsCheck } from './delivery';
+import { blockingFailures, decideChecks, supportsCheck } from './proof';
+
+/** Keep every frame and its citation order. Allow for base64 expansion and
+ * the source tree in the same request. Old PNG-only receipts still replay. */
+export function reviewImages(evidence:Evidence[], binaryBudget=24*1024*1024) {
+  const frames=evidence.filter((e):e is Evidence&{screenshot:string}=>!!e.screenshot);
+  const total=frames.reduce((size,e)=>size+fs.statSync(e.screenshot).size,0);
+  return frames.map(e=>{
+    const image=e.observation?.image;
+    const large=image&&Math.max(image.width,image.height)>4096;
+    const compact=e.reviewPreview&&(total>binaryBudget||large);
+    const bytes=fs.readFileSync(e.screenshot+(compact?'.review.jpg':''));
+    return (compact?'data:image/jpeg;base64,':'data:image/png;base64,')+bytes.toString('base64');
+  });
+}
 
 function fingerprint(e: Evidence) {
   const { digest: _digest, ...fields } = e;
   const hash = createHash('sha256').update(JSON.stringify(fields));
   if (e.screenshot) hash.update(fs.readFileSync(e.screenshot));
+  if (e.screenshot&&e.reviewPreview) hash.update(fs.readFileSync(e.screenshot+'.review.jpg'));
   return hash.digest('hex');
 }
 
@@ -30,21 +45,39 @@ export function bindEvidence(evidence: Evidence[], binding: EvidenceBinding) {
   });
 }
 
+// Recheck the persisted per-target decisions even for a rejected submission.
+// A reviewer may disagree with measurements but cannot replace their values.
+export function recordedChecksMatch(report: CandidateReport, criteria: AcceptanceCheck[], requirePass = false) {
+  if (!criteria.length || criteria.length !== report.checks.length) return false;
+  return criteria.every(ac => {
+    const check = report.checks.find(c => c.id === ac.id);
+    if (!check || check.candidateId !== report.id || check.workspaceRevision !== report.workspaceRevision ||
+        check.requirementVersion !== report.requirementVersion || check.verifiedAt !== report.verifiedAt) return false;
+    const refs = check.evidence ?? [];
+    if (!refs.every(id => report.evidence.some(e => e.id === id))) return false;
+    if (requirePass && (!check.met || check.status !== 'passed' || !refs.length)) return false;
+    if (!ac.checks) return requirePass && check.text === ac.text &&
+      supportsCheck(ac,report.evidence,refs,report.visualReview);
+    const actual = decideChecks(ac, report.evidence, refs, report.visualReview);
+    const saved = check.checkResults;
+    return !!actual.length && saved?.length === actual.length && actual.every((row, index) => {
+      const prior = saved[index];
+      return (!requirePass || row.status === 'passed' || row.status === 'notApplicable') &&
+        row.id === prior?.id && row.status === prior.status && row.anyOf === prior.anyOf &&
+        row.evidence.length === prior.evidence?.length && row.evidence.every((id, i) => id === prior.evidence[i]);
+    });
+  });
+}
+
 export function qualifies(report: CandidateReport, criteria: AcceptanceCheck[], version: number) {
   if (!report.passed || !report.workspaceRevision || !report.verifiedAt || report.blockers.length ||
-      report.requirementVersion !== version || !criteria.length || report.checks.length !== criteria.length ||
+      report.requirementVersion !== version ||
       !report.evidence.length || new Set(report.evidence.map(e => e.id)).size !== report.evidence.length) return false;
   const bound = (r: Partial<EvidenceBinding>) => r.candidateId === report.id && r.requirementVersion === version &&
     r.workspaceRevision === report.workspaceRevision && r.verifiedAt === report.verifiedAt;
   try {
-    if (report.evidence.some(e => !e.ok || e.blocked || !bound(e) || e.digest !== fingerprint(e) ||
-        (e.kind === 'command' && e.exitCode !== 0))) return false;
+    return !report.evidence.some(e => !bound(e) || e.digest !== fingerprint(e)) &&
+      !blockingFailures(report.evidence, criteria, report.visualReview).length &&
+      recordedChecksMatch(report, criteria, true);
   } catch { return false; }
-  return criteria.every(ac => {
-    const check = report.checks.find(c => c.id === ac.id);
-    const refs = check?.evidence;
-    if (!check || check.text !== ac.text || !check.met || check.status !== 'passed' || !bound(check) ||
-        !refs?.length || !refs.every(id => report.evidence.some(e => e.id === id))) return false;
-    return supportsCheck(ac,report.evidence,refs,report.visualReview);
-  });
 }

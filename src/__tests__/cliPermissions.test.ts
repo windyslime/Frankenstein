@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { PassThrough } from 'node:stream';
 import { expect, it } from 'vitest';
-import { parseRun, permissionQueue } from '../../bin/runOptions';
+import { parseProviderAdd, parseRun, permissionQueue } from '../../bin/runOptions';
+import { normalizeSecretKey } from '../../server/keychain';
 import type { StreamItem } from '../types/domain';
 
 function request(id:string):StreamItem {
@@ -21,11 +22,24 @@ function terminal(interactive=true) {
   return {input,decisions,update,text:()=>printed};
 }
 
+it('keeps gateway selection independent of the CLI display name',()=>{
+  expect(parseProviderAdd(['WorkBuddy','https://example.test/v1']).gateway).toBeUndefined();
+  const provider = parseProviderAdd(['团队 Alpha','http://127.0.0.1:5210/v1','--workbuddy']);
+  expect(provider.gateway).toBe('workbuddy');
+  expect(normalizeSecretKey(provider.apiKeyRef)).toBe(provider.id + '_API_KEY');
+  const explicit = parseProviderAdd(['团队 Alpha','http://127.0.0.1:5210/v1','KEYCHAIN://TEAM_ALPHA']);
+  expect(explicit.apiKeyRef).toBe('KEYCHAIN://TEAM_ALPHA');
+  expect(()=>parseProviderAdd(['团队','http://127.0.0.1:5210/v1','KEYCHAIN://团队 Alpha'])).toThrow(/无效/);
+  expect(()=>parseProviderAdd(['团队','http://127.0.0.1:5210/ui','--workbuddy'])).toThrow(/管理页/);
+  expect(()=>parseProviderAdd(['团队','https://example.test/v1','--invalid'])).toThrow();
+});
+
 it('only accepts explicit well-formed policy and workspace options',()=>{
   expect(parseRun([' draft ','--workspace','project dir','--policy=review'])).toEqual({
     prompt:'draft',workspace:'project dir',policy:'review',
   });
-  for(const args of [[],['--policy','review'],['x','--policy'],['x','--policy','typo'],['x','--policy','--workspace','x'],
+  expect(parseRun(['draft','--provider','X1']).providerId).toBe('X1');
+  for(const args of [[],['x','--provider='],['x','--provider','X1','--provider=X2'],['--policy','review'],['x','--policy'],['x','--policy','typo'],['x','--policy','--workspace','x'],
     ['x','--workspace='],['x','--policy=review','--policy','turbo'],['x','--workpace','y']])
     expect(()=>parseRun(args)).toThrow();
 });

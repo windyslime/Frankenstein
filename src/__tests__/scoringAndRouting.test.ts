@@ -6,12 +6,9 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHistoricalReplayServer } from '../../scripts/replay/server';
+import { filterExecutorPool } from '../../server/routing';
 import {
-  extractExcludedExecutorPattern,
-  filterExecutorPool,
-} from '../../server/orchestrator';
-import {
-  computeObjectiveActionScore,
+  computeObjectiveActionScore, inferExecutedActionSkills,
   fuseAndSmoothSkillScore,
   getCharacterSkillPrior,
   parseCoordinatorMetaReview,
@@ -50,6 +47,14 @@ describe('A+C Action-Skill Scoring Engine & Adaptive Character Routing', () => {
     delete process.env.FRANKENSTEIN_DISABLE_KEYCHAIN;
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not change routing priors when a user renames a model', () => {
+    const model = { ...INITIAL_MODELS[0], modelId:'local/unknown', name:'测试' };
+    for (const name of ['Claude Opus', 'gpt-5 pro', 'Deepseek', 'Gemini Flash']) {
+      expect(getCharacterSkillPrior({...model,name},'blind_code_review')).toBe(
+        getCharacterSkillPrior(model,'blind_code_review'));
     }
   });
 
@@ -662,10 +667,20 @@ describe('A+C Action-Skill Scoring Engine & Adaptive Character Routing', () => {
     });
     expect(nearBarUnpassed.score).toBeGreaterThanOrEqual(75);
 
-    const excluded = extractExcludedExecutorPattern('只能选择workbuddy目录下的，别用deepseek主执行 用M4');
-    expect(excluded).not.toBeNull();
-    const filtered = filterExecutorPool(INITIAL_MODELS, excluded);
-    expect(filtered.some((m) => /deepseek/i.test(`${m.id} ${m.modelId} ${m.name}`))).toBe(false);
-    expect(filtered.some((m) => m.id === 'minimax-m4')).toBe(true);
+  });
+
+  it('excludes exact model ids, even when that empties the pool', () => {
+    const [a,b] = INITIAL_MODELS;
+    const lookalike = { ...a, id: a.id + '-other' };
+    expect(filterExecutorPool([a,lookalike,b], [a.id])).toEqual([lookalike,b]);
+    expect(filterExecutorPool([a], [a.id])).toEqual([]);
+  });
+
+  it('credits only observed successful executor work, independently of prose or suggested skills', () => {
+    const act = {roleKind:'executor' as const, toolCalls:[], touchedFiles:[], isRework:true};
+    expect(inferExecutedActionSkills(act)).toEqual([]);
+    expect(inferExecutedActionSkills({...act,toolCalls:[{name:'write_file',status:'blocked',path:'ui.html'}]})).toEqual([]);
+    expect(inferExecutedActionSkills({...act,toolCalls:[{name:'edit_file',status:'done',path:'core.ts'}]})).toEqual(['surgical_edit']);
+    expect(inferExecutedActionSkills({...act,toolCalls:[{name:'write_file',status:'done',path:'view.html'}]})).toContain('visual_webgl_ui');
   });
 });

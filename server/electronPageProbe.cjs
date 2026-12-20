@@ -115,12 +115,69 @@ function sampleBitmapDiversity(nativeImage) {
       }
     }
   }
+  // A sparse page (a single heading, for example) can fall between grid
+  // points. Confirm a suspected blank frame against the actual pixels.
+  if (colors.size < 4) {
+    for (let i = 0; i + 2 < bitmap.length && colors.size < 4; i += 4) {
+      colors.add((bitmap[i + 2] >> 4) + ',' + (bitmap[i + 1] >> 4) + ',' + (bitmap[i] >> 4));
+    }
+  }
   return {
     width: size.width,
     height: size.height,
     uniqueColorsSampled: colors.size,
     nonBlank: colors.size >= 4,
   };
+}
+
+// Only the isolated host script can yield actions. The hidden page never
+// receives a bridge, a debugging endpoint or access to the user's desktop.
+async function drivePage(contents, code) {
+  const evaluate = code => contents.executeJavaScriptInIsolatedWorld(990, [{code}]);
+  const channel = contents.debugger;
+  channel.attach('1.3');
+  try {
+    await channel.sendCommand('Page.enable');
+    await channel.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await channel.sendCommand('Page.setInterceptFileChooserDialog',{enabled:true});
+    const inside = p => Array.isArray(p) && p.length === 2 &&
+      p.every((v,i)=>Number.isFinite(v) && v >= 0 && v < (i ? viewportHeight : viewportWidth));
+    const mouse = (type,[x,y],pressed) => channel.sendCommand('Input.dispatchMouseEvent',{
+      type, x, y, buttons: pressed ? 1 : 0, button: type === 'mouseMoved' && !pressed ? 'none' : 'left',
+      clickCount: type === 'mouseMoved' ? 0 : 1,
+    });
+    let next=await evaluate(code);
+    for (let i=0; !next.done; i++) {
+      if (i >= 12) throw Error('Too many input steps');
+      const {act, value, from, to}=next.value;
+      if (act === 'key' && typeof value === 'string' &&
+          /^(?:Enter|Escape|Backspace|Tab|Delete|Arrow(?:Left|Right|Up|Down)| |[A-Za-z0-9])$/.test(value)) {
+        const names = {Enter:13,Escape:27,Backspace:8,Tab:9,Delete:46,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,' ':32};
+        const windowsVirtualKeyCode=names[value] || value.toUpperCase().charCodeAt(0);
+        const code=value === ' ' ? 'Space' : /^[a-z]$/i.test(value) ? 'Key'+value.toUpperCase() :
+          /^[0-9]$/.test(value) ? 'Digit'+value : value;
+        const key={key:value, code, windowsVirtualKeyCode};
+        await channel.sendCommand('Input.dispatchKeyEvent',{type:'keyDown',...key,
+          ...(value.length===1 ? {text:value} : value==='Enter' ? {text:'\r'} : {})});
+        await channel.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',...key});
+      } else if (['click','drag','hover'].includes(act) && inside(from) && (act!=='drag'||inside(to))) {
+        await mouse('mouseMoved',from,false);
+        await sleep(45);
+        if (act!=='hover') {
+          await mouse('mousePressed',from,true);
+          if (act==='drag') for (let j=1; j<=10; j++) {
+            await mouse('mouseMoved',from.map((v,k)=>v+(to[k]-v)*j/10),true);
+            await sleep(22);
+          }
+          await mouse('mouseReleased',act==='drag'?to:from,false);
+        }
+      } else throw Error('Unsupported input step');
+      next=await evaluate('globalThis.__frankWalk.next()');
+    }
+    return next.value;
+  } finally {
+    if (channel.isAttached()) channel.detach();
+  }
 }
 
 app.whenReady().then(async () => {
@@ -224,7 +281,8 @@ app.whenReady().then(async () => {
     if (spec.evalScript && typeof spec.evalScript === 'string') {
       try {
         const code = '(async () => { '+spec.evalScript+' })()';
-        const evalPromise = spec.isolatedWorld
+        const evalPromise = spec.driveInput && spec.isolatedWorld ? drivePage(win.webContents,code)
+          : spec.isolatedWorld
           ? win.webContents.executeJavaScriptInIsolatedWorld(990, [{ code }], true)
           : win.webContents.executeJavaScript(code, true);
         const timeoutPromise = new Promise((_, reject) =>
@@ -237,6 +295,9 @@ app.whenReady().then(async () => {
       await sleep(40);
     }
 
+    result.viewport = await win.webContents.executeJavaScriptInIsolatedWorld(990, [{
+      code: '({width:window.innerWidth,height:window.innerHeight})',
+    }]);
     const nativeImage = await win.webContents.capturePage();
     result.screenshotTiming = result.evalError ? 'after-eval-error'
       : spec.evalScript ? 'after-eval' : 'after-load';
@@ -244,8 +305,23 @@ app.whenReady().then(async () => {
 
     if (spec.screenshotAbsPath) {
       fs.mkdirSync(path.dirname(spec.screenshotAbsPath), { recursive: true });
-      fs.writeFileSync(spec.screenshotAbsPath, nativeImage.toPNG());
+      const png = nativeImage.toPNG();
+      result.image = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+      fs.writeFileSync(spec.screenshotAbsPath, png);
       result.screenshotSaved = spec.screenshotAbsPath;
+      // Optional review copy only in the host's private evidence directory.
+      // The original PNG remains authoritative at the measured resolution.
+      if (spec.reviewPreview && (png.length > 524288 || Math.max(result.image.width, result.image.height) > 4096)) {
+        const size = nativeImage.getSize();
+        const scale = Math.min(1, 1600 / Math.max(size.width, size.height));
+        const preview = scale < 1 ? nativeImage.resize({width: Math.round(size.width * scale),
+          height: Math.round(size.height * scale), quality: 'best'}) : nativeImage;
+        const bytes = preview.toJPEG(90);
+        if (bytes.length && (bytes.length < png.length || scale < 1)) {
+          fs.writeFileSync(spec.screenshotAbsPath + '.review.jpg', bytes, {flag:'wx', mode:0o600});
+          result.reviewPreview = true;
+        }
+      }
     }
 
     result.pageErrors = await win.webContents

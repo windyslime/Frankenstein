@@ -1,5 +1,8 @@
+import { structuralStep } from './programming';
+import { ProviderUnavailable, RunFailure } from './failures';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
+import { isDirectDeepSeek } from '../src/data/availableModels';
 import { estimateUsage, priceLabel } from '../src/services/pricing';
 import type {
     AnatomicalSlotId, ModelConfig, ProviderConfig, TaskRecord
@@ -8,13 +11,15 @@ import type { RoleRequestAudit, RoleRequestIsolation } from '../src/types/runtim
 import {
     type ChatMessage,
     type StreamCompletionResult,
+    buildEffectiveMessages,
     streamModelCompletion,
 } from './adapters';
+import { fitOutput, projectedInput } from './modelLimits';
 import {
     getToolsForRole
 } from './tools';
 
-import { assertProjectRevision, contextWindow, estimatedTokens, recordSources } from './context';
+import { assertProjectRevision, contextWindow, estimateRequest, recordSources } from './context';
 import { envelope, publicMessages, validateResult } from './protocol';
 import { digest } from './runStore';
 import { nowTimeStr, isSlotPinned, slotRoleKey } from './routing';
@@ -39,8 +44,8 @@ export function modelIdentity(model: ModelConfig, responseModels?: string[]): Mo
 
 // Capture each completed call before the next checkpoint. A turn may pause,
 // switch models, or end early after a tool, with no final execution event.
-export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: AnatomicalSlotId, model: ModelConfig, res: StreamCompletionResult, operation?: string, estimatedInput?: number, candidateId?: string) {
-  if (!res.outcomeUnknown && !res.usedRealApi && !res.tokens && !res.inputTokens && !res.outputTokens && !res.error?.includes('协议')) return 0;
+export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: AnatomicalSlotId, model: ModelConfig, res: StreamCompletionResult, operation?: string, estimatedInput?: number, candidateId?: string, reservedCostCny?: number) {
+  if (!res.outcomeUnknown && !res.usedRealApi && !res.tokens && !res.inputTokens && !res.outputTokens && !res.invalidResponse) return 0;
   const slot = ANATOMICAL_SLOTS.find(s => s.id === slotId)!;
   const estimate = estimateUsage(model, res);
   const identity = modelIdentity(model, res.responseModels);
@@ -88,6 +93,7 @@ export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: Anatom
     ].filter(Boolean).join(' · '),
     tokens: res.tokens,
     ...estimate,
+    ...(reservedCostCny!==undefined && estimate.costCny===null && {reservedCostCny}),
   };
   task.ledger.push(event);
   if (estimate.costCny !== null) task.spentCny += estimate.costCny;
@@ -114,7 +120,7 @@ function requestSources(task: TaskRecord, operation: string, sources?: string[])
   const merged = [...new Set((sources && sources.length ? sources : fallback)
     .map(source => source.trim()).filter(Boolean))].slice(0, 128);
   if (operation.startsWith('blind/')) for (const source of merged)
-    if (!BLIND_SOURCE.test(source)) throw new Error('盲审请求包含禁止的来源：' + source.slice(0, 80));
+    if (!BLIND_SOURCE.test(source)) throw new RunFailure('permission', '盲审请求包含禁止的来源：' + source.slice(0, 80));
   return merged;
 }
 
@@ -163,6 +169,7 @@ export async function completeForSlot(this: AgentRuntime,
     sources?: string[];
     candidateId?: string;
     roleTitle?: string;
+    iterationEffort?: 'low';
     resetDelta?: () => void;
     requireResponse?: boolean;
     systemPrompt: string;
@@ -183,7 +190,7 @@ export async function completeForSlot(this: AgentRuntime,
   costCny: number | null;
 }> {
   const { itemId, resetDelta, requireResponse, operation, sources, candidateId: executionId,
-    roleTitle: requestedRoleTitle, ...request } = opts;
+    roleTitle: requestedRoleTitle, iterationEffort, ...request } = opts;
   const candidateId = operation && /^(blind|history|regression)\//.test(operation)
     ? operation.split('/')[1] : executionId;
   const operationName = operation ?? requestedRoleTitle ?? slotId;
@@ -205,10 +212,10 @@ export async function completeForSlot(this: AgentRuntime,
   for (let attempt = 0; ; attempt++) {
     await run.checkpoint();
     if (this.requireModelIdentity && task.ledger.some(e => e.identityUnconfirmed && e.runId === task.runtime?.runId))
-      throw new Error('评测模型身份不符，已停止后续调用');
+      throw new RunFailure('model', '评测模型身份不符，已停止后续调用');
     opts.signal.throwIfAborted();
     if (task.runtime?.providerId && pair.provider.id !== task.runtime.providerId)
-      throw new Error('当前模型不符合指定服务商限制，未发送需求');
+      throw new RunFailure('permission', '当前模型不符合指定服务商限制，未发送需求');
     const journal = this.db.runs;
     const runId = task.runtime?.runId;
     if (runId) journal.assertSettled(runId);
@@ -220,10 +227,23 @@ export async function completeForSlot(this: AgentRuntime,
       candidateId, isolation,
     } : undefined;
     const prior = key && runId ? journal.operation<StreamCompletionResult>(runId, key) : undefined;
+    // A short first pass uses the same model and provider. Rework and team
+    // decisions retain the provider's normal reasoning mode. Freeze the choice
+    // per run so recovery of older requests doesn't change their input hash.
+    const directFlash=!!runId && pair.model.modelId==='deepseek-flash' && isDirectDeepSeek(pair.provider);
+    const quickEdit = directFlash && task.runtime?.executionPath==='solo' &&
+      operation?.startsWith('execute/1/main/') && journal.get<boolean>(runId,'quickEdit')===true;
+    const boundedReading = directFlash && (operation==='alignment/review'||operation==='verification/design') &&
+      journal.get<boolean>(runId,'boundedReading')===true;
+    const plannedEdit = directFlash && operation?.startsWith('execute/') && iterationEffort==='low';
+    const projectForm = directFlash && structuralStep(operationName) &&
+      journal.get<number>(runId,'projectProtocol')===1;
+    const flashReasoning = quickEdit ? 'disabled' as const : boundedReading || plannedEdit || projectForm ? 'low' as const : undefined;
     const modelInput = [
       pair.model.modelId, pair.provider.baseUrl, task.runtime?.requirementVersion, slotId,
       request.systemPrompt, request.userPrompt, publicMessages(request.messages),
       request.tools, request.imageDataUrls?.map(digest),
+      ...(quickEdit ? [{thinking:'disabled'}] : flashReasoning==='low' ? [{reasoning_effort:'low'}] : []),
     ];
     let quota: ReturnType<typeof run.budget.reserve> | undefined;
     let estimate: number | undefined;
@@ -246,15 +266,17 @@ export async function completeForSlot(this: AgentRuntime,
       if (runId) journal.assertSettled(runId);
       if (!prior || prior.state !== 'done') {
         if (!Number.isFinite(task.budgetCny) || !Number.isFinite(task.spentCny) || task.spentCny < 0 ||
-            task.spentCny >= task.budgetCny) throw new Error('本任务费用预算已耗尽');
+            task.spentCny >= task.budgetCny) throw new RunFailure('budget', '本任务费用预算已耗尽');
       }
       if (operation?.startsWith('plan/') && prior?.state!=='done') assertProjectRevision(task);
-      const attemptRequest = { ...request };
+      const attemptRequest = { ...request, flashReasoning };
       if (key && prior?.state !== 'done') {
-        estimate = estimatedTokens(JSON.stringify([request.messages ?? [request.systemPrompt, request.userPrompt], request.tools]));
-        const room = contextWindow(pair.model) - estimate;
-        if (room < 256) throw new Error('模型剩余上下文不足，已保留完整需求并停止发送');
-        quota = run.budget.reserve(slotId, pair.model, estimate, Math.min(request.maxOutputTokens ?? 8192, room));
+        const messages=buildEffectiveMessages(request);
+        estimate = estimateRequest(messages,request.tools);
+        const input = projectedInput(messages, request.tools);
+        if (input >= contextWindow(pair.model)) throw new RunFailure('context', '模型剩余上下文不足，已保留完整需求并停止发送');
+        quota = run.budget.reserve(slotId, pair.model, estimate,
+          fitOutput(pair.model, input, request.maxOutputTokens), operation);
         attemptRequest.maxOutputTokens = quota.maxOutputTokens;
       }
       if (key && runId && operation) {
@@ -292,10 +314,12 @@ export async function completeForSlot(this: AgentRuntime,
     if (key) {
       validateResult(res, request.tools);
       if (res.incompleteStream && !res.error) {
+        res.failureCause = 'environment';
         res.error = '对话流缺少结束帧';
         res.outcomeUnknown = true;
       }
       if (this.requireModelIdentity && res.usedRealApi && modelIdentity(pair.model, res.responseModels).unconfirmed) {
+        res.failureCause = 'model';
         res.error = '评测响应模型与登记不符或没有标识';
         res.retryable = false;
       }
@@ -303,7 +327,7 @@ export async function completeForSlot(this: AgentRuntime,
     const before = task.ledger.length;
     const beforeSpent = task.spentCny;
     const beforeIssues = card.requestIssues?.length ?? 0;
-    const cost = this.recordUsage(task, slotId, pair.model, res, operation, estimate, candidateId);
+    const cost = this.recordUsage(task, slotId, pair.model, res, operation, estimate, candidateId, quota?.reservedCostCny);
     if (!this.requireModelIdentity && res.usedRealApi) {
       const observed = modelIdentity(pair.model, res.responseModels);
       if (observed.mismatch) {
@@ -319,16 +343,17 @@ export async function completeForSlot(this: AgentRuntime,
     if (auditDraft) finishRoleRequest(task, auditId,
       res.error ? (res.outcomeUnknown ? 'unknown' : 'failed') : 'returned', tokens, costCny);
     if (!res.usedRealApi && !res.error && (pair !== primary || requireResponse)) {
+      res.failureCause = 'model';
       res.error = '模型不可用，请检查服务商连接或本地 CLI。';
     }
     if (!res.error && res.usedRealApi && !res.text.trim() && !res.toolCalls.length && (!request.tools || slotId === 'head')) {
       res.usedRealApi = false;
+      res.failureCause = 'model';
       res.error = '仅收到推理过程，未返回有效结论。';
       res.retryable = true;
     }
     if (runId && key) {
-      const unknown = !!res.error && (res.outcomeUnknown || opts.signal.aborted ||
-        /fetch failed|timeout|timed out|socket|ECONNRESET|network|中断|超时|断开|aborted|HTTP 408/i.test(res.error));
+      const unknown = !!res.error && (res.outcomeUnknown || opts.signal.aborted);
       try {
         journal.settle(runId, key, unknown ? 'unknown' : res.error ? 'failed' : 'done',
           res.error ? null : { ...res, reasoning: '', truncatedInReasoning: res.truncatedInReasoning || !!res.reasoning }, task, () => {
@@ -343,7 +368,7 @@ export async function completeForSlot(this: AgentRuntime,
       }
       if (unknown) {
         finishRoleRequest(task, auditId, 'unknown', tokens, costCny);
-        throw new Error('网络中断待核对 ' + key);
+        throw new RunFailure('environment', '网络中断待核对 ' + key);
       }
     }
     await run.checkpoint();
@@ -356,7 +381,14 @@ export async function completeForSlot(this: AgentRuntime,
     res.usedRealApi = false;
     res.text = '';
     res.toolCalls = [];
-    const waitMs = pair === primary && res.retryable && attempt < 2 ? 400 * 2 ** attempt : 0;
+    const repair = operation === 'alignment/extract/repair' || operation === 'alignment/review/repair';
+    if (res.deferred) {
+      const message = pair.model.name + ' 暂无可用账号。已保存已完成的操作，恢复渠道后可以继续。';
+      (card.requestIssues??=[]).push(message);
+      card.streaming=false;
+      throw new ProviderUnavailable(message);
+    }
+    const waitMs = !repair && pair === primary && res.retryable && attempt < 2 ? 400 * 2 ** attempt : 0;
     const rig = this.db.getRigSlots()[slotId];
     const pinned = isSlotPinned(task, rig);
     const alternative = !this.requireModelIdentity && !waitMs && pair === primary && allowBackup && !pinned

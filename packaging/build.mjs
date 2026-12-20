@@ -61,9 +61,10 @@ async function stage() {
     define, mode: 'beta', envFile: false, publicDir: false,
     build: { outDir: path.join(staging, 'dist'), sourcemap: false },
   });
+  fs.copyFileSync('public/favicon.svg', path.join(staging, 'dist/favicon.svg'));
   fs.cpSync('public/model-credits', path.join(staging, 'dist/model-credits'), { recursive: true });
   for (const file of fs.readdirSync(staging, { recursive: true })) {
-    if (!/\.(m?js|cjs|html|json|css|md)$/.test(file)) continue;
+    if (!/\.(m?js|cjs|html|json|css|md|svg)$/.test(file)) continue;
     const content = fs.readFileSync(path.join(staging, file), 'utf8');
     if (/https:\/\/(api\.(anthropic|openai|deepseek|minimaxi)\.com|open\.bigmodel\.cn|dashscope\.aliyuncs\.com)|workbuddy-gateway:|deepseek:deepseek-flash|gpt-5-2-codex|claude-opus-4-6|claude-3-5-sonnet-latest|sk-[a-zA-Z0-9_-]{24,}|\/Users\/[^/\s]+\//.test(content)) {
       throw new Error('Unexpected development configuration in ' + file);

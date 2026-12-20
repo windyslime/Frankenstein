@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { PermissionsPage } from '../features/permissions/PermissionsPage';
@@ -58,7 +58,7 @@ it('selects the current YAML for manual copying when clipboard access fails and 
   expect(screen.queryByText('已复制')).toBeNull();
   const manual = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /手动复制/ });
   expect(manual).toHaveAttribute('readonly');
-  expect(manual).toHaveFocus();
+  await waitFor(() => expect(manual).toHaveFocus());
   expect(manual.value.slice(manual.selectionStart, manual.selectionEnd)).toBe(yaml);
 
   fireEvent.click(screen.getByRole('button', { name: '复制' }));

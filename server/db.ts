@@ -1,3 +1,4 @@
+import { isDirectDeepSeek } from '../src/data/availableModels';
 import { StrategyStore } from './strategy';
 import { Knowledge } from './knowledge';
 import { modelVersion } from './learning';
@@ -86,6 +87,7 @@ export class FrankensteinDatabase {
     this.db = new DatabaseSync(this.dbPath);
     this.initSchema();
     this.seedIfEmpty(defaultWorkspace || process.cwd());
+    this.migrateGatewayKind();
     this.removeStarterData();
     this.migrateModelCapabilities();
     this.knowledge = new Knowledge(this.db);
@@ -227,6 +229,27 @@ export class FrankensteinDatabase {
     }
   }
 
+  // Retain the exact restrictions of old catalogs once, before any renames.
+  // All later checks use the stored gateway type or the built-in ID.
+  private migrateGatewayKind(): void {
+    if (this.getKv<boolean>('gateway_kind_migrated')) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.getKv<boolean>('gateway_kind_migrated')) {
+        const providers = this.getKv<ProviderConfig[]>('providers') ?? [];
+        for (const p of providers) {
+          if (!p.gateway && /work[\s_-]*buddy/i.test(p.name)) p.gateway = 'workbuddy';
+        }
+        this.saveProviders(providers);
+        this.setKv('gateway_kind_migrated', true);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   private removeStarterData(): void {
     if (this.getKv<boolean>('starter_data_removed_v2')) return;
     this.db.exec('BEGIN IMMEDIATE');
@@ -326,9 +349,13 @@ export class FrankensteinDatabase {
 
   getModels(): ModelConfig[] {
     const models = this.getStoredModels();
-    if (!this.workBuddyModelIds) return models;
     const providers = new Map(this.getProviders().map(p => [p.id, p]));
-    return models.filter(m => modelAllowed(providers.get(m.providerId), m.modelId));
+    // Earlier catalog entries predate image support. Resolve the same
+    // capabilities as a fresh sync, without modifying a user's saved models.
+    return models.filter(m => modelAllowed(providers.get(m.providerId), m.modelId)).map(m =>
+      m.modelId === 'deepseek-flash' && isDirectDeepSeek(providers.get(m.providerId))
+        ? { ...m, capabilities: { ...m.capabilities, reasoning: true, vision: true } }
+        : m);
   }
 
   saveModels(models: ModelConfig[]): void {
@@ -354,7 +381,6 @@ export class FrankensteinDatabase {
 
   // The client only sees the filtered catalog. Keep the rest unless its provider was removed.
   saveVisibleModels(models: ModelConfig[]): void {
-    if (!this.workBuddyModelIds) return this.saveModels(models);
     const providers = new Map(this.getProviders().map(p => [p.id, p]));
     const updates = new Map(models.map(m => [m.id, m]));
     const merged: ModelConfig[] = [];

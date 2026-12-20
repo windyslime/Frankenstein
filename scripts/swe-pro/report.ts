@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assess, type Attempt } from './assess';
 import { revision, sha256 } from './catalog';
-import { benchmarkModels } from './rig';
+import { benchmarkModels, flashUrl } from './rig';
 import type { Config } from './worker';
 
 export function report(base: string, ids: string[]) {
@@ -13,8 +13,21 @@ export function report(base: string, ids: string[]) {
       sha256(readFileSync(join(base, 'agent.mjs'))) !== plan.worker)) throw new Error('冻结的配置或执行器校验失败');
   const config: Config = plan.config;
   const names = config.models.map(m => m.modelId);
-  benchmarkModels(config.models, config.provider.id, names);
-  if (names.length !== 4) throw new Error('模型配置不一致');
+  // Frozen profiles are read-only. The live relay never accepts their old roster.
+  const legacy = !config.deepseekProvider;
+  if (legacy) {
+    const archived = ['kimi-k3.1-pro', 'deepseek-v4.1-flash', 'minimax-m4', 'glm-5.4'];
+    if (names.length !== archived.length || archived.some(name =>
+      !config.models.some(m => m.modelId === name && m.providerId === config.provider.id))) {
+      throw new Error('历史模型配置不一致');
+    }
+  } else {
+    const selected = benchmarkModels(config.models, names);
+    if (names.length !== selected.length || config.provider.id !== 'workbuddy-gateway' ||
+        config.deepseekProvider.id !== 'deepseek' || plan.flash?.model !== 'deepseek-flash' ||
+        plan.flash.url !== flashUrl) throw new Error('模型配置不一致');
+  }
+  const flashId = legacy ? 'deepseek-v4.1-flash' : 'deepseek-flash';
   const attempts: Attempt[] = [];
   const paths = new Set<string>();
   const images = new Map<string, string>();
@@ -39,7 +52,7 @@ export function report(base: string, ids: string[]) {
       const trace = join(path, 'trace.jsonl');
       const calls = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(c => c.verification !== true) : [];
       if (calls.some(c => !names.includes(c.model) || c.status === 409)) throw new Error('模型不符合白名单 ' + path);
-      if (plan.flash && calls.some(c => c.model === 'deepseek-v4.1-flash' && c.status === 200 &&
+      if (plan.flash && calls.some(c => c.model === flashId && c.status === 200 &&
           (c.upstream !== 'deepseek-flash' || c.verifiedFingerprint !== plan.flash.fingerprint))) {
         throw new Error('DeepSeek 响应版本不一致 ' + path);
       }

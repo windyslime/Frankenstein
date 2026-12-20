@@ -23,3 +23,6 @@ dist/
 # Desktop release staging and installers
 /.release-work/
 /release/
+
+# Local diagnostic exports
+/.local-logs/

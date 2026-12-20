@@ -3,21 +3,29 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Same face as DesktopTitlebar, with the gold accent from the rig studio.
-const mask = `<g fill="none" stroke="#ffdb87" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.65">
-  <path d="M4 10V5l4-2h8l4 2v5l-3 2v6l-5 3-5-3v-6z"/>
-  <path d="M7 12h10M9 7h6M12 13v4M4 15H2m18 0h2"/>
+// 4-module flat geometric "F" mark (light alabaster + obsidian + slate + amber gold).
+const mark = `<g>
+  <rect x="3.5" y="3" width="4.8" height="8.3" rx="0.8" fill="#18181b"/>
+  <rect x="3.5" y="12.7" width="4.8" height="8.3" rx="0.8" fill="#8a8a93"/>
+  <rect x="9.9" y="3" width="10.6" height="4.6" rx="0.8" fill="#18181b"/>
+  <rect x="9.9" y="9.7" width="8.3" height="4.6" rx="0.8" fill="#e5a93c"/>
 </g>`;
+
 const background = `<defs>
-  <linearGradient id="ink" x2=".25" y2="1"><stop stop-color="#393842"/><stop offset="1" stop-color="#101016"/></linearGradient>
+  <linearGradient id="paper" x2=".25" y2="1">
+    <stop stop-color="#f8f8f6"/>
+    <stop offset="1" stop-color="#efefec"/>
+  </linearGradient>
 </defs>`;
+
 const render = (width, height, viewBox, body) => new Resvg(
   `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}">${background}${body}</svg>`
 ).render();
+
 const icon = size => render(size, size, '0 0 36 36', `
-  <rect x="1" y="1" width="34" height="34" rx="8" fill="url(#ink)"/>
-  <rect x="1.4" y="1.4" width="33.2" height="33.2" rx="7.6" stroke="#ffffff" stroke-opacity=".18" stroke-width=".5" fill="none"/>
-  <g transform="translate(6 6)">${mask}</g>`).asPng();
+  <rect x="1" y="1" width="34" height="34" rx="8" fill="url(#paper)"/>
+  <rect x="1.35" y="1.35" width="33.3" height="33.3" rx="7.65" stroke="#18181b" stroke-opacity=".10" stroke-width=".5" fill="none"/>
+  <g transform="translate(6 6)">${mark}</g>`).asPng();
 
 export function makeAssets(dir) {
   const iconset = path.join(dir, 'app.iconset');
@@ -38,29 +46,22 @@ export function makeAssets(dir) {
   const images = sizes.map((size, index) => {
     const data = icon(size);
     const pos = 6 + index * 16;
-    header[pos] = header[pos+1] = size % 256;
-    header.writeUInt16LE(1, pos+4);
-    header.writeUInt16LE(32, pos+6);
-    header.writeUInt32LE(data.length, pos+8);
-    header.writeUInt32LE(offset, pos+12);
+    header[pos] = header[pos + 1] = size % 256;
+    header.writeUInt16LE(1, pos + 4);
+    header.writeUInt16LE(32, pos + 6);
+    header.writeUInt32LE(data.length, pos + 8);
+    header.writeUInt32LE(offset, pos + 12);
     offset += data.length;
     return data;
   });
   fs.writeFileSync(path.join(dir, 'app.ico'), Buffer.concat([header, ...images]));
 
-  const ticks = Array.from({length: 60}, (_, i) =>
-    `<path transform="rotate(${6*i})" d="M0 -67v${i%5 ? 3 : 7}" />`).join('');
   const panel = render(164, 314, '0 0 164 314', `
-    <rect width="164" height="314" fill="url(#ink)"/>
-    <g transform="translate(82 152)" fill="none" stroke="#ffdb87">
-      <g opacity=".22" stroke-width=".7">
-        <circle r="108"/><circle r="89"/><circle r="72"/><circle r="53"/>
-        <path d="M0 -124v74M0 50v74M-82 0h32M50 0h32"/>
-      </g>
-      <g opacity=".65">${ticks}</g>
-      <path d="M0 -93l4 4 -4 4 -4 -4zM0 85l4 4 -4 4 -4 -4z" fill="#ffdb87"/>
-      <g transform="scale(3.4) translate(-12 -12)">${mask}</g>
+    <rect width="164" height="314" fill="url(#paper)"/>
+    <g stroke="#18181b" stroke-opacity=".06" stroke-width="1" fill="none">
+      <path d="M24 0v314M82 0v314M140 0v314M0 78h164M0 157h164M0 236h164"/>
     </g>
+    <g transform="translate(82 152) scale(3.6) translate(-12 -12)">${mark}</g>
   `);
   const png = path.join(dir, 'panel.png');
   fs.writeFileSync(png, panel.asPng());

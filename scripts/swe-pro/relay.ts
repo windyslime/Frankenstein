@@ -9,8 +9,9 @@ import { verifyWorkerCopy } from '../evaluation/container';
 import { SecretVault } from '../../server/keychain';
 import { loadWorkBuddyModelIds } from '../../server/localWorkBuddy';
 import { isWorkBuddy, workBuddyConfigError } from '../../src/services/workbuddy';
+import { isDirectDeepSeek } from '../../src/data/availableModels';
 import type { ProviderConfig } from '../../src/types/domain';
-import { benchmarkModels, benchmarkRig, confirmResponse } from './rig';
+import { benchmarkModels, benchmarkRig, confirmResponse, flashUrl } from './rig';
 import type { Config } from './worker';
 
 export function localRig() {
@@ -30,47 +31,36 @@ export function localRig() {
     const allow = loadWorkBuddyModelIds() ?? selected.allowedModelIds;
     if (!allow?.length) throw new Error('需要非空的 WorkBuddy 开发白名单');
     const allModels = read<Config['models']>('models');
-    const models = benchmarkModels(allModels, selected.id, allow).map(m => ({ ...m }));
+    const models = benchmarkModels(allModels, allow);
     const slots = benchmarkRig(models, process.env.SWE_PRO_HEAD);
-    const provider: ProviderConfig = {
-      id: selected.id, name: selected.name, protocol: selected.protocol, status: 'connected',
-      baseUrl: 'http://127.0.0.1/v1', apiKeyRef: 'ENV://STDIO_RELAY', accentColor: selected.accentColor,
-      cacheProfile: selected.cacheProfile,
-    };
+    const sandboxProvider = (p: ProviderConfig): ProviderConfig => ({
+      id: p.id, name: p.name, gateway: p.gateway, protocol: p.protocol, status: 'connected',
+      baseUrl: 'http://127.0.0.1/v1', apiKeyRef: 'ENV://STDIO_RELAY', accentColor: p.accentColor,
+      cacheProfile: p.cacheProfile,
+    });
     const vault = new SecretVault(dataDir);
     const secret = vault.getSecret(selected.apiKeyRef);
     if (!secret) throw new Error('WorkBuddy 未配置');
     const endpoint = selected.baseUrl.replace(/\/+$/, '') + '/chat/completions';
-    const fingerprint = process.env.SWE_PRO_FLASH_FINGERPRINT;
-    const official = providers.find(p => p.id === 'deepseek' && p.status === 'connected' &&
-      /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/.test(p.baseUrl));
-    const directKey = official && fingerprint ? vault.getSecret(official.apiKeyRef) : null;
-    if (fingerprint && (!/^[a-f0-9]{32}$/.test(fingerprint) || !directKey ||
-        !allModels.some(m => m.providerId === 'deepseek' && m.modelId === 'deepseek-flash'))) {
-      throw new Error('需要已配置的官方 DeepSeek Flash 及固定响应指纹');
-    }
-    if (fingerprint) {
-      const direct = allModels.find(m => m.providerId === 'deepseek' && m.modelId === 'deepseek-flash')!;
-      const model = models.find(m => m.modelId === 'deepseek-v4.1-flash')!;
-      model.inputPricePer1M = direct.inputPricePer1M;
-      model.cachedInputPricePer1M = direct.cachedInputPricePer1M;
-      model.outputPricePer1M = direct.outputPricePer1M;
-    }
-    const config = { provider, models, slots };
-    const flash = fingerprint ? { url: 'https://api.deepseek.com/v1/chat/completions',
-      model: 'deepseek-flash', fingerprint } : undefined;
+    const fingerprint = process.env.SWE_PRO_FLASH_FINGERPRINT || undefined;
+    const official = providers.find(p => p.status === 'connected' && isDirectDeepSeek(p));
+    const directKey = official && vault.getSecret(official.apiKeyRef);
+    if (!official || !directKey) throw new Error('需要已连接的官方 DeepSeek Flash 独立渠道');
+    if (fingerprint && !/^[a-f0-9]{32}$/.test(fingerprint)) throw new Error('DeepSeek 响应指纹格式错误');
+    const config = { provider: sandboxProvider(selected), deepseekProvider: sandboxProvider(official), models, slots };
+    const flash = { url: flashUrl, model: 'deepseek-flash', fingerprint };
     // Credentials and the choice of upstream stay outside the task image.
     async function relay(body: Record<string, unknown>, signal: AbortSignal) {
       const { model, messages, tools, max_tokens } = body;
       if (!models.some(m => m.modelId === model) || !Array.isArray(messages)) throw new Error('请求不在白名单');
       const allowedTools = Array.isArray(tools)
         ? tools.filter(t => !['fetch_url', 'inspect_webpage'].includes(t.function?.name)) : [];
-      const direct = model === 'deepseek-v4.1-flash' ? flash : undefined;
+      const direct = model === flash.model ? flash : undefined;
       const result = await fetch(direct?.url ?? endpoint, {
         method: 'POST', signal, redirect: 'error',
         headers: { 'Content-Type': 'application/json', authorization: 'Bearer ' + (direct ? directKey : secret) },
         body: JSON.stringify({
-          model: direct?.model ?? model, messages, stream: true, max_tokens,
+          model, messages, stream: true, max_tokens,
           ...(allowedTools.length && { tools: allowedTools, tool_choice: 'auto' }),
         }),
       });
@@ -92,7 +82,7 @@ export async function runEngine(container: string, imageId: string, rig: ReturnT
   const closed = once(child, 'close');
   const abort = new AbortController();
   const log = (event: object) => appendFileSync(join(out, 'trace.jsonl'), JSON.stringify(event) + '\n');
-  let done: { state: string; agents: unknown[]; usageEvents: number } | undefined;
+  let done: { state: string; agents: unknown[]; usageEvents: number; gradingDraft?: boolean } | undefined;
   let requests = 0;
   const input = createInterface({ input: child.stdout });
   child.stderr.on('data', chunk => appendFileSync(join(out, 'worker.log'), chunk));
@@ -120,7 +110,7 @@ export async function runEngine(container: string, imageId: string, rig: ReturnT
     const call = rig.relay(body, AbortSignal.any([abort.signal, AbortSignal.timeout(300_000)]))
       .catch(() => ({ status: 408, body: 'relay outcome unknown' }))
       .then(reply => {
-        const direct = body.model === 'deepseek-v4.1-flash' ? rig.flash : undefined;
+        const direct = body.model === rig.flash.model ? rig.flash : undefined;
         log({ id, model: body.model, status: reply.status, ms: Date.now() - start,
           upstream: direct?.model, verifiedFingerprint: reply.status === 200 ? direct?.fingerprint : undefined });
         if (!abort.signal.aborted) child.stdin.write(JSON.stringify({ id, ...reply }) + '\n');

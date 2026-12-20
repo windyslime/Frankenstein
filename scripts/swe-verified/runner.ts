@@ -9,7 +9,7 @@ import { SecretVault } from '../../server/keychain';
 import { loadWorkBuddyModelIds } from '../../server/localWorkBuddy';
 import { workBuddyConfigError } from '../../src/services/workbuddy';
 import { containerVerifier, localImage } from '../evaluation/container';
-import { EvaluationEngine, usage } from '../evaluation/engine';
+import { EvaluationEngine, copyGradingTree, usage } from '../evaluation/engine';
 import { runAblation } from '../evaluation/ablation';
 import { sources, fingerprint, openSeal, seal } from '../evaluation/integrity';
 import { verifiedOptions, verifiedTrials } from './options';
@@ -356,7 +356,14 @@ async function runSingleTrial(params: {
       }
     }
 
-    patchText = extractCleanModelPatch(wsDir);
+    const submitted = db.getTask(task.id);
+    if (submitted?.delivery?.published === false && submitted.delivery.selected) {
+      const gradeDir = path.join(tmpRoot, 'grading');
+      copyGradingTree(submitted, db.runs, gradeDir);
+      patchText = extractCleanModelPatch(gradeDir);
+    } else {
+      patchText = extractCleanModelPatch(wsDir);
+    }
   } finally {
     db?.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -45,6 +45,10 @@ export interface CreateServerOptions {
   allowedOrigins?: readonly string[];
   authToken?: string;
   secretStorage?: SecretStorage;
+  /** Only the local host can register a verifier and its associated metric.
+   * Return undefined for tasks outside the registration. */
+  isolatedCommand?: import('./tools').IsolatedCommand;
+  competitionObjective?: (task: TaskRecord) => import('./competitionObjective').CompetitionObjective | undefined;
   diagnostics?: Pick<ReturnType<typeof import('./diagnostics').createDiagnostics>, 'record'>;
 }
 
@@ -177,7 +181,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
     ? undefined : options.workBuddyModelIds;
   const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace, workBuddyModelIds);
   const vault = new SecretVault(db.dataDir, options.secretStorage);
-  const orchestrator = new Engine(db, vault);
+  const orchestrator = new Engine(db, vault, options.isolatedCommand, options.competitionObjective);
   const sseClients = new Set<http.ServerResponse>();
 
   orchestrator.events.on('sse', (evt: { type: string; payload: unknown }) => {
@@ -522,7 +526,11 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
           const existingById = new Map(db.getProviders().map((p) => [p.id, p]));
           for (const next of body.providers) {
             const prev = existingById.get(next.id);
+            if (next.gateway !== undefined && next.gateway !== 'workbuddy')
+              return sendJson(res, 422, { error: '不支持的网关类型' });
             if (!prev) continue;
+            // Older clients do not send this field when editing a catalog.
+            if (prev.gateway) next.gateway = prev.gateway;
             const changedTarget = prev.baseUrl !== next.baseUrl || prev.apiKeyRef !== next.apiKeyRef;
             if (changedTarget && vault.getSecretStatus(prev.apiKeyRef).hasSecret) {
               return sendJson(res, 409, { error: '已配置密钥的服务商不可直接修改地址或密钥引用，请先清除密钥' });

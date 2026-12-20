@@ -43,7 +43,7 @@ it('inserts replacement source verbatim even if it contains JS substitution sequ
     }, {
       workspacePath: root, mode: 'frankenstein', roleTitle: '执行', modelName: 'mock',
       activeTier: 'turbo', rules: [], taskApprovedResources: new Set(), touchedFiles: new Set(),
-      vault: new SecretVault(root), signal: new AbortController().signal, allowHostRepoEdits: false,
+      vault: new SecretVault(root), signal: new AbortController().signal,
       requestPermission: async () => false,
     });
     expect(result.status).toBe('done');
@@ -66,4 +66,28 @@ it('permits slow compiler runs only when the host explicitly enables long comman
   expect(commandTimeout(400000, true)).toBe(400000);
   expect(commandTimeout(9999999, true)).toBe(600000);
   expect(commandTimeout(-1, true)).toBe(1000);
+});
+
+it('requires a workspace approval for host edits even with a stale plan override', async () => {
+  const { FRANKENSTEIN_HOST_ROOT } = await import('../../server/tools');
+  const root = mkdtempSync(join(tmpdir(), 'frank-host-'));
+  try {
+    const requested: string[] = [];
+    const ctx = {
+      workspacePath: root, publicationRoot: FRANKENSTEIN_HOST_ROOT, mode: 'frankenstein' as const,
+      roleTitle: '执行', modelName: 'mock', activeTier: 'sandbox' as const, rules: [],
+      taskApprovedResources: new Set<string>(), touchedFiles: new Set<string>(),
+      vault: new SecretVault(root), signal: new AbortController().signal, allowHostRepoEdits: true,
+      requestPermission: async ({ approvalKey }: { approvalKey?: string }) => {
+        requested.push(approvalKey ?? '');
+        return false;
+      },
+    };
+    const call = { id: 'host', name: 'write_file', arguments: { path: 'package.json', content: 'Frankenstein' } };
+    expect((await executeAgentTool(call, ctx)).status).toBe('blocked');
+    expect(requested).toEqual(['write:package.json']);
+    ctx.taskApprovedResources.add('write:package.json');
+    expect((await executeAgentTool(call, ctx)).status).toBe('done');
+    expect(readFileSync(join(root, 'package.json'), 'utf8')).toBe('Frankenstein');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -29,7 +29,7 @@ async function probe(evalScript: string) {
   }, {
     workspacePath: root, mode: 'frankenstein', roleTitle: '测试', modelName: 'mock',
     activeTier: 'auto', rules: [], taskApprovedResources: new Set(), touchedFiles: new Set(),
-    vault: new SecretVault(root), signal: new AbortController().signal, allowHostRepoEdits: false,
+    vault: new SecretVault(root), signal: new AbortController().signal,
     requestPermission: async () => false,
   });
   return JSON.parse(tool.outputForModel);

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CandidateReport } from '../src/types/domain';
+import type { CandidateReport, Evidence } from '../src/types/domain';
 import type { Recipe, RecipeScope } from '../src/types/learning';
 import type { SecretVault } from './keychain';
 import { executeWorkspaceCommand } from './policy';
@@ -21,13 +21,25 @@ export function validateRecipe(entry: Recipe, project: string) {
   if (!['syntax','json','page'].includes(entry.kind) || entry.permission !== 'isolated-read' ||
       !/^[a-zA-Z0-9_][a-zA-Z0-9_.\/-]{0,199}$/.test(entry.file) ||
       path.posix.normalize(entry.file) !== entry.file || !safePath(project,entry.file) ||
-      (entry.kind === 'page' ? entry.file !== 'index.html' : entry.kind === 'json' ?
+      (entry.kind === 'page' ? !/\.html?$/i.test(entry.file) : entry.kind === 'json' ?
         !entry.file.endsWith('.json') : !/\.[cm]?js$/.test(entry.file)) ||
       !entry.scope || !isPermissionTier(entry.scope.tier) || !entry.scope.category ||
       !['frankenstein','shangyang'].includes(entry.scope.mode) || !/^[a-f0-9]{64}$/.test(entry.scope.constraintsHash) ||
       entry.id !== recipeId(entry.scope,entry.kind,entry.file) || new Set(entry.evidence).size < 2 ||
       !Number.isSafeInteger(entry.version) || entry.version < 1)
     throw new Error('复用检查未通过文件、权限或来源校验');
+}
+
+export function recipeTarget(record: Evidence): Pick<Recipe,'kind'|'file'> | undefined {
+  if (record.kind === 'command' && record.command && (record.expectedExitCode ?? 0) === 0) {
+    const match = /^node --check ([a-zA-Z0-9_][\w./-]*\.[cm]?js)$/.exec(record.command);
+    if (match) return { kind:'syntax',file:match[1] };
+  }
+  if (record.kind === 'browser' && !record.replay && record.entry && !record.page?.selector &&
+      !record.page?.width && record.page?.kind !== 'replay' && !record.page?.visualReview &&
+      /^[a-zA-Z0-9_][\w./-]*\.html?$/i.test(record.entry)) return {kind:'page',file:record.entry};
+  if (record.kind === 'diff' && record.observation?.jsonValid !== undefined && record.target?.endsWith('.json'))
+    return {kind:'json',file:record.target};
 }
 
 export function candidates(report: CandidateReport) {
@@ -47,18 +59,11 @@ export function candidates(report: CandidateReport) {
       if (!checkEvidence([record],{candidateId:report.id,workspaceRevision:record.workspaceRevision,
           requirementVersion:record.requirementVersion,verifiedAt:record.verifiedAt})) continue;
     } catch {continue;}
-    if (record.kind==='command' && record.exitCode===0) {
-      const match = /^node --check ([a-zA-Z0-9_][\w./-]*\.[cm]?js)$/.exec(record.label);
-      if (match) add('syntax',match[1]);
-    }
-    if (record.kind==='browser' && record.screenshot && !record.replay) add('page','index.html');
-    if (record.kind==='diff' && record.label.endsWith('.json JSON')) add('json',record.label.slice(0,-5));
-    if (record.kind==='diff' && record.label.endsWith('.json') && !record.truncated) {
-      try {
-        JSON.parse(record.log.slice(record.log.indexOf('\n')+1).split('\n变更片段\n')[0]);
-        add('json',record.label);
-      } catch { /* A partial or malformed artifact cannot seed a reusable validator. */ }
-    }
+    const target = recipeTarget(record);
+    if (!target || (target.kind === 'syntax' && record.exitCode !== 0) ||
+        (target.kind === 'page' && !record.screenshot) ||
+        (target.kind === 'json' && record.observation?.jsonValid !== true)) continue;
+    add(target.kind,target.file);
   }
   return [...methods.values()];
 }

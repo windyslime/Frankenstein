@@ -7,7 +7,8 @@ import type { MemoryType, MemoryEntry, Observation, ProjectKnowledge, Recipe, Kn
 import type { SecretVault } from './keychain';
 import { digest, type RunStore } from './runStore';
 import { categoryOf, observe, profiles, pairs, modelVersion, measurableOutcome } from './learning';
-import { candidates, recipeId, testRecipe, validateRecipe } from './recipes';
+import { candidates, recipeTarget, recipeId, testRecipe, validateRecipe } from './recipes';
+import { applicableEvidence } from './proof';
 
 export const projectKey = (root:string) => digest(fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root));
 const now = () => new Date().toISOString();
@@ -19,12 +20,6 @@ export function transition(successes:number, failures:number, passed:boolean):Kn
   if (failures>=3 && failures>=successes) return 'invalid';
   if (!passed || failures>0 && successes<failures*3) return 'degraded';
   return successes>=2 ? 'verified' : 'candidate';
-}
-
-export function explicitPreferences(request:string) {
-  return request.split(/\n|[。；]/).map(s=>s.trim())
-    .filter(line=> /^(?:请)?(?:以后(?:请)?一律|今后(?:请)?始终|(?:长期记住|记住我的长期偏好|我的长期偏好|always remember|remember my preference)(?:[，：: ]|$))/i.test(line))
-    .filter(s=>s.length<=600 && !/密码|密钥|token|API_KEY|password/i.test(s));
 }
 
 interface RecallSnapshot {
@@ -39,7 +34,8 @@ function memoryFingerprint(entry:MemoryEntry) {
 function scopeFor(task:TaskRecord) {
   const board=task.runtime!;
   return {mode:task.mode,category:categoryOf(task).category,tier:board.tier ?? task.delivery?.tier ?? 'review',
-    constraintsHash:digest([...(board.requirement?.intent.constraints ?? [])].sort())};
+    constraintsHash:digest([...(board.requirement?.intent.constraints ?? [])].sort()
+      .concat(board.requirement?.constraints ? [JSON.stringify(board.requirement.constraints)] : []))};
 }
 
 export class Knowledge {
@@ -275,7 +271,13 @@ export class Knowledge {
   captureUser(task:TaskRecord,vault:SecretVault) {
     const project=task.workspacePath!;
     if (!this.enabled(project)) return;
-    for (const text of explicitPreferences(task.runtime!.originalRequest)) {
+    const confirmed = task.runtime?.requirement;
+    if (!confirmed || confirmed.workspace !== project) return;
+    for (const text of confirmed.remember ?? []) {
+      // Exact provenance and sensitive-data filtering. Neither can opt a
+      // user into memory by detecting words in the request.
+      if (!text || text.length > 600 || !confirmed.request.includes(text) || safe(text,vault)!==text ||
+          /密码|密钥|token|API_KEY|password/i.test(text)) continue;
       const id=digest(['user',text]);
       if (!this.entries(project).some(e=>e.id===id)) this.put(project,{
         id, kind:'user',text:safe(text,vault),source:task.runtime!.runId,enabled:true,state:'verified',
@@ -307,21 +309,27 @@ export class Knowledge {
     this.put(project,{...base,id:'model/'+board.runId,kind:'model',text:safe(
       outcomes.map(o=>[o.version,o.category,o.role,o.delivered?'通过':'未通过'].join(' ')).join(' · ') ||
       '联合产物，不单独归因',vault)});
-    if (!selected || !measurableOutcome(selected)) return;
-    const methods=candidates(selected);
-    const labels=selected?.evidence.filter(e=>e.kind==='command' || e.kind==='browser' ||
-      e.kind==='assertion').map(e=>e.label).sort() ?? [];
-    const json=[...new Set(selected?.evidence.filter(e=>e.kind==='diff' && /\.json(?: JSON)?$/.test(e.label))
-      .map(e=>'JSON '+e.label.replace(/ JSON$/,'')) ?? [])].sort();
-    const method = safe(labels.join(' + ') || json.join(' + ') || '逐项核对产物', vault);
+    if (!selected || !measurableOutcome(selected, board.requirement)) return;
+    const evidence = applicableEvidence(selected.evidence, board.requirement?.acceptance ?? selected.checks, selected.visualReview);
+    const methods = candidates({ ...selected, evidence });
+    const active = evidence.filter(e=>e.kind==='command' || e.kind==='browser' || e.kind==='assertion');
+    const observations = active.length ? active : evidence.filter(e=>e.kind==='diff' && e.observation?.jsonValid !== undefined);
+    const targets = observations.map(recipeTarget);
+    const reusable = targets.length > 0 && targets.every(Boolean);
+    const labels = observations.map(e => {
+      if (e.kind==='command') return e.command ?? '未绑定命令';
+      if (e.kind==='browser') return '截图 ' + (e.entry ?? '未绑定入口');
+      if (e.kind==='assertion') return (e.validator ?? '专项检查') + ' ' + (e.probe?.file ?? '');
+      return 'JSON ' + (e.target ?? '未绑定文件');
+    }).sort();
+    const method = safe([...new Set(labels)].join(' + ') || '逐项核对产物', vault);
     const appliesTo=categoryOf(task).category;
-    // Only literal, reviewed check types may accumulate experience across
-    // revisions. Text recall still requires the last verified revision.
     const scope=scopeFor(task);
-    const legacy=digest(['method',appliesTo,method,version]);
-    const reusable=labels.length ? labels.every(label=>/^node --check [\w./-]+\.[cm]?js$/.test(label) ||
-      label==='首页截图') : json.length>0;
-    const id=reusable ? digest(['method-v3',scope,labels.length?labels:json]) : legacy;
+    // A localized label never identifies a recipe. Match the exact method
+    // and file, and keep non-reusable measurements local to this revision.
+    const keys=observations.map(e=>digest([e.kind,e.command,e.target,e.entry,e.page,e.probe])).sort();
+    const id = reusable ? digest(['method-v4',scope,targets.map(t=>digest(t)).sort()]) :
+      digest(['measurement-v4',scope,keys,version]);
     const prior=this.entries(project).find(e=>e.id===id);
     if (prior?.source===board.runId || prior?.origins?.some(o=>o.run===board.runId)) return;
     const successes=(prior?.successes ?? 0)+Number(passed);
@@ -331,7 +339,7 @@ export class Knowledge {
     const entry:MemoryEntry={
       ...base,kind:'experience',id,appliesTo,scopeHash:digest(scope),problem:safe(board.originalRequest,vault),
       rootCause:issues || '未观察到已知缺陷',method,text:appliesTo+' · 已使用的检查 '+method,
-      state: state==='verified' && (!proof.length || !methods.length && !selected?.evidence.some(e=>e.ok &&
+      state: state==='verified' && (!proof.length || !methods.length && !evidence.some(e=>e.ok &&
         !e.blocked && e.kind==='assertion' && e.digest)) ? 'candidate' : state,
       origins:[...(prior?.origins ?? []),{run:board.runId,version}].slice(-60),
       successes,failures,enabled:prior?.enabled ?? true,

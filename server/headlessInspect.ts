@@ -14,15 +14,21 @@ export interface WebpageInspectOptions {
   waitMs?: number;
   evalScript?: string;
   isolatedWorld?: boolean;
+  /** Only for the host-defined, isolated interaction generator. */
+  driveInput?: boolean;
   screenshotAbsPath?: string;
+  reviewPreview?: boolean;
   timeoutMs?: number;
   signal: AbortSignal;
 }
 
 export interface WebpageInspectResult {
+  unavailable?: boolean;
   ok: boolean;
   mode: 'electron-webgl' | 'static-fallback';
   entryPath: string;
+  viewport?: { width: number; height: number };
+  image?: { width: number; height: number };
   consoleErrors: string[];
   consoleWarnings: string[];
   notFoundPaths: string[];
@@ -46,6 +52,7 @@ export interface WebpageInspectResult {
   evalResult?: unknown;
   evalError?: string | null;
   screenshotSaved?: string | null;
+  reviewPreview?: true;
   screenshotTiming?: 'after-eval' | 'after-eval-error' | 'after-load' | null;
 }
 
@@ -147,7 +154,9 @@ export async function inspectWorkspaceWebpage(
       waitMs: opts.waitMs ?? 1500,
       evalScript: opts.evalScript,
       isolatedWorld: opts.isolatedWorld,
+      driveInput: opts.driveInput===true&&opts.isolatedWorld===true,
       screenshotAbsPath: opts.screenshotAbsPath,
+      reviewPreview: opts.reviewPreview,
     }),
     { encoding: 'utf8', mode: 0o600, flag: 'wx' },
   );
@@ -192,7 +201,7 @@ export async function inspectWorkspaceWebpage(
     child.on('close', () => {
       if (opts.signal.aborted || timedOut) {
         finish({
-          ok: false, mode: 'electron-webgl', entryPath: opts.entryPath || 'index.html',
+          ok: false, unavailable:true, mode: 'electron-webgl', entryPath: opts.entryPath || 'index.html',
           consoleErrors: [], consoleWarnings: [], notFoundPaths: [], pageErrors: [],
           loadErrors: [timedOut ? `无头浏览器检查超时（${timeoutMs}ms）` : '探测已中止'],
         });
@@ -211,7 +220,7 @@ export async function inspectWorkspaceWebpage(
         }
       }
       finish({
-        ok: false,
+        ok: false, unavailable:true,
         mode: 'electron-webgl',
         entryPath: opts.entryPath || 'index.html',
         consoleErrors: [],

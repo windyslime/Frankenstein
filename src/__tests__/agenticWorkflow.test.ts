@@ -8,7 +8,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHistoricalReplayServer } from '../../scripts/replay/server';
-import { evaluateFilePolicy, extractExplicitUserCommand } from '../../server/policy';
+import { evaluateFilePolicy } from '../../server/policy';
+import { extractExplicitUserCommand } from '../../scripts/replay/legacyRouting';
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { buildAssignmentsFromPreset, RIG_PRESETS } from '../data/anatomicalSlots';
 import type { TaskRecord } from '../types/domain';
@@ -422,7 +423,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     } finally {
       await env.close();
     }
-  });
+  }, process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1' ? 45000 : 5000);
 
   it('automatically falls back to XML <tool_call> protocol when an upstream rejects native tools with HTTP 400', async () => {
     const wsDir = makeTempDir('frankenstein-xml-fallback-');
@@ -432,7 +433,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
       const sys = req.messages[0]?.content ?? '';
       if (req.tools && req.tools.length > 0) {
         res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'tools parameter is not supported by this free relay' }));
+        res.end(JSON.stringify({ error: {param:'tools',code:'unsupported_tools',message:'tools parameter is not supported by this free relay'} }));
         return;
       }
 
@@ -997,7 +998,7 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
     } finally {
       await env.close();
     }
-  });
+  }, process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1' ? 45000 : 5000);
 
   it('enforces file policy (blocks traversal and .env, asks in review tier) and supports workspace creation API', async () => {
     const wsDir = makeTempDir('frankenstein-policy-ws-');

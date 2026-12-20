@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { fileReading } from './reading';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -13,7 +14,7 @@ import type { SecretVault } from '../../server/keychain';
 import { evaluateCommandPolicy, evaluateFilePolicy } from '../../server/policy';
 import { modelIdentity, recordUsage } from '../../server/modelCalls';
 import { streamModelCompletion } from '../../server/adapters';
-import { assess, behavioralRequiresRuntime, requiredProof, supportsCheck } from '../../server/delivery';
+import { assess, supportsCheck } from '../../server/delivery';
 import { bindEvidence, qualifies } from '../../server/evidence';
 import { digest } from '../../server/runStore';
 import { newBoard } from '../../server/lifecycle';
@@ -73,7 +74,7 @@ function permissionTask(root: string, commandOrResource: string): TaskRecord {
   };
 }
 
-function permissionHarness(root: string, commandOrResource: string) {
+function permissionHarness(root: string, commandOrResource: string, approvalKey = commandOrResource) {
   const db = openDb(root);
   const runtime = new AgentRuntime(db, fakeVault);
   const task = permissionTask(root, commandOrResource);
@@ -84,11 +85,18 @@ function permissionHarness(root: string, commandOrResource: string) {
   run.rules = structuredClone(db.getPolicyRules());
   runtime.activeRuns.set(task.id, run);
   const item = task.stream[0];
-  runtime.pendingPermissions.set(item.id, () => {});
+  runtime.pendingPermissions.set(item.id, { resolve: () => {}, approvalKey });
   return { db, runtime, task, run, item };
 }
 
 describe('permission whitelist scope', () => {
+  it('uses the approved resource key even if the display label names a different file', () => {
+    const root = tempDir();
+    const { runtime, task, item } = permissionHarness(root, 'write_file label.txt', 'read:allowed.txt');
+    runtime.resolvePendingPermission(task.id, item.id, 'approved', 'task');
+    expect([...runtime.taskApprovedCommands.get(task.id)!]).toEqual(['read:allowed.txt']);
+  });
+
   it('keeps a whitelisted command in the current run and never rewrites shared policy rules', () => {
     const root = tempDir();
     const { db, runtime, task, run, item } = permissionHarness(root, 'node scripts/generate.js');
@@ -97,7 +105,7 @@ describe('permission whitelist scope', () => {
     const before = JSON.stringify(db.getPolicyRules());
 
     let resolved: unknown;
-    runtime.pendingPermissions.set(item.id, (result) => { resolved = result; });
+    runtime.pendingPermissions.set(item.id, { approvalKey: command, resolve: result => { resolved = result; } });
     expect(runtime.resolvePendingPermission(task.id, item.id, 'approved', 'whitelist')).toBeTruthy();
 
     expect(resolved).toEqual({ decision: 'approved', scope: 'whitelist' });
@@ -118,14 +126,14 @@ describe('permission whitelist scope', () => {
 
   it('turns a whitelisted file prompt into a run-scoped resource grant', () => {
     const root = tempDir();
-    const { db, runtime, task, run, item } = permissionHarness(root, 'write_file guarded.txt');
+    const { db, runtime, task, run, item } = permissionHarness(root, 'write_file guarded.txt', 'write:guarded.txt');
     const before = JSON.stringify(db.getPolicyRules());
     expect(evaluateFilePolicy('guarded.txt', 'write', root, 'review', run.rules!, new Set()).verdict).toBe('ask');
 
     runtime.resolvePendingPermission(task.id, item.id, 'approved', 'whitelist');
 
     const grants = runtime.taskApprovedCommands.get(task.id)!;
-    expect(grants.has('write_file guarded.txt')).toBe(true);
+    expect(grants.has('write_file guarded.txt')).toBe(false);
     expect(grants.has('write:guarded.txt')).toBe(true);
     expect(evaluateFilePolicy('guarded.txt', 'write', root, 'review', run.rules!, grants).verdict).toBe('allow');
     // Only the approved path, only in this run.
@@ -147,7 +155,7 @@ describe('permission whitelist scope', () => {
 
   it('normalizes a whitelisted file path so a later prompt for the same file is covered', () => {
     const root = tempDir();
-    const { runtime, task, run, item } = permissionHarness(root, 'write_file ./guarded.txt');
+    const { runtime, task, run, item } = permissionHarness(root, '修改文件（界面翻译）', 'write:./guarded.txt');
     runtime.resolvePendingPermission(task.id, item.id, 'approved', 'whitelist');
     const grants = runtime.taskApprovedCommands.get(task.id)!;
     expect(grants.has('write:guarded.txt')).toBe(true);
@@ -301,6 +309,37 @@ async function completeSlot(
 }
 
 describe('model identity and truncated completions through completeForSlot', () => {
+  it('uses native Flash output across roles, preserves prior receipts, and respects an explicit token budget', async () => {
+    const h = slotHarness();
+    const provider = { ...h.provider, id: 'deepseek', baseUrl: 'https://api.deepseek.com/v1' };
+    const model = { ...h.model, id: 'deepseek:deepseek-flash', providerId: provider.id,
+      modelId: 'deepseek-flash', maxContextTokens: 128_000, effectiveContextTokens: 1_000_000,
+      inputPricePer1M: null, outputPricePer1M: null, capabilities: { ...h.model.capabilities, toolCalls: true } };
+    const bodies: Array<{max_tokens: number}> = [];
+    vi.stubGlobal('fetch', async (_input: unknown, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return new Response(openAiFrame({ model: model.modelId, finish: 'stop', content: 'ok',
+        usage: { prompt_tokens: 100, completion_tokens: 50 } }), { status: 200 });
+    });
+    const generate = (role: 'right_arm' | 'left_arm' | 'torso' | 'throat', op: string) =>
+      h.runtime.completeForSlot(h.task, role, { model, provider }, {
+        itemId: 'm-call', operation: op, systemPrompt: 'system', userPrompt: 'code',
+        tools: [{ name: 'write_file', description: 'write', parameters: { type: 'object', properties: {} } }],
+        signal: h.run.controller.signal, onDelta: () => {},
+      }, false);
+    await generate('right_arm', 'execute/1/main/5');
+    await generate('right_arm', 'execute/1/main/5');
+    await generate('left_arm', 'execute/1/secondary/5');
+    await generate('torso', 'blind/one');
+    await generate('throat', 'alignment/extract');
+    expect(bodies.map(b => b.max_tokens)).toEqual(Array(4).fill(384_000));
+    expect(h.task.ledger.filter(row => row.type === 'usage')).toHaveLength(4);
+    h.task.preferences = { tokenLimit: 2000 };
+    await generate('right_arm', 'execute/1/main/6');
+    expect(bodies[4].max_tokens).toBeGreaterThan(0);
+    expect(bodies[4].max_tokens).toBeLessThan(1400);
+  });
+
   it('marks a normal-run model substitution and warns without attributing it silently', async () => {
     const harness = slotHarness();
     const calls = stubFetch(openAiFrame({
@@ -479,50 +518,37 @@ describe('proof requirements for interactive criteria', () => {
   const diff: Evidence = { id: 'E1', kind: 'diff', label: 'app.js', log: '+<button>', ok: true };
   const browser: Evidence = { id: 'E2', kind: 'browser', label: '首页截图', log: '{}', ok: true, screenshot: 'shot.png' };
 
-  it('requires runtime proof for clearly interactive criteria and preserves static diff proof', () => {
-    expect(behavioralRequiresRuntime('点击按钮后显示弹窗')).toBe(true);
-    expect(behavioralRequiresRuntime('clicking the button shows the dialog')).toBe(true);
-    expect(behavioralRequiresRuntime('取消按钮关闭弹窗')).toBe(true);
-    expect(behavioralRequiresRuntime('上传图片后显示预览')).toBe(true);
-    expect(requiredProof('点击按钮后显示弹窗')).toBe('browser');
-    expect(requiredProof('提交表单后显示成功提示')).toBe('browser');
-    expect(requiredProof('点击按钮后显示弹窗')).not.toBe('diff');
+  const probe = { kind: 'interaction' as const, file: 'index.html', width: 360, height: 640,
+    target: 'dialog', click: 'button', text: 'Saved' };
+  const interactive: AcceptanceCheck = { id:'C1', text:'点击按钮后显示弹窗', met:false, requires:'assertion',
+    checks:[{ id:'K1',kind:'assertion',probe }] };
+  const assertion: Evidence = {
+    id:'E3',kind:'assertion',criterion:'C1',validator:'interaction',probe,checkIds:['K1'],
+    label:'点击后显示弹窗',log:'ok',ok:true,screenshot:'shot.png',observation:{changed:true,visible:true,match:true,viewport:{width:360,height:640}},
+  };
 
-    // Legitimate code and document criteria stay untyped, so the existing
-    // runtimeKernel case (criteria 'a' + diff) and textual diff proof hold.
-    for (const text of [
-      'a', '创建 app.js', '写 README', '说明用途', '实现按钮点击处理函数', '点击按钮的事件绑定',
-      '点击按钮后显示弹窗的实现函数', 'README 说明点击按钮后显示弹窗的步骤',
-      '按钮颜色为蓝色', '提交按钮显示为蓝色', '保存成功', '按钮组件',
-    ]) {
-      expect(requiredProof(text), text).toBeUndefined();
-      expect(supportsCheck({ id: 'C9', text, met: false }, [diff], ['E1']), text).toBe(true);
+  it('preserves runtime proof and static requirements across translations and descriptions of the same UI', () => {
+    for (const text of ['点击按钮后显示弹窗','clicking the button shows the dialog','取消按钮关闭弹窗',
+        '上传图片后显示预览','README 说明点击按钮后显示弹窗的步骤','按钮组件','保存成功']) {
+      expect(supportsCheck({ ...interactive, text }, [diff], ['E1']), text).toBe(false);
+      expect(supportsCheck({ ...interactive, text }, [assertion], ['E3']), text).toBe(true);
+      expect(supportsCheck({ id:'C9', text, met:false, checks:[{kind:'diff',target:'app.js',id:'K9'}] },
+        [{...diff, checkIds:['K9'],target:'app.js'}], ['E1']), text).toBe(true);
     }
   });
 
-  it('rejects a diff-only reviewer pass for a behavioral criterion', () => {
-    const criteria: AcceptanceCheck[] = [{ id: 'C1', text: '点击按钮后显示弹窗', met: false }];
-    const diffOnly = assess(criteria, JSON.stringify({
-      passed: true, blockers: [], checks: [{ id: 'C1', status: 'passed', evidence: ['E1'] }],
-    }), [diff]);
-    expect(diffOnly.checks[0]).toMatchObject({ requires: 'browser', status: 'unverified', met: false });
-    expect(diffOnly.passed).toBe(false);
-
-    const withBrowser = assess(criteria, JSON.stringify({
-      passed: true, blockers: [], checks: [{ id: 'C1', status: 'passed', evidence: ['E2'] }],
-    }), [browser]);
-    expect(withBrowser.checks[0].status).toBe('passed');
-    expect(withBrowser.passed).toBe(true);
-
-    const assertion: Evidence = {
-      id: 'E3', kind: 'assertion', criterion: 'C1', validator: 'interaction',
-      label: '点击后显示弹窗', log: 'ok', ok: true, screenshot: 'shot.png',
-    };
-    expect(supportsCheck(criteria[0], [assertion], ['E3'])).toBe(true);
+  it('rejects both static diffs and passive screenshots for a bound interaction', () => {
+    for (const evidence of [diff,browser,assertion]) {
+      const verdict = assess([interactive], JSON.stringify({
+        passed:true,blockers:[],checks:[{id:'C1',status:'passed',evidence:[evidence.id]}],
+      }), [evidence]);
+      expect(verdict.checks[0].status).toBe(evidence===assertion ? 'passed' : 'unverified');
+      expect(verdict.passed).toBe(evidence===assertion);
+    }
   });
 
   it('refuses to qualify a report whose behavioral check cites only a diff', () => {
-    const criteria: AcceptanceCheck[] = [{ id: 'C1', text: '点击按钮后显示弹窗', met: false }];
+    const criteria = [interactive];
     const diffOnly = assess(criteria, JSON.stringify({
       passed: true, blockers: [], checks: [{ id: 'C1', status: 'passed', evidence: ['E1'] }],
     }), [diff]);
@@ -580,7 +606,7 @@ describe('truncated executor and reviewer in the v2 workflow', () => {
         requests.push({ sys, model: String(parsed.model ?? ''), afterTool });
         const role = sys.includes('执行工程师') ? 'executor' : sys.includes('独立盲审') ? 'reviewer' : 'other';
         const reply = (() => {
-          if (sys.includes('需求助手')) return { goal: '创建文件', criteria: ['创建 app.js'] };
+          if (sys.includes('需求助手')) return { ...fileReading('app.js', '创建 app.js'), what: '创建文件' };
           if (sys.includes('工作台的主控')) return {
             message: '分配', continueTask: true, adjustmentRequested: false, assignments: [],
             executionMode: 'standard', verificationCommands: ['node --check app.js'],

@@ -11,9 +11,10 @@ export function roleBindings(slots: Rig) {
 
 function catalog(db: FrankensteinDatabase) {
   return [
-    db.getProviders().map(p=>[p.id,p.protocol,p.baseUrl]).sort(),
+    db.getProviders().map(p=>[p.id,p.protocol,p.baseUrl,...(p.gateway ? [p.gateway] : [])]).sort(),
     db.getModels().filter(isChatModel).map(m=>[m.id,m.modelId,m.providerId,m.version,m.capabilities,
-      m.maxContextTokens,m.effectiveContextTokens,m.maxConcurrency,m.inputPricePer1M,m.outputPricePer1M,m.cachedInputPricePer1M]).sort(),
+      m.maxContextTokens,m.effectiveContextTokens,m.maxConcurrency,m.inputPricePer1M,m.outputPricePer1M,m.cachedInputPricePer1M,
+      ...(m.maxOutputTokens === undefined ? [] : [m.maxOutputTokens])]).sort(),
   ];
 }
 

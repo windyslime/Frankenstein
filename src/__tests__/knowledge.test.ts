@@ -7,7 +7,7 @@ import { FrankensteinDatabase } from '../../server/db';
 import { newBoard } from '../../server/lifecycle';
 import { workspaceRevision } from '../../server/snapshots';
 import { bindEvidence } from '../../server/evidence';
-import { transition, explicitPreferences } from '../../server/knowledge';
+import { transition } from '../../server/knowledge';
 import { calibration, pairs, profiles, historyAdjustment, modelVersion } from '../../server/learning';
 import { validateRecipe } from '../../server/recipes';
 import type { SecretVault } from '../../server/keychain';
@@ -37,7 +37,7 @@ function taskFor(request='写一个程序') {
   task.delivery={ mode:'standard', tier:'auto', maxWaves:2, selected:board.runId, candidates:[{
     id:board.runId, wave:1,passed:true, score:90,blockers:[],checks:[],authors:[model.modelId],
     kind:'original',confidence:0.7, tokens:120, costCny:0.2,durationMs:100,
-    evidence:bindEvidence([{id:'E1',kind:'command',label:'node --check code.js',log:'ok',ok:true,exitCode:0}],binding),
+    evidence:bindEvidence([{id:'E1',kind:'command',command:'node --check code.js',label:'展示命令',log:'ok',ok:true,exitCode:0}],binding),
   }] };
   return task;
 }
@@ -45,8 +45,11 @@ it('only stores explicit lasting preferences, supports edit, disable and deletio
   const k=db.knowledge;
   k.captureUser(taskFor('本次要求蓝色，请使用旧版格式'),vault);
   expect(k.entries(project)).toHaveLength(0);
-  expect(explicitPreferences('请长期记住：密码是某个值')).toEqual([]);
-  k.captureUser(taskFor('请长期记住：本项目使用中文。一次性结果是蓝色。'),vault);
+  const user=reusableTask('请长期记住：本项目使用中文。一次性结果是蓝色。');
+  k.captureUser(user,vault);
+  expect(k.entries(project)).toHaveLength(0);
+  user.runtime!.requirement!.remember=['本项目使用中文'];
+  k.captureUser(user,vault);
   const entry=k.entries(project)[0];
   expect(entry.text).toContain('中文');
   expect(entry.text).not.toContain('蓝色');
@@ -135,13 +138,16 @@ it('does not transfer prior performance to a changed version with the same catal
 it('requires two successes for the exact new check and file, even if another method is verified',()=>{
   const k=db.knowledge;
   k.record(taskFor(),[model],vault);
-  const addJson=()=>{
+  const addJson=(differentBatch=false)=>{
     const task=taskFor();
     const candidate=task.delivery!.candidates[0];
-    candidate.evidence.push(...bindEvidence([{id:'E2',label:'fresh.json',kind:'diff',ok:true,log:'file\n{}\n变更片段\n'}],
-      {candidateId:candidate.id,workspaceRevision:task.runtime!.workspaceRevision,requirementVersion:1,verifiedAt:new Date().toISOString()}));
+    candidate.evidence.push(...bindEvidence([{id:'E2',label:'改动',target:'fresh.json',observation:{jsonValid:true},kind:'diff',ok:true,log:'file\n{}\n变更片段\n'}],
+      {candidateId:candidate.id,workspaceRevision:task.runtime!.workspaceRevision,requirementVersion:1,
+        verifiedAt:differentBatch ? '2001-01-01T00:00:00.000Z' : candidate.evidence[0].verifiedAt!}));
     k.record(task,[model],vault);
   };
+  addJson(true);
+  expect(k.recipes(project)).toHaveLength(0);
   addJson();
   expect(k.recipes(project).map(r=>r.kind)).toEqual(['syntax']);
   addJson();
@@ -170,7 +176,6 @@ it('attributes identical model names to the provider that actually executed the 
   task.delivery!.candidates[0].authorIds=[actual.id];
   db.knowledge.record(task,[model,actual],vault);
   expect(db.knowledge.observations(project)[0].model).toBe(actual.id);
-  expect(explicitPreferences('以后请一律用中文')).toEqual(['以后请一律用中文']);
 });
 
 it('only installs approved declarative project releases and rolls back without crossing model versions',async()=>{
@@ -213,7 +218,7 @@ it.each(['syntax','json'] as const)('learns a literal %s check across revisions 
     const c=task.delivery!.candidates[0];
     c.passed=ok;
     if (!ok) c.blockers=['invalid'];
-    const evidence=kind==='json'?{id:'E1',kind:'diff' as const,label:'settings.json',ok,log:'file\n'+(ok?'{"a":1}':'{')+'\n变更片段\n'}:
+    const evidence=kind==='json'?{id:'E1',kind:'diff' as const,label:'文案',target:'settings.json',observation:{jsonValid:ok},ok,log:'file\n'+(ok?'{"a":1}':'{')+'\n变更片段\n'}:
       {...c.evidence[0],ok,exitCode:ok?0:1};
     c.evidence=bindEvidence([evidence],{candidateId:c.id,requirementVersion:1,
       workspaceRevision:task.runtime!.workspaceRevision,verifiedAt:new Date().toISOString()});
@@ -251,6 +256,80 @@ it('does not promote tampered evidence or combine dissimilar constraints',()=>{
   expect(k.recall(project,taskFor()).experience).toEqual([]);
 });
 
+it('uses the proved choice for ranking and learning without treating a waived command as a defect', async () => {
+  const { assess, rankReports } = await import('../../server/delivery');
+  const { qualifies } = await import('../../server/evidence');
+  const { measurableOutcome, objective } = await import('../../server/learning');
+  const task = reusableTask();
+  const spec = task.runtime!.requirement!;
+  spec.schemaVersion = 2;
+  spec.constraints = { commands: 'permitted', browser: 'forbidden', network: 'forbidden' };
+  spec.routing = {};
+  spec.acceptance = [{ id: 'C1', text: '任选一种检查', met: false, checks: [
+    { id: 'K1', kind: 'command', command: 'node --check a.js', anyOf: 'syntax' },
+    { id: 'K2', kind: 'command', command: 'node --check b.js', anyOf: 'syntax' },
+  ] }];
+  const report = task.delivery!.candidates[0];
+  const binding = { candidateId: report.id, requirementVersion: spec.version,
+    workspaceRevision: spec.workspaceRevision, verifiedAt: new Date().toISOString() };
+  const evidence = bindEvidence([
+    { id: 'E1', kind: 'command', ok: false, exitCode: 1, command: 'node --check a.js', checkIds: ['K1'], log: '', label: 'A' },
+    { id: 'E2', kind: 'command', ok: true, exitCode: 0, command: 'node --check b.js', checkIds: ['K2'], log: '', label: 'B' },
+  ], binding);
+  const result = assess(spec.acceptance, JSON.stringify({ passed: true, blockers: [], score: 95,
+    checks: [{ id: 'C1', status: 'passed', evidence: ['E2'] }] }), evidence);
+  Object.assign(report, binding, result, { evidence, checks: result.checks.map(row => ({ ...row, ...binding })) });
+  expect(qualifies(report, spec.acceptance, spec.version)).toBe(true);
+  expect(objective(report, task)).toBe(true);
+  expect(rankReports(report, { ...report, id: 'other', score: 80, evidence: evidence.slice(1) })).toBeLessThan(0);
+  db.knowledge.record(task, [model], vault);
+  expect(db.knowledge.entries(project).find(e => e.kind === 'experience')?.method).toBe('node --check b.js');
+  report.evidence = bindEvidence([...evidence, { ...evidence[0], id: 'E3', checkIds: [], command: 'node test.js' }], binding);
+  expect(qualifies(report, spec.acceptance, spec.version)).toBe(false);
+  expect(measurableOutcome(report, spec)).toBe(false);
+});
+
+it('excludes incomplete versioned results and unconfirmed supplemental reviews from learning', async () => {
+  const { observe } = await import('../../server/learning');
+  const { assess } = await import('../../server/delivery');
+  const task = reusableTask('只核对命令退出码');
+  const board = task.runtime!;
+  const spec = board.requirement!;
+  spec.schemaVersion = 2;
+  spec.constraints = { commands: 'permitted', browser: 'forbidden', network: 'forbidden' };
+  spec.routing = {};
+  spec.acceptance = [{ id: 'C1', text: '命令通过', met: false, checks: [
+    { id: 'K1', kind: 'command', command: 'node --version' },
+  ] }];
+  const candidate = task.delivery!.candidates[0];
+  const reviewer = INITIAL_MODELS[1];
+  const binding = { candidateId: candidate.id, requirementVersion: spec.version,
+    workspaceRevision: board.workspaceRevision, verifiedAt: new Date().toISOString() };
+  const evidence = bindEvidence([{ id: 'E1', kind: 'command', ok: true, exitCode: 0,
+    command: 'node --version', checkIds: ['K1'], log: 'irrelevant', label: '任意描述' }], binding);
+  const result = assess(spec.acceptance, JSON.stringify({ passed: true, blockers: [],
+    checks: [{ id: 'C1', status: 'passed', evidence: ['E1'] }] }), evidence);
+  Object.assign(candidate, binding, result, { evidence, reviewer: reviewer.id,
+    checks: result.checks.map(row => ({ ...row, ...binding })) });
+  const operation = 'blind/' + candidate.id;
+  task.ledger = ['execute/1/main/0', operation, operation + '/supplement'].map((op, i) => ({
+    type: 'usage', operation: op, modelId: i ? reviewer.id : model.id, runId: board.runId,
+    model: i ? reviewer.name : model.name, seq: i + 1, time: '1', actor: 'test', tokens: 20, costCny: 0, detail: '',
+  }));
+  const observations = () => observe(task, [model, reviewer]);
+  expect(observations()).toMatchObject([{ role: 'execution', objective: true }, { role: 'review', tokens: 40 }]);
+  task.ledger[2].identityUnconfirmed = true;
+  expect(observations().map(row => row.role)).toEqual(['execution']);
+  task.ledger[2].identityUnconfirmed = false;
+  candidate.verifiedAt = undefined;
+  expect(observations()).toEqual([]);
+  candidate.verifiedAt = binding.verifiedAt;
+  candidate.checks[0].checkResults![0].status = 'failed';
+  expect(observations()).toEqual([]);
+  candidate.checks[0].checkResults = undefined;
+  expect(observations()).toEqual([]);
+});
+
 it('does not score a reviewer using an unrelated zero exit or an unconfirmed executor',async()=>{
   const {observe}=await import('../../server/learning');
   const task=taskFor();
@@ -258,9 +337,9 @@ it('does not score a reviewer using an unrelated zero exit or an unconfirmed exe
   const reviewer=INITIAL_MODELS[1];
   candidate.reviewer=reviewer.id;
   candidate.reviewAccepted=false;
-  candidate.checks=[{id:'C1',text:'单元测试通过',requires:'command',met:false}];
+  candidate.checks=[{id:'C1',text:'单元测试通过',requires:'command',met:false,checks:[{kind:'command',command:'pnpm test',id:'K1'}]}];
   const setCommand=(command:string,exitCode:number)=>{
-    candidate.evidence=bindEvidence([{id:'E1',kind:'command',label:command,ok:!exitCode,exitCode,log:'measured'}],
+    candidate.evidence=bindEvidence([{id:'E1',kind:'command',label:command,command,checkIds:['K1'],ok:!exitCode,exitCode,log:'measured'}],
       {candidateId:candidate.id,requirementVersion:1,workspaceRevision:task.runtime!.workspaceRevision,
         verifiedAt:new Date().toISOString()});
     return observe(task,[model,reviewer]);
@@ -303,7 +382,7 @@ function reusableTask(request='写一个程序', constraints:string[]=[]) {
     confirmedAt:new Date().toISOString(),digest:'test',acceptance:[],
     intent:{what:request,why:'',how:[],preferences:[],constraints}};
   const c=task.delivery!.candidates[0];
-  c.evidence=bindEvidence([{id:'E1',kind:'diff',label:'settings.json',ok:true,
+  c.evidence=bindEvidence([{id:'E1',kind:'diff',label:'文案',target:'settings.json',observation:{jsonValid:true},ok:true,
     log:'file\n{"a":1}\n变更片段\n'}],{candidateId:c.id,requirementVersion:1,
     workspaceRevision:board.workspaceRevision,verifiedAt:new Date().toISOString()});
   return task;
@@ -330,6 +409,8 @@ it('binds an approved check to the exact project, category, tier and constraints
   elsewhere.runtime!.workspace=other;
   const changed=make();
   changed.runtime!.originalRequest='修复页面上的 CSS 与 WebGL 渲染错误';
+  expect(k.activeRecipes(changed)).toHaveLength(1);
+  changed.runtime!.requirement!.routing={requiredSkills:['visual_webgl_ui']};
   for (const task of [varied,elsewhere,changed,reusableTask()]) {
     expect(k.activeRecipes(task)).toEqual([]);
   }
@@ -346,7 +427,7 @@ it('binds an approved check to the exact project, category, tier and constraints
       const used:string[]=[];
       const evidence=await collectEvidence(pool,dir,undefined,pool.diff(dir),{commands:[],browser:false,noCommands:true,
         replay:false,recipes:active},{workspacePath:project,roleTitle:'验证',modelName:'本地',vault,
-          requestPermission:async()=>false,mode:original.mode,allowHostRepoEdits:false,rules:[],touchedFiles:new Set(),
+          requestPermission:async()=>false,mode:original.mode,rules:[],touchedFiles:new Set(),
           taskApprovedResources:new Set(),activeTier:'sandbox',signal:new AbortController().signal},
         root,async()=>{},undefined,key=>used.push(key));
       expect(used).toEqual(['json settings.json v1']);
@@ -373,4 +454,17 @@ it('does not resurrect deleted versions from old or replayed sources',async()=>{
   expect(next).toMatchObject({id:first.id,version:2,state:'candidate',evidence:[d.runtime!.runId,c.runtime!.runId]});
   await expect(k.manageRecipe(project,{action:'disable',id:first.id,version:1},vault)).rejects.toThrow(/不存在/);
   expect(()=>validateRecipe({...next,scope:{...next.scope!,tier:'turbo'}},project)).toThrow();
+});
+
+it('never generates a reusable command or parsed JSON fact from display text alone',()=>{
+  for(let i=0;i<2;i++) {
+    const task=taskFor();
+    const c=task.delivery!.candidates[0];
+    c.evidence=bindEvidence([
+      {id:'E1',kind:'command',label:'node --check app.js',log:'ok',exitCode:0,ok:true},
+      {id:'E2',kind:'diff',label:'pretend.json',log:'file\n{}\n变更片段\n',ok:true}
+    ],{candidateId:c.id,requirementVersion:1,workspaceRevision:task.runtime!.workspaceRevision,verifiedAt:new Date().toISOString()});
+    db.knowledge.record(task,[model],vault);
+  }
+  expect(db.knowledge.recipes(project)).toEqual([]);
 });

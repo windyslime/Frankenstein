@@ -166,3 +166,23 @@ describe('requirement history API', () => {
     expect((await fetch(`http://127.0.0.1:${port}/api/tasks/missing/requirements`)).status).toBe(404);
   });
 });
+
+it('compares actual targets, policy and role scope even when all text is unchanged', () => {
+  const a = requirement(1);
+  a.constraints = {browser:'permitted',commands:'forbidden',network:'unknown'};
+  a.routing = {assignments:[{slotId:'right_arm',modelId:'M',scope:'task'}]};
+  a.acceptance[0].checks = [{id:'K1', kind:'command', command:'node a.js'}];
+  const b = structuredClone(a);
+  b.acceptance[0].checks = [{id:'K40',command:'node a.js',kind:'command'}];
+  expect(diffRequirements(a,b).material).toBe(false);
+  b.acceptance[0].checks = [{id:'K40',kind:'command',command:'node b.js'}];
+  const delta = diffRequirements(a,b);
+  expect(delta.material).toBe(true);
+  expect(delta.changedCriteria[0].after).toContain('node b.js');
+  b.acceptance = a.acceptance;
+  b.constraints!.commands='permitted';
+  expect(diffRequirements(a,b).addedConstraints.join()).toContain('允许命令');
+  b.constraints = a.constraints;
+  b.routing!.assignments![0].scope='global';
+  expect(diffRequirements(a,b).addedPreferences.join()).toContain('全局');
+});

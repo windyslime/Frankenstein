@@ -4,67 +4,98 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Evidence } from '../src/types/domain';
 import { safePath } from './snapshots';
+import { commandBlocker, RunFailure } from './failures';
+import { meetsLimit, bounds, boxRelation } from './proof';
+export { boxRelation } from './proof';
 import { evaluateFilePolicy } from './policy';
 import { executeAgentTool, type ToolExecutionContext } from './tools';
 import { inspectWorkspaceWebpage, renderedPage } from './headlessInspect';
+import { API_METHODS, PROBE_FIELDS, PROBE_KINDS, PROBE_RELATIONS, TIMING_COMPARISONS } from '../src/types/verification';
 
-type Point = [number,number,number];
-type Box = { min: Point; max: Point };
-type JsonValue = string | number | boolean | null;
-type Check = { criterion:string; file:string };
-export type Probe = Check & (
-  | { kind:'data'; pointer:string; expected:JsonValue }
-  | { kind:'spatial'; left:string; right:string; relation:'above'|'separated'|'contains' }
-  | { kind:'api'; url:string; method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'|'HEAD'|'OPTIONS'; body?:string; status:number; pointer?:string; expected?:JsonValue }
-  | { kind:'performance'; command:string; maxMs:number }
-  | { kind:'viewport'|'interaction'|'desktop'; width:number; height:number; target:string;
-      click?:string; input?:string; value?:string; text?:string; beforeText?:string; repeatText?:string; separateFrom?:string }
-);
-
+export type Probe = import('../src/types/verification').ProbeSpec & { criterion: string };
 const string=(v:unknown,n=300):v is string=>typeof v==='string' && !!v.trim() && !v.includes('\0') && v.length<=n;
 const integer=(n:unknown,min:number,max:number)=>Number.isSafeInteger(n) && Number(n)>=min && Number(n)<=max;
 const pointer=(v:unknown)=>typeof v==='string' && (v==='' || v.startsWith('/')) && v.length<=500;
-const scalar=(v:unknown)=>v===null || typeof v==='boolean' || Number.isFinite(v) || (typeof v==='string' && v.length<=2000);
+const scalar=(v:unknown):v is import('../src/types/verification').JsonValue=>v===null || typeof v==='boolean' || Number.isFinite(v) || (typeof v==='string' && v.length<=2000);
 const selector=(value:unknown)=>value===undefined || string(value,120);
-const invalid=():never=>{ throw new Error('专项验证参数、路径或验收编号不合法'); };
+const FILE_PATH = /^[a-zA-Z0-9_\u4e00-\u9fff][\w.\u4e00-\u9fff /-]*$/;
 
-export function parseProbes(raw:unknown, workspace:string, criteria:string[]):Probe[] {
+// Return the first problem with one draft probe, or undefined when it is valid.
+// `contract.ts` reuses this to report a field-specific path for invalid draft
+// probes instead of a single opaque error.
+export function probeProblem(p: unknown, workspace: string, criteria?: string[]) {
+  const bad = (field: string, message: string) => ({ field, message });
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return bad('', 'probe 必须是对象');
+  const raw = p as Record<string, unknown>;
+  if (criteria && (typeof raw.criterion !== 'string' || !criteria.includes(raw.criterion)))
+    return bad('criterion', '验收编号不匹配');
+  if (!string(raw.file)) return bad('file', 'probe 缺少必填字段 file');
+  if (path.posix.normalize(raw.file) !== raw.file || !safePath(workspace, raw.file) || !FILE_PATH.test(raw.file))
+    return bad('file', '需要工作区相对路径');
+  const kind = PROBE_KINDS.find(k => k === raw.kind);
+  if (!kind) return bad('kind', '必须为 ' + PROBE_KINDS.join('/'));
+  const allowed = ['kind', 'criterion', 'file', ...PROBE_FIELDS[kind]];
+  const extra = Object.keys(raw).find(k => !allowed.includes(k));
+  if (extra !== undefined) return bad(extra, '未知字段，只接受 ' + allowed.join('/'));
+  if ('maxMs' in raw && (!Number.isFinite(raw.maxMs) || Number(raw.maxMs) <= 0 || Number(raw.maxMs) > 300000))
+    return bad('maxMs', '毫秒数须大于 0 且不超过 300000');
+  if ('comparison' in raw && (!('maxMs' in raw) || !TIMING_COMPARISONS.some(c => c === raw.comparison)))
+    return bad('comparison', '需要 maxMs，比较符为 ' + TIMING_COMPARISONS.join('/'));
+  switch (kind) {
+    case 'json': case 'data': case 'spatial':
+      if (!raw.file.endsWith('.json')) return bad('file', '必须以 .json 结尾');
+      if (kind === 'data') {
+        if (!pointer(raw.pointer)) return bad('pointer', '需要 JSON Pointer');
+        if (!scalar(raw.expected)) return bad('expected', '需要 JSON 标量');
+      } else if (kind === 'spatial') {
+        if (!pointer(raw.left)) return bad('left', '需要 JSON Pointer');
+        if (!pointer(raw.right) || raw.left === raw.right) return bad('right', '需要不同于 left 的 JSON Pointer');
+        if (!PROBE_RELATIONS.some(r => r === raw.relation)) return bad('relation', '必须为 ' + PROBE_RELATIONS.join('/'));
+      }
+      break;
+    case 'api':
+      if (!/\.[cm]?js$/.test(raw.file)) return bad('file', '需要 .js/.mjs/.cjs 文件');
+      if (!API_METHODS.some(m => m === raw.method)) return bad('method', '必须为 ' + API_METHODS.join('/'));
+      if (!string(raw.url) || !/^\/(?!\/)[^\\\s]*$/.test(raw.url)) return bad('url', '需要以 / 开头的请求路径');
+      if ('body' in raw && (raw.method === 'GET' || raw.method === 'HEAD' || !string(raw.body, 4000)))
+        return bad('body', '需要字符串，GET/HEAD 不接受请求体');
+      if (!integer(raw.status, 100, 599)) return bad('status', '需要 100-599 的整数');
+      if ('pointer' in raw || 'expected' in raw) {
+        if (raw.method === 'HEAD' || !pointer(raw.pointer)) return bad('pointer', '需要 JSON Pointer，HEAD 不支持');
+        if (!scalar(raw.expected)) return bad('expected', '需要与 pointer 配对的 JSON 标量');
+      }
+      break;
+    case 'performance':
+      if (!string(raw.command, 1000) || raw.command !== raw.command.trim()) return bad('command', '需要不含首尾空格的命令');
+      if (!('maxMs' in raw)) return bad('maxMs', '需要耗时上限（毫秒）');
+      break;
+    case 'viewport': case 'interaction': case 'desktop':
+      if (!/\.html?$/.test(raw.file)) return bad('file', '需要 HTML 文件');
+      if (!integer(raw.width, 320, 3000)) return bad('width', '需要 320-3000 的整数');
+      if (!integer(raw.height, 300, 2160)) return bad('height', '需要 300-2160 的整数');
+      if (!string(raw.target, 120)) return bad('target', '需要目标选择器');
+      for (const key of ['click', 'input', 'separateFrom'])
+        if (!selector(raw[key])) return bad(key, '需要 120 字以内的选择器');
+      for (const key of ['text', 'beforeText', 'repeatText'])
+        if (key in raw && !string(raw[key], 500)) return bad(key, '需要 500 字以内的文字');
+      if ('repeatText' in raw && !(raw.click && raw.text)) return bad('repeatText', '需要 click 和 text');
+      if (raw.input ? typeof raw.value !== 'string' || raw.value.length > 500 : raw.value !== undefined)
+        return bad('value', '必须与 input 配对，最多 500 字');
+      if (kind !== 'viewport' && !(raw.click || raw.input)) return bad('click', '需要 click 或 input+value');
+      if (kind !== 'viewport' && !raw.text) return bad('text', '需要操作后的目标文字');
+  }
+}
+
+export function parseProbes(raw:unknown, workspace:string, criteria:string[],
+  stage: 'requirement' | 'planning' = 'planning'):Probe[] {
+  const invalid = (detail?: string): never => {
+    throw new RunFailure(stage, '专项验证参数、路径或验收编号不合法' + (detail ? '：' + detail : ''));
+  };
   if (raw===undefined) return [];
   if (!Array.isArray(raw) || raw.length>12) return invalid();
   return raw.map((p):Probe=>{
-    if (!p || typeof p!=='object' || !criteria.includes(p.criterion) || !string(p.file) ||
-        path.posix.normalize(p.file)!==p.file || !safePath(workspace,p.file) ||
-        !/^[a-zA-Z0-9_\u4e00-\u9fff][\w.\u4e00-\u9fff /-]*$/.test(p.file)) return invalid();
-    const fields=(...keys:string[])=>Object.keys(p).every(k=>['kind','criterion','file',...keys].includes(k));
-    switch (p.kind) {
-      case 'data':
-        if (fields('pointer','expected') && p.file.endsWith('.json') && pointer(p.pointer) && scalar(p.expected)) return p;
-        break;
-      case 'spatial':
-        if (fields('left','right','relation') && p.file.endsWith('.json') && pointer(p.left) && pointer(p.right) &&
-            p.left!==p.right && ['above','separated','contains'].includes(p.relation)) return p;
-        break;
-      case 'api':
-        if (fields('method','url','body','status','pointer','expected') && /\.[cm]?js$/.test(p.file) &&
-            ['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(p.method) && string(p.url) && /^\/(?!\/)[^\\\s]*$/.test(p.url) &&
-            (!('body' in p) || (!['GET','HEAD'].includes(p.method) && string(p.body,4000))) &&
-            integer(p.status,100,599) && ((!('pointer' in p) && !('expected' in p)) ||
-              (p.method!=='HEAD' && pointer(p.pointer) && scalar(p.expected)))) return p;
-        break;
-      case 'performance':
-        if (fields('command','maxMs') && string(p.command,1000) && integer(p.maxMs,1,300000)) return p;
-        break;
-      case 'viewport': case 'interaction': case 'desktop':
-        if (fields('width','height','target','click','input','value','text','beforeText','repeatText','separateFrom') && /\.html?$/.test(p.file) &&
-            integer(p.width,320,3000) && integer(p.height,300,2160) && string(p.target,120) && selector(p.click) &&
-            selector(p.input) && selector(p.separateFrom) && (!('text' in p) || string(p.text,500)) &&
-            (!('beforeText' in p) || string(p.beforeText,500)) &&
-            (!('repeatText' in p) || (p.click && p.text && string(p.repeatText,500))) &&
-            (p.input ? typeof p.value==='string' && p.value.length<=500 : p.value===undefined) &&
-            (p.kind==='viewport' || ((p.click || p.input) && p.text))) return p;
-        break;
-    }
-    return invalid();
+    const problem = probeProblem(p, workspace, criteria);
+    return problem ? invalid(problem.field + '：' + problem.message) : p as Probe;
   });
 }
 
@@ -77,18 +108,6 @@ export function atPointer(root:unknown,key:string):unknown {
     value=(value as Record<string,unknown>)[name];
   }
   return value;
-}
-
-export function boxRelation(a:unknown,b:unknown,relation:'above'|'contains'|'separated') {
-  function valid(box:unknown):box is Box {
-    const c=box as Box;
-    return !!c && [c.min,c.max].every(v=>Array.isArray(v) && v.length===3 && v.every(Number.isFinite)) &&
-      c.min.every((x,i)=>x<c.max[i]);
-  }
-  if (!valid(a)||!valid(b)) throw new Error('包围盒必须包含三维世界坐标 min、max，且体积大于零');
-  if (relation==='above') return a.min[1]>=b.max[1];
-  if (relation==='contains') return a.min.every((x,i)=>x<=b.min[i] && a.max[i]>=b.max[i]);
-  return a.min.some((x,i)=>x>=b.max[i] || b.min[i]>=a.max[i]);
 }
 
 type Observation = Omit<Evidence,'id'>;
@@ -119,7 +138,12 @@ function pageScript(p:Extract<Probe,{width:number}>) {
 
 export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,commands:Evidence[],noCommands:boolean):Promise<Observation> {
   const base={kind:'assertion' as const,validator:p.kind,criterion:p.criterion,label:p.criterion+' · '+p.kind+' · '+p.file};
-  const finish=(ok:boolean,details:unknown,blocked=false):Observation=>({...base,ok,blocked,log:JSON.stringify(details)});
+  const finish = (ok: boolean, details: unknown, blockedBy?: Evidence['blockedBy']): Observation =>
+    ({ ...base, ok: ok && !blockedBy, blocked: !!blockedBy, blockedBy, log: JSON.stringify(details) });
+  // Persist only the measured scalar. Withhold unexpected text that could
+  // contain private file or response content from durable observations.
+  const measured = (v: unknown, expected: unknown) =>
+    scalar(v) && (typeof v !== 'string' || (v === expected && ctx.vault.redact(v) === v)) ? v : undefined;
   const root=ctx.workspacePath;
   const pathname=path.join(root,p.file);
   if (!safePath(root,p.file) || !fs.statSync(pathname,{throwIfNoEntry:false})?.isFile()) return finish(false,'验证对象缺失');
@@ -127,26 +151,31 @@ export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,co
   if (permission.verdict==='deny' || (permission.verdict==='ask' && !await ctx.requestPermission({
     commandOrResource:'read_file '+p.file,approvalKey:'read:'+p.file,matchedRule:permission.matchedRule,
     expectedSideEffect:'在隔离目录读取专项验证的目标文件',
-  }))) return finish(false,'禁止读取验证对象',true);
+  }))) return finish(false,'禁止读取验证对象','permission');
   try {
-    if (p.kind==='data' || p.kind==='spatial') {
+    if (p.kind==='json' || p.kind==='data' || p.kind==='spatial') {
       if (fs.statSync(pathname).size>4*1024*1024) return finish(false,'JSON 文件超过 4 MiB');
       const data=JSON.parse(fs.readFileSync(pathname,'utf8'));
+      if (p.kind==='json') return { ...finish(true, {parseable:true}), observation:{ jsonValid:true } };
       if (p.kind==='data') {
         const actual=atPointer(data,p.pointer);
         if (!scalar(actual)) return finish(false,'指定字段不是可比的标量');
-        return finish(isDeepStrictEqual(actual,p.expected),{pointer:p.pointer,actual,expected:p.expected});
+        const ok = isDeepStrictEqual(actual,p.expected);
+        return { ...finish(ok,{pointer:p.pointer,actual,expected:p.expected}), observation: { actual: measured(actual,p.expected) } };
       }
-      const a=atPointer(data,p.left),b=atPointer(data,p.right);
-      return finish(boxRelation(a,b,p.relation),{left:a,right:b,leftPointer:p.left,rightPointer:p.right,relation:p.relation});
+      const left=bounds(atPointer(data,p.left)),right=bounds(atPointer(data,p.right));
+      return { ...finish(boxRelation(left,right,p.relation),{left,right,leftPointer:p.left,rightPointer:p.right,relation:p.relation}),
+        observation: { left, right } };
     }
     if (p.kind==='performance') {
-      const sample=commands.find(e=>e.kind==='command' && e.label===p.command);
-      return finish(!!sample?.ok && sample.exitCode===0 && sample.durationMs!==undefined && sample.durationMs<=p.maxMs,
-        {command:p.command,actualMs:sample?.durationMs,limitMs:p.maxMs},!!sample?.blocked || noCommands);
+      const sample=commands.find(e=>e.kind==='command' && e.command===p.command);
+      const blockedBy = noCommands ? 'permission' : sample?.blockedBy ?? commandBlocker(sample?.exitCode, sample?.blocked);
+      return { ...finish(!!sample?.ok && sample.exitCode===0 && meetsLimit(sample.durationMs, p.maxMs, p.comparison),
+        {command:p.command,actualMs:sample?.durationMs,limitMs:p.maxMs},blockedBy),
+        observation: { actualMs: sample?.durationMs } };
     }
     if (p.kind==='api') {
-      if (noCommands) return finish(false,'禁止运行接口检查命令',true);
+      if (noCommands) return finish(false,'禁止运行接口检查命令','permission');
       const script='frank-api-'+randomUUID()+'.mjs';
       const marker=randomUUID();
       const content=[
@@ -163,25 +192,32 @@ export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,co
       fs.writeFileSync(path.join(root,script),content,{flag:'wx'});
       const command='node '+script;
       const out=await executeAgentTool({id:randomUUID(),name:'run_command',arguments:{command}},
-        {...ctx,isolateCommand:true,requestPermission:question=>ctx.requestPermission({...question,
+        {...ctx,isolateCommand:true,originWorkspacePath:ctx.originWorkspacePath ?? ctx.workspacePath,
+          requestPermission:question=>ctx.requestPermission({...question,
           expectedSideEffect:'在隔离副本调用 '+p.file+' 的 handle，使用本地 Request 对象 '+p.method+' '+p.url})});
       if (out.status!=='done'||out.commandResult?.exitCode!==0)
-        return finish(false,out.outputForModel,out.status==='blocked'||out.commandResult?.exitCode===126);
+        return finish(false,out.outputForModel,commandBlocker(out.commandResult?.exitCode, out.status==='blocked'));
       const lines=out.commandResult.lines.filter(line=>line.startsWith(marker));
       if (lines.length!==1) return finish(false,'未收到唯一的接口响应');
       const response=JSON.parse(lines[0].slice(marker.length));
       const actual=p.pointer===undefined ? undefined : atPointer(response.json,p.pointer);
-      return finish(response.status===p.status && Number.isFinite(response.actualMs) && response.actualMs>=0 &&
-        isDeepStrictEqual(actual,p.expected), {method:p.method,url:p.url,status:response.status,actualMs:response.actualMs,
-          pointer:p.pointer,actual,expected:p.expected,expectedStatus:p.status});
+      const ok = response.status === p.status && Number.isFinite(response.actualMs) && response.actualMs >= 0 &&
+        (p.maxMs === undefined || meetsLimit(response.actualMs,p.maxMs,p.comparison)) && isDeepStrictEqual(actual,p.expected);
+      return { ...finish(ok, {method:p.method,url:p.url,status:response.status,actualMs:response.actualMs,
+          pointer:p.pointer,actual,expected:p.expected,expectedStatus:p.status}),
+        observation: {status:response.status, actualMs:response.actualMs, actual:measured(actual,p.expected)} };
     }
     fs.mkdirSync(outDir,{recursive:true,mode:0o700});
     const probe=await inspectWorkspaceWebpage({workspacePath:root,entryPath:p.file,viewportWidth:p.width,
       viewportHeight:p.height,signal:ctx.signal,waitMs:400,evalScript:pageScript(p),isolatedWorld:true,
       screenshotAbsPath:path.join(outDir,randomUUID()+'.png')});
     const v=probe.evalResult as Record<string,unknown>|undefined;
-    const ok=renderedPage(probe) && v?.visible===true && v.separate===true && v.match===true && v.changed===true;
+    const ok=renderedPage(probe) && probe.viewport?.width===p.width && probe.viewport?.height===p.height &&
+      v?.visible===true && v.separate===true && v.match===true && v.changed===true;
     return {...finish(ok,{viewport:[p.width,p.height],target:p.target,measurement:v,visual:probe.visualCheck,errors:[probe.evalError,...probe.loadErrors,...probe.pageErrors,...probe.consoleErrors,...probe.notFoundPaths].filter(Boolean)}),
+      observation: {visible:v?.visible === true, changed:v?.changed === true, separate:v?.separate===true,
+        match:v?.match===true,viewport:probe.viewport,image:probe.image},
+      ...(probe.mode==='static-fallback' || probe.unavailable ? {blocked:true,blockedBy:'environment' as const} : {}),
       screenshot:probe.screenshotSaved ?? undefined};
   } catch(error) {
     ctx.signal.throwIfAborted();

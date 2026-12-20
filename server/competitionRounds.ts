@@ -1,6 +1,6 @@
 import type { CandidateReport, CompetitionRound, ModelConfig } from '../src/types/domain';
 import { isSlotPinned, rankModelsForPrompt } from './routing';
-import { inferTaskRequiredSkills } from './scoring';
+import { requiredSkillsFor } from './scoring';
 import type { DeliveryInput } from './deliveryEngine';
 import type { RunStore } from './runStore';
 
@@ -22,12 +22,12 @@ function affordable({task,run}:DeliveryInput, entrants:number) {
 
 function choose(input:DeliveryInput, pool:ModelConfig[], denied:string[], wave:number, requested:boolean,
   incumbent?:CandidateReport):RoundChoice {
-  const {task,originalSlots,rawScores,confirmedRequest}=input;
+  const {task,originalSlots,rawScores}=input;
   const board=task.runtime!;
   const delivery=task.delivery!;
   const challenge=delivery.mode==='compete' && delivery.strategy==='elimination' &&
     wave===2 && incumbent && incumbent.lane!=='fusion';
-  const automatic=!task.preferences?.mode || task.preferences.mode==='auto';
+  const automatic=(!task.preferences?.mode || task.preferences.mode==='auto') && !board.requirement?.routing?.mode;
   const restart=automatic && (delivery.mode==='standard' || delivery.mode==='fast') && requested;
   if (!restart && !challenge) return {};
   if (board.nodes.length || (board.publishedRevision && board.publishedRevision!==board.workspaceRevision))
@@ -48,7 +48,7 @@ function choose(input:DeliveryInput, pool:ModelConfig[], denied:string[], wave:n
     const fixed=task.slotAssignments?.[slot]?.modelId ?? assignment.modelId;
     const possible=eligible.filter(m=>m.modelId!==partner?.modelId && (!challenge || !usedModels.has(m.modelId)) &&
       (!pinned || m.id===fixed));
-    const ranked=rankModelsForPrompt(possible,rawScores,inferTaskRequiredSkills(task.mode,confirmedRequest,slot));
+    const ranked=rankModelsForPrompt(possible,rawScores,requiredSkillsFor(task, slot));
     return ranked.find(m=>m.id===board.assignments[slot]) ?? ranked.find(m=>!usedModels.has(m.modelId)) ?? ranked[0];
   };
   if (challenge) {

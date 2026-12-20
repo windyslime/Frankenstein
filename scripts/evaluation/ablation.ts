@@ -13,7 +13,7 @@ import { candidateUsage, tournament } from '../../server/tournament';
 import { WorkspaceChanges } from '../../server/workspace';
 import { collectEvidence, type TestPlan } from '../../server/verification';
 import { rankModelsForPrompt } from '../../server/routing';
-import { inferTaskRequiredSkills } from '../../server/scoring';
+import { requiredSkillsFor } from '../../server/scoring';
 import type { EvaluationEngine } from './engine';
 
 export const tracks = ['A','B','C','D','E','F','G','reference'] as const;
@@ -67,7 +67,7 @@ export async function runAblation(engine: EvaluationEngine, taskId: string, regi
     const judge = !direct ? engine.getSlotModelAndProvider('torso', undefined, task) : undefined;
     const pool = engine.getConnectedModels().filter(m => m.modelId !== judge?.model.modelId && m.capabilities.toolCalls);
     const order = rankModelsForPrompt(pool, engine.db.getRawModelSkillScores(),
-      inferTaskRequiredSkills(task.mode, prompt, 'right_arm'));
+      requiredSkillsFor(task, 'right_arm'));
     const pick = (slot: 'right_arm' | 'left_arm', exclude?: string) => {
       const model = routed ? order.find(m => m.modelId !== exclude) : engine.getSlotModelAndProvider(slot, undefined, task).model;
       if (!model || !pool.some(m => m.id === model.id) || model.modelId === exclude)
@@ -103,7 +103,7 @@ export async function runAblation(engine: EvaluationEngine, taskId: string, regi
         const out = await engine.runAgentToolLoop({
           task, candidateId, slotId: slot, roleKey: slot, roleTitle: '执行', roleKind: 'executor', primary,
           workspacePath: dir, changes: new WorkspaceChanges(dir), candidate: { allowFetch: false },
-          allowRoleSpawn: false, allowHostRepoEdits: false, maxSteps: 40, maxOutputTokens: 32768,
+          allowRoleSpawn: false, maxSteps: 40,
           explicitFallbackCommand: null, signal, touchedFiles: new Set(), operation: 'execute/1/' + side,
           systemPrompt: '用文件工具在隔离的仓库内实现任务。保留已有修改。不要访问外部资源。完成后简短说明。',
           initialUserPrompt: context.text, sources:context.sources,
@@ -122,7 +122,7 @@ export async function runAblation(engine: EvaluationEngine, taskId: string, regi
           { workspacePath: workspace, mode: task.mode, activeTier: tier, rules: run.rules ?? [],
             roleTitle: '验证', modelName: '本地', taskApprovedResources: new Set(), touchedFiles: new Set(),
             isolatedCommand: engine.isolatedCommand, requestPermission: async () => false,
-            vault: engine.vault, allowHostRepoEdits: false, signal },
+            vault: engine.vault, signal },
           path.join(engine.db.dataDir, 'evidence', randomUUID()), () => run.checkpoint());
       },
       reviewing(_evidence, candidateId) {
@@ -138,7 +138,7 @@ export async function runAblation(engine: EvaluationEngine, taskId: string, regi
           itemId, signal, operation: 'blind/' + candidateId, requireResponse: true,
           systemPrompt: '独立核对清单和本版证据。逐项引用证据。只返回 JSON {"passed":true,"score":80,"blockers":[],"checks":[{"id":"C1","status":"passed","evidence":["E1"],"reason":"依据"}]}。',
           userPrompt: prompt + '\n' + JSON.stringify(criteria) + '\n' + projection.prompt,
-          onDelta: () => {}, maxOutputTokens: 8192,
+          onDelta: () => {},
         }, false);
         if (res.error || !res.usedRealApi) throw new Error(res.error || '审查不可用');
         return { ...assess(criteria, res.text, projection.evidence), reviewer: judge.model.id };
@@ -146,7 +146,6 @@ export async function runAblation(engine: EvaluationEngine, taskId: string, regi
     });
     board.bestCandidateId = result?.report.id;
     if (result) {
-      board.publishedRevision = workspaceRevision(workspace);
       runs.record(task, 'CandidateSelected', '提交独立判分', { candidateId: result.report.id });
     }
     runs.record(task, 'TaskPartial', '消融实验不发布产品通过结论', { next: 'PartiallyCompleted' });

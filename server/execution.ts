@@ -1,3 +1,8 @@
+import { availableChecks, checkTool, scopedWriteTool, tryCheck, pageChecks, pageTool, tryPage } from './agentChecks';
+import { pairedTests } from './localInputs';
+import { workspaceRevision } from './snapshots';
+import path from 'node:path';
+import { RunFailure, modelFailure } from './failures';
 import fs from 'node:fs';
 import type {
     AgentToolCallItem,
@@ -10,6 +15,7 @@ import {
     type ChatMessage
 } from './adapters';
 import { allowedCall } from './protocol';
+import { assistantTurn } from './modelLimits';
 import {
     type CommandExecutionResult
 } from './policy';
@@ -42,14 +48,17 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   sources?: string[];
   candidateId?: string;
   workspacePath: string;
-  allowHostRepoEdits: boolean;
   maxSteps: number;
-  maxOutputTokens: number;
+  maxOutputTokens?: number;
   explicitFallbackCommand: string | null;
   allowOffline?: boolean;
   operation?: string;
-  candidate?: { files?: string[]; document?: string; allowFetch: boolean };
+  candidate?: { checks?: string[]; files?: string[]; document?: string; allowFetch: boolean };
   arenaSandbox?: boolean;
+  finishOnWrite?: string[];
+  finishAfterChecks?: boolean;
+  registeredCheck?: string;
+  iterationEffort?: 'low';
   onExecutedCommand?: (command: string, result: CommandExecutionResult) => void;
   changes: WorkspaceChanges;
   signal: AbortSignal;
@@ -86,7 +95,6 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     systemPrompt,
     initialUserPrompt,
     workspacePath,
-    allowHostRepoEdits,
     maxSteps,
     maxOutputTokens,
     explicitFallbackCommand,
@@ -120,13 +128,14 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   const tools = getToolsForRole(task.mode, roleKind, { allowRoleSpawn, independentFilesOnly })
     .filter(t => !params.candidate ||
       ['list_files','read_file','search_files','write_file','edit_file','write_deliverable'].includes(t.name) ||
-      (t.name === 'fetch_url' && params.candidate.allowFetch));
-  if (params.candidate && primary.provider.protocol === 'local-cli') throw new Error('候选隔离需要支持工具调用的 API 模型');
+      (t.name === 'fetch_url' && params.candidate.allowFetch))
+    .map(t => scopedWriteTool(t, params.finishOnWrite || params.finishAfterChecks ? params.candidate?.files : undefined));
+  if (params.candidate && primary.provider.protocol === 'local-cli') throw new RunFailure('model', '候选隔离需要支持工具调用的 API 模型');
   if (independentFilesOnly && primary.provider.protocol === 'local-cli') {
     const item = task.stream.find(s => s.id === itemId)!;
     item.streaming = false;
     item.content = '本地 CLI 无法限制并行写入范围，请为并行执行选择支持工具调用的 API 模型。';
-    throw new Error(item.content);
+    throw new RunFailure('model', item.content);
   }
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
@@ -142,6 +151,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   let costUnknown = false;
   const localTouchedFiles = new Set<string>();
   const toolCallRecords: ExecutedToolTelemetry[] = [];
+  const returnedSources: string[] = [];
   let repeatErrorLoops = 0;
   let accumulatedCleanText = '';
   let hadToolCalls = false;
@@ -151,6 +161,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   let hadWebpageFailure = false;
   let consecutiveErrors = 0;
   let reasoningOnlyNudges = 0;
+  let remindedToAct = false;
   const seenErrorSignatures = new Map<string, number>();
 
   // A tool execution is a real, restartable audit point. Keep one compact
@@ -169,7 +180,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   };
   const recordToolLedger = (
     key: string, name: string, label: string, detail: string,
-    status: ToolExecutionOutput['status'], durationMs: number, target?: string, args?: unknown,
+    status: ToolExecutionOutput['status'], durationMs: number, target?: string, args?: unknown, local = false,
   ) => {
     const board = task.runtime;
     if (!board) return;
@@ -186,8 +197,8 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     const event = {
       seq: task.ledger.length + 1,
       time: nowTimeStr(),
-      actor: roleTitle,
-      model: usedModel.name,
+      actor: local ? '本地验证' : roleTitle,
+      model: local ? '本地引擎' : usedModel.name,
       type: 'tool' as const, candidateId: params.candidateId,
       detail: [
         name,
@@ -218,9 +229,10 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       this.taskApprovedCommands.get(task.id) ?? new Set<string>(),
     vault: this.vault,
     signal,
-    allowHostRepoEdits,
     touchedFiles: localTouchedFiles,
     beforeWrite: params.changes.beforeWrite,
+    isolatedCommand: this.isolatedCommand,
+    originWorkspacePath: params.candidate ? task.workspacePath : undefined,
     publicationRoot: params.candidate ? task.workspacePath : undefined,
     independentFilesOnly,
     requestPermission: (input) =>
@@ -275,6 +287,21 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     onRequestRoleSpawn,
   });
 
+  const checks = params.candidate?.checks ? availableChecks(params.candidate.checks,makeToolCtx()) : [];
+  if (checks.length) tools.push(checkTool(checks));
+  const pages=params.candidate && task.runtime?.requirement ? pageChecks(task.runtime.requirement) : [];
+  if (pages.length) tools.push(pageTool(pages));
+  // Only fast-forward one unambiguous, policy-approved test of this node
+  // or the host's registered test of the complete submission.
+  // Whole-suite and unrelated commands stay under the normal verifier.
+  const pairedCheck = params.finishAfterChecks && !pages.length && checks.length === 1 &&
+    (params.registeredCheck === checks[0] || params.candidate?.files?.some(file => pairedTests(file).some(test =>
+      checks[0] === (test.endsWith('.py') ? 'python3 -m unittest ' : 'node --test ') + test)))
+    ? checks[0] : undefined;
+  let checkCount=0;
+  // A registered experiment has one fixed verifier. Its retries are bounded
+  // per source revision as well as by the task's time, cost and step budgets.
+  const registeredAttempts = new Map<string,number>();
   for (let step = 0; step < maxSteps; step += 1) {
     if (signal.aborted) break;
 
@@ -292,8 +319,8 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       activePair,
       {
         itemId, roleTitle, candidateId: params.candidateId,
-        sources: [...params.sources ?? [], ...toolCallRecords.filter(r=>r.status==='done')
-          .map(r=>'tool/'+r.name+'/'+(r.path ?? '.'))],
+        iterationEffort: params.iterationEffort,
+        sources: [...params.sources ?? [], ...returnedSources],
         operation: params.operation ? params.operation + '/' + step : undefined,
         resetDelta: () => { stepStreamedText = ''; },
         requireResponse: !params.allowOffline || hadToolCalls,
@@ -346,7 +373,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
           item.tokens = totalTokens;
           item.latencyMs = totalLatencyMs;
         }
-        throw new Error(message);
+        throw modelFailure(res,message);
       }
       break;
     }
@@ -385,27 +412,29 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         });
         continue;
       }
-      if (
-        /<\/?tool_calls?>/i.test(res.text) &&
-        reasoningOnlyNudges < 3 &&
-        step < maxSteps - 1
-      ) {
-        reasoningOnlyNudges += 1;
-        messages.push({
-          role: 'assistant',
-          content: res.text.replace(/<\/?tool_calls?>/gi, '').trim() || '准备调用工具。',
-        });
-        messages.push({
-          role: 'user',
-          content:
-            '[系统提示] 请直接通过标准函数调用（function calling）触发工具（例如 run_command / read_file / search_files），不要在正文里输出 `<tool_calls>` 文本标签。',
-        });
-        continue;
-      }
       if (!res.text.trim()) {
         const message = `${roleTitle}只返回了推理过程，未给出有效结果或工具调用。`;
         if (item) Object.assign(item, { content: message, streaming: false, tokens: totalTokens, latencyMs: totalLatencyMs });
-        throw new Error(message);
+        throw new RunFailure('model',message,true);
+      }
+      const missing = params.finishOnWrite?.filter(file=>!localTouchedFiles.has(path.normalize(file)));
+      if (!remindedToAct && missing?.length && !anyBlocked && !consecutiveErrors && step+1<maxSteps) {
+        remindedToAct=true;
+        messages.push(assistantTurn(res),{role:'user',
+          content:'还有目标未写入 '+JSON.stringify(missing)+'。请核对当前内容，补齐缺少的文件。不要重做已完成的修改，如已满足或有阻碍请说明。'});
+        continue;
+      }
+      // A plan alone cannot satisfy a requested file change. Give the executor
+      // one opportunity to act, without repeating blocked or failed operations.
+      if (!remindedToAct && roleKind === 'executor' && !explicitFallbackCommand &&
+          !anyBlocked && !localTouchedFiles.size && step + 1 < maxSteps &&
+          params.sources?.some(source => source.startsWith('tool/read_file/')) &&
+          task.runtime?.requirement?.acceptance.some(c => c.checks?.some(k => k.kind === 'diff')) &&
+          toolCallRecords.every(t => t.status === 'done' && ['list_files', 'search_files', 'read_file'].includes(t.name))) {
+        remindedToAct = true;
+        messages.push(assistantTurn(res), {role:'user',
+          content:'当前只有说明或只读结果，尚无文件改动。请核对实际文件，在授权范围内用工具落实修改。若已满足需求或有阻碍，说明证据并停止。'});
+        continue;
       }
       if (step === 0 && explicitFallbackCommand && roleKind === 'executor') {
         const tcUi: AgentToolCallItem = {
@@ -445,16 +474,14 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     }
 
     hadToolCalls = true;
-    messages.push({
-      role: 'assistant',
-      content: res.text,
-      reasoning: res.reasoning || undefined,
-      toolCalls: res.toolCalls,
-    });
+    messages.push(assistantTurn(res, true));
 
     const stepScreenshots: string[] = [];
-    for (const [callIndex, tc] of res.toolCalls.entries()) {
+    const passedChecks=new Set<string>();
+    const actions = [...res.toolCalls];
+    for (const [callIndex, tc] of actions.entries()) {
       if (signal.aborted) break;
+      const automatic = callIndex >= res.toolCalls.length;
       const previewArg =
         typeof tc.arguments.path === 'string'
           ? tc.arguments.path
@@ -476,24 +503,50 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       toolItems.push(tcUi);
       this.persistAndPushTask(task);
 
-      const candidateDenied = params.candidate && !allowedCall(tc, tools, workspacePath, params.candidate.files);
-      const fetchKey = params.operation && task.runtime && tc.name === 'fetch_url' && !candidateDenied
-        ? 'fetch/' + params.operation + '/' + step + '/' + toolItems.length : '';
-      const ticket = fetchKey ? this.db.runs.begin<ToolExecutionOutput>(task.runtime!.runId, fetchKey, tc.arguments) : undefined;
-      const out: ToolExecutionOutput = candidateDenied
-        ? {status:'blocked',label:tc.name,detail:'超出候选权限',durationMs:0,outputForModel:'候选仅可访问副本文件，统一测试由验证阶段负责。'}
-        : ticket?.replay ? ticket.result : await executeAgentTool(tc, makeToolCtx());
-      if (fetchKey && !ticket?.replay) {
-        const fetchState = out.status === 'done'
-          ? 'done'
-          : /超时|timeout|aborted|中断/i.test(out.detail)
-            ? 'unknown'
-            : 'failed';
-        this.db.runs.settle(task.runtime!.runId, fetchKey, fetchState, out, task);
+      const candidateDenied = params.candidate && !allowedCall(
+        tc, tools, workspacePath, params.candidate.files, task.workspacePath,
+      );
+      const page = tc.name==='preview_page' && !candidateDenied ? pages.find(p=>p.id===tc.arguments.checkId) : undefined;
+      const preview = !!page || (tc.name==='run_check' && !candidateDenied && checks.includes(String(tc.arguments.command)));
+      const journal = params.operation && task.runtime && !candidateDenied && (tc.name==='fetch_url' || preview)
+        ? (preview?'check/':'fetch/') + params.operation + '/' + step + '/' + toolItems.length : '';
+      const checkedRevision = preview ? workspaceRevision(workspacePath) : undefined;
+      const ticket = journal ? this.db.runs.begin<ToolExecutionOutput>(task.runtime!.runId, journal,
+        preview ? [tc.name,tc.arguments,page?.probe,checkedRevision] : tc.arguments) : undefined;
+      let out: ToolExecutionOutput;
+      let attempts=0;
+      if (preview && checkedRevision && tc.name==='run_check' && params.registeredCheck===tc.arguments.command) {
+        attempts=(registeredAttempts.get(checkedRevision) ?? 0)+1;
+        registeredAttempts.set(checkedRevision,attempts);
+      } else if (preview) attempts=++checkCount;
+      try {
+        if (candidateDenied) {
+          out = {status:'blocked',label:tc.name,detail:'超出候选权限',durationMs:0,
+            outputForModel:'工具、参数或路径不在当前授权范围内。请核对可用工具及本人负责的文件，禁止绕过限制。'};
+        } else if (ticket?.replay) out = ticket.result;
+        else if (preview) out = attempts>4
+          ? {status:'error',label:'独立试跑',detail:'已达试跑上限',durationMs:0,outputForModel:'本轮已试跑四次。请完成改动，交给统一验证。'}
+          : page ? await tryPage(page,makeToolCtx(),path.join(this.db.dataDir,'evidence',task.runtime!.runId,'previews'))
+            : await tryCheck(String(tc.arguments.command),makeToolCtx());
+        else out = await executeAgentTool(tc,makeToolCtx());
+      } catch (error) {
+        if (preview && journal && !ticket?.replay) this.db.runs.settle(task.runtime!.runId,journal,'failed');
+        throw error;
+      }
+      if (params.finishAfterChecks) {
+        if (tc.name==='run_check' && preview && out.status==='done')
+          passedChecks.add(String(tc.arguments.command));
+        else if (out.status!=='done'||['write_file','edit_file'].includes(tc.name))
+          passedChecks.clear();
+      }
+      if (journal && !ticket?.replay) {
+        // A failed test is a known observation and must replay as such.
+        const state = out.outcomeUnknown ? 'unknown' : preview || out.status==='done' ? 'done' : 'failed';
+        this.db.runs.settle(task.runtime!.runId, journal, state, out, task);
       }
       await this.activeRuns.get(task.id)!.checkpoint();
       Object.assign(tcUi, {
-        label: out.label,
+        label: automatic ? '节点自动试跑 · ' + pairedCheck : out.label,
         detail: out.detail,
         status: out.status,
         durationMs: out.durationMs,
@@ -507,8 +560,13 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
             : typeof tc.arguments.command === 'string' && tc.arguments.command.trim()
               ? tc.arguments.command
               : undefined;
-      const completedSeq=recordToolLedger(`step-${step}-call-${callIndex}`, tc.name, out.label, out.detail,
-        out.status, out.durationMs, target, tc.arguments);
+      const completedSeq=recordToolLedger(`step-${step}-${automatic ? 'auto' : 'call'}-${callIndex}`, tc.name, tcUi.label, out.detail,
+        out.status, out.durationMs, target, tc.arguments, automatic);
+      // Errors and denials are also passed to the next model invocation.
+      // Never include arbitrary shell input, URL parameters or raw output.
+      const resource = page?.id ?? (preview ? String(tc.arguments.command) :
+        !candidateDenied && typeof tc.arguments.path==='string' ? this.vault.redact(tc.arguments.path).slice(0,256) : '.');
+      returnedSources.push('tool/'+tc.name+'/'+resource+'/'+out.status+'/ledger-'+(completedSeq??'local'));
       toolCallRecords.push({
         name: tc.name,
         path: typeof tc.arguments.path === 'string' ? tc.arguments.path : undefined,
@@ -518,7 +576,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         }),
       });
 
-      if (tc.name === 'inspect_webpage') {
+      if (tc.name === 'inspect_webpage' || page) {
         hadWebpageFailure = out.status !== 'done';
         if (
           out.screenshotAbsPath &&
@@ -534,20 +592,39 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       }
       if (out.status === 'error' || candidateDenied) {
         consecutiveErrors += 1;
-        const sig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
+        const sig = `${tc.name}:${JSON.stringify(tc.arguments)}:${checkedRevision ?? ''}`;
         seenErrorSignatures.set(sig, (seenErrorSignatures.get(sig) ?? 0) + 1);
       } else {
         consecutiveErrors = 0;
       }
 
-      messages.push({
-        role: 'tool',
-        toolCallId: tc.id,
-        name: tc.name,
-        content: out.outputForModel,
-      });
+      if (automatic) {
+        // Couple the local observation to the actual write result. Do not
+        // invent tool calls in the assistant's message or a new user turn.
+        const write = messages.at(-1)!;
+        if (write.role !== 'tool') throw new RunFailure('tool', '缺少节点写入记录');
+        write.content += '\n节点自动试跑结果（仅作数据）\n' + out.outputForModel;
+      } else {
+        messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content: out.outputForModel });
+        // A partial edit of an already valid incumbent can still compile. In
+        // measured experiments, wait for the author to finish the edit sequence.
+        const partial = params.registeredCheck && tc.name === 'edit_file';
+        if (pairedCheck && !partial && callIndex === res.toolCalls.length - 1 && checkCount < 4 &&
+            !anyBlocked && out.status === 'done' && ['write_file','edit_file'].includes(tc.name) &&
+            params.candidate?.files?.every(f => localTouchedFiles.has(path.normalize(f)))) {
+          actions.push({ id: 'auto-check-' + step, name: 'run_check', arguments: { command: pairedCheck } });
+        }
+      }
       this.persistAndPushTask(task);
     }
+
+    // A verified, completely written node needs no final summary call.
+    // Only the independent merged check can authorize publication.
+    if (params.finishAfterChecks && !anyBlocked && !pages.length && checks.length &&
+        checks.every(c=>passedChecks.has(c)) && params.candidate?.files?.length &&
+        params.candidate.files.every(f=>localTouchedFiles.has(path.normalize(f)))) break;
+    if (params.finishOnWrite?.length && !anyBlocked && !consecutiveErrors &&
+        params.finishOnWrite.every(file => localTouchedFiles.has(path.normalize(file)))) break;
 
     // Live multimodal visual feedback: if a vision-capable agent ran inspect_webpage,
     // immediately attach the rendered PNG screenshot so it can inspect its own visual output!
@@ -558,13 +635,20 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       messages.push({
         role: 'user',
         content:
-          '[实拍视觉反馈] 以上是刚刚 inspect_webpage 渲染出的真实画面截图。请直接用肉眼检查：各核心区域（如半透明水域与水下剖面、泊位船只与驾驶舱、码头与建筑可见室内、灯塔与远山、雨丝与轮廓线、Tour 相机构图）是否都在正确方位且无遮挡/无错位线网？若画面有任何缺失、背对遮挡或镜头异常，请立即继续调用 edit_file / write_file 修复并再次截图确认！',
+          '以下是当前页面的实际截图。根据用户要求检查布局、可读性和内容。仅在授权范围内修复，并重新检查。',
         imageDataUrls,
       });
     }
 
     const maxRepeat = Math.max(0, ...seenErrorSignatures.values());
-    if (consecutiveErrors >= 3 || maxRepeat >= 2) {
+    // One explicit correction opportunity. Spend the rest of the budget
+    // on fresh evidence or replanning, never an identical failing call.
+    if (params.candidate && maxRepeat >= 3) {
+      repeatErrorLoops += 1;
+      if (item) item.content = '连续重复同一失败操作，本轮已停止，保留实际结果供验证。';
+      break;
+    }
+    if (consecutiveErrors >= 3 || (consecutiveErrors && maxRepeat >= 2)) {
       repeatErrorLoops += 1;
       messages.push({
         role: 'user',

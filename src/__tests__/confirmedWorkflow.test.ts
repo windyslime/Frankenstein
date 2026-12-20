@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { fileReading, reading, meteredPrices } from './reading';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,8 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { Recovery } from '../../server/recovery';
+import { Snapshots } from '../../server/snapshots';
 import { createFrankensteinServer } from '../../server/index';
 import { INITIAL_TASKS } from './initialTasks';
 import { INITIAL_MODELS } from './models';
@@ -23,23 +26,28 @@ const requests: { sys: string; prompt: string; model: string; tools: string[] }[
 let mode: string, attempts: number, reviews: number;
 let denied: string | undefined;
 let denyFirstExecutor = false;
+let unclassifiedExecutorError: string | undefined;
 let breakStream: ((sys: string, prompt: string) => boolean) | undefined;
 let returnedModel: string | undefined;
+let objective: import('../../server/competitionObjective').CompetitionObjective | undefined;
 let reply: (sys: string, prompt: string, afterTool: boolean) => unknown;
 beforeEach(async () => {
   vi.stubEnv('FRANKENSTEIN_DISABLE_KEYCHAIN', '1');
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'confirmed-'));
   workspace = path.join(root, 'ws');
   fs.mkdirSync(workspace);
-  server = createFrankensteinServer({ dataDir: path.join(root, 'data'), defaultWorkspace: workspace });
+  objective = undefined;
+  server = createFrankensteinServer({ dataDir: path.join(root, 'data'), defaultWorkspace: workspace,
+    competitionObjective: task => task.id === 'task' ? objective : undefined });
   requests.length = attempts = reviews = 0;
   mode = 'standard';
   denied = undefined;
   denyFirstExecutor = false;
+  unclassifiedExecutorError = undefined;
   breakStream = undefined;
   returnedModel = undefined;
   reply = (sys, _, afterTool) => {
-    if (sys.includes('需求助手')) return { goal: '创建文件', criteria: ['入口', '兼容'] };
+    if (sys.includes('需求助手')) return { ...fileReading('app.js', '入口', '兼容'), what: '创建文件' };
     if (sys.includes('工作台的主控'))
       return {
         message: '分配',
@@ -87,9 +95,14 @@ beforeEach(async () => {
         prompt = messages[1].content;
       requests.push({ sys, prompt, model, tools: tools.map((t: { function: { name: string } }) => t.function.name) });
       if (denyFirstExecutor && sys.includes('执行工程师')) denied ??= model;
+      if (unclassifiedExecutorError && sys.includes('执行工程师')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: unclassifiedExecutorError } }));
+        return;
+      }
       if (model === denied && (!denyFirstExecutor || sys.includes('执行工程师'))) {
         res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'model not allowed' } }));
+        res.end(JSON.stringify({ error: { code:'model_access_denied', message: 'catalog reference 16' } }));
         return;
       }
       if (breakStream?.(sys, prompt)) {
@@ -163,6 +176,18 @@ async function send(input: string | TaskDecision): Promise<TaskRecord> {
   });
   return (await res.json()).task;
 }
+function expectDraftOnly(task: TaskRecord) {
+  expect(task.delivery?.published).toBe(false);
+  expect(task.runtime?.publishedRevision).toBeUndefined();
+  expect(task.runtime?.checkpoints.some(c => c.stage === 'published')).toBe(false);
+  expect(task.stream.at(-1)?.verdict?.merged).toBe(false);
+  expect(fs.existsSync(path.join(workspace, 'app.js'))).toBe(false);
+  const pool = new Snapshots(workspace);
+  try {
+    const candidate = new Recovery(task, server.db.runs).artifact(pool,task.delivery!.selected!);
+    expect(fs.readFileSync(path.join(candidate.dir, 'app.js'), 'utf8')).toBe('const n = 1');
+  } finally { pool.close(); }
+}
 async function start() {
   const draft = await send('创建 app.js 文件');
   expect(draft.state).toBe('问清需求');
@@ -180,6 +205,59 @@ it('freezes independently extracted criteria and publishes only the highest qual
   for (const r of requests.filter((r) => r.sys.includes('独立盲审')))
     expect(r.prompt).not.toContain('PRIVATE_THOUGHT');
   expect(Object.keys(server.db.deliveryMemory(workspace))).toHaveLength(4);
+});
+
+it.each([
+  '示例代码\n```json\n{"name":"read_file","arguments":{"path":"app.js"}}\n```',
+  '文档里说明了 <tool_calls> 标签的用途。',
+  '<tool_call>{"name":"read_file","arguments":{"path":"app.js"}}</tool_call>',
+])('keeps native-tool response prose out of the tool loop: %s', async example => {
+  const defaultReply = reply;
+  let summaries = 0;
+  reply = (sys, prompt, afterTool) => {
+    if (sys.includes('执行工程师') && afterTool) return ++summaries === 1 ? example : '额外的请求';
+    return defaultReply(sys, prompt, afterTool);
+  };
+  const task = await start();
+  expect(task.runtime?.state).toBe('Completed');
+  expect(requests.filter(r => r.sys.includes('执行工程师'))[0].tools).toContain('read_file');
+  expect(summaries).toBe(1);
+});
+
+it('rejects a malformed native tool batch without repairing or executing its arguments', async () => {
+  const defaultReply = reply;
+  reply = (sys, prompt, afterTool) => {
+    if (sys.includes('执行工程师') && !afterTool) return { tool_calls: [
+      { index: 0, id: 'write', function: { name: 'write_file', arguments: '{"path":"app.js","content":"ok"}' } },
+      { index: 1, id: 'read', function: { name: 'read_file', arguments: '{"path":"app.js",}' } },
+    ] };
+    return defaultReply(sys, prompt, afterTool);
+  };
+  const task = await start();
+  expect(task.runtime?.state).not.toBe('Completed');
+  expect(task.ledger.some(e => e.type === 'tool' && e.candidateId)).toBe(false);
+  expect(fs.existsSync(path.join(workspace, 'app.js'))).toBe(false);
+});
+
+it.each(['budget exceeded; model not allowed', '上下文超限，权限不足'])(
+  'does not retry or redirect an unclassified provider refusal based on %s', async message => {
+    unclassifiedExecutorError = message;
+    const task = await start();
+    expect(requests.filter(r => r.sys.includes('执行工程师'))).toHaveLength(1);
+    expect(task.runtime?.errors.at(-1)).toMatchObject({cause:'unknown',retryable:false});
+    expect(task.state).toBe('等你拍板');
+    expect(attempts).toBe(0);
+  });
+
+it('recomputes the check results at the publication boundary and ignores display copy', async () => {
+  const { qualifies } = await import('../../server/evidence');
+  const task = await start();
+  const report = task.delivery!.candidates[0];
+  const spec = task.runtime!.requirement!;
+  const criteria = spec.acceptance.map(c => ({...c,text:'other wording'}));
+  expect(qualifies(report, criteria, spec.version)).toBe(true);
+  report.checks[0].checkResults![0].status = 'blocked';
+  expect(qualifies(report, criteria, spec.version)).toBe(false);
 });
 
 it('ignores stale confirmation after a clarification and does not run the executor', async () => {
@@ -212,7 +290,7 @@ it('keeps the stronger partial result, rechecks old defects only after fresh jud
   expect(reviews).toBe(3);
   expect(task.brief.acceptanceCriteria.map((c) => c.status)).toEqual(['passed', 'unverified']);
   expect(task.stream.at(-1)?.verdict?.passedCases).toBe(1);
-  expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 1');
+  expectDraftOnly(task);
   expect(
     requests.filter((r) => r.sys.includes('独立盲审')).every((r) => !r.prompt.includes('SENTINEL_BUG')),
   ).toBe(true);
@@ -278,7 +356,7 @@ it('does not call a model with exhausted budget', async () => {
 it('stops before another inference when a review consumes the remaining budget', async () => {
   mode = 'compete';
   const db = server.db;
-  db.saveModels(db.getModels().map((m) => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map((m) => ({ ...m, ...meteredPrices })));
   const task = db.getTask('task')!;
   task.budgetCny = task.spentCny + 1.25;
   db.saveTask(task);
@@ -291,7 +369,7 @@ it('stops before another inference when a review consumes the remaining budget',
   expect(result.delivery?.stop).toContain('费用预算耗尽');
   expect(result.state).toBe('等你拍板');
   expect(requests.length).toBe(7);
-  expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 1');
+  expectDraftOnly(result);
 });
 
 it('does not mix another candidate into the working tree if a user edits a target during review', async () => {
@@ -307,10 +385,63 @@ it('does not mix another candidate into the working tree if a user edits a targe
 });
 
 it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1')(
+  'binds real report screenshots and interactions separately, ignoring an unrelated index and a forbidden suggestion',
+  async () => {
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<body>Unrelated</body>');
+    const base = reply;
+    const entry = 'report.html?lang=zh#top';
+    const contract = reading(['报告页可见，点击后更新',
+      { kind: 'diff', target: 'report.html', operation: 'create' },
+      { kind: 'browser', entry, width: 390, height: 844, selector: 'main', assert: 'visible' },
+      { kind: 'assertion', probe: { kind: 'interaction', file: 'report.html', width: 390, height: 844,
+        click: '#go', target: '#result', beforeText: 'old', text: 'new' } }]);
+    reply = (sys, prompt, tool) => {
+      if (sys.includes('需求助手')) return { ...contract, constraints: { ...contract.constraints, commands: 'forbidden' } };
+      if (sys.includes('工作台的主控')) return { message: '执行', continueTask: true, adjustmentRequested: false,
+        assignments: [], executionMode: 'fast', verificationCommands: ['node --version'] };
+      if (sys.includes('执行工程师') && !tool) {
+        const content = '<main id="top"><button id="go">Go</button><p id="result">old</p></main>' +
+          '<script>document.getElementById("go").onclick=()=>document.getElementById("result").textContent="new";' +
+          'if(location.search && location.search+location.hash!=="?lang=zh#top")document.querySelector("main").remove()</script>';
+        return { tool_calls: [{ index: 0, id: 'report', function: { name: 'write_file',
+          arguments: JSON.stringify({ path: 'report.html', content }) } }] };
+      }
+      if (sys.includes('独立盲审')) return { passed: true, score: 95, blockers: [],
+        checks: [{ id: 'C1', status: 'passed', evidence: ['E1', 'E2', 'E3'] }] };
+      return base(sys, prompt, tool);
+    };
+    const draft = await send('修复报告页不能打开的问题，截图并检查点击结果，禁止运行命令。');
+    const done = await send({ itemId: draft.alignment!.itemId, optionId: 'confirm' });
+    const candidate = done.delivery!.candidates[0];
+    expect(done.state, JSON.stringify(candidate)).toBe('已完成');
+    expect(candidate.evidence.some(e => e.kind === 'command')).toBe(false);
+    const page = candidate.evidence.find(e => e.kind === 'browser')!;
+    const click = candidate.evidence.find(e => e.kind === 'assertion')!;
+    expect(page).toMatchObject({ entry, checkIds: ['K2'], ok: true,
+      observation: { visible: true, viewport: { width: 390, height: 844 } } });
+    expect(click).toMatchObject({ validator: 'interaction', checkIds: ['K3'], ok: true,
+      observation: { visible: true, changed: true } });
+    const images = await Promise.all([page, click].map(async e => {
+      const res = await fetch(url(server.server) + '/api/evidence/' + e.screenshot!.split('/').slice(-2).join('/'));
+      expect(res.headers.get('content-type')).toBe('image/png');
+      const png = Buffer.from(await res.arrayBuffer());
+      const size = e.observation!.image!;
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([size.width, size.height]);
+      expect(size.width / size.height).toBeCloseTo(390 / 844, 2);
+      return png;
+    }));
+    expect(images[0].equals(images[1])).toBe(false);
+    expect(fs.readFileSync(path.join(workspace, 'index.html'), 'utf8')).toBe('<body>Unrelated</body>');
+  }, 90000,
+);
+
+it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1')(
   'keeps real overview and replay frames after removing temporary trees',
   async () => {
     const base = reply;
     reply = (sys, prompt, tool) => {
+      if (sys.includes('需求助手')) return reading(['入口', {kind:'diff',target:'index.html'}],
+        ['回放', {kind:'replay',entry:'index.html'}]);
       if (sys.includes('执行工程师') && !tool) {
         const html =
           '<body style="background:linear-gradient(30deg,red,blue)"><script>' +
@@ -356,7 +487,7 @@ it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1')(
 
 it('retains a candidate when the last paid inference returns a write instead of a summary', async () => {
   const db = server.db;
-  db.saveModels(db.getModels().map((m) => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map((m) => ({ ...m, ...meteredPrices })));
   const task = db.getTask('task')!;
   task.budgetCny = task.spentCny + 0.89;
   db.saveTask(task);
@@ -365,7 +496,7 @@ it('retains a candidate when the last paid inference returns a write instead of 
   expect(result.delivery?.selected).toBeTruthy();
   expect(result.state).toBe('等你拍板');
   expect(result.brief.acceptanceCriteria.every((c) => c.status === 'unverified')).toBe(true);
-  expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 1');
+  expectDraftOnly(result);
 });
 
 it('honors a model exclusion introduced during clarification', async () => {
@@ -377,6 +508,10 @@ it('honors a model exclusion introduced during clarification', async () => {
   slots.right_arm.modelId = glm.id;
   db.saveRigSlots(slots);
   await send('创建 app.js');
+  const base = reply;
+  reply = (sys, ...args) => sys.includes('需求助手')
+    ? { ...fileReading('app.js', '入口', '兼容'), routing:{ excludedExecutorIds:[glm.id] } }
+    : base(sys, ...args);
   const revised = await send('不要用 GLM 当主执行');
   const done = await send({ itemId: revised.alignment!.itemId, optionId: 'confirm' });
   expect(done.state).toBe('已完成');
@@ -388,10 +523,10 @@ it('keeps a simple task on the planned fast path when the two checklists overlap
   const base = reply;
   reply = (sys, prompt, tool) => {
     if (sys.includes('需求助手')) return {
-      goal: '创建入口',
-      criteria: sys.includes('重点检查')
+      what: '创建入口',
+      ...fileReading('app.js', ...sys.includes('重点检查')
         ? ['只建入口文件', '打印 OK', '允许末尾换行']
-        : ['新建入口', '仅输出 OK', '可换行'],
+        : ['新建入口', '仅输出 OK', '可换行']),
     };
     if (sys.includes('独立盲审')) return {
       passed: true, blockers: [],
@@ -417,7 +552,10 @@ it('enforces a no-command requirement during planning, verification and repair',
   const base = reply;
   const constraint = '不需要运行任何命令';
   reply = (sys, prompt, tool) => {
-    if (sys.includes('需求助手')) return { criteria: ['创建文件', constraint], command: [constraint] };
+    if (sys.includes('需求助手')) return {
+      ...reading(['创建文件', {kind:'diff',target:'app.js'}], [constraint, {kind:'workflow',rule:'noCommands'}]),
+      constraints: { browser: 'permitted', commands: 'forbidden' }
+    };
     if (sys.includes('重排')) return { instruction: '重试', commands: ['node --check app.js'] };
     if (sys.includes('独立盲审')) {
       reviews++;
@@ -468,7 +606,8 @@ it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE === '1')(
       '<body style="background:linear-gradient(red,blue)"><script>' +
       'window.videoExport={begin(){return {}},frame(){}}</script>');
     const base = reply;
-    reply = (sys, prompt, tool) => sys.includes('工作台的主控') ?
+    reply = (sys, prompt, tool) => sys.includes('需求助手') ?
+      reading(['回放', {kind:'replay',entry:'index.html'}]) : sys.includes('工作台的主控') ?
       { message: '执行', continueTask: true, adjustmentRequested: false, assignments: [], executionMode: 'fast' }
       : base(sys, prompt, tool);
     const draft = await send('创建 index.html 和 videoExport');
@@ -486,9 +625,12 @@ it('keeps unrelated defects out of the next confirmed task in the same conversat
     ? { passed: false, blockers: ['OLD_APP_BUG'], checks: [] }
     : base(sys, prompt, tool);
   expect((await start()).state).toBe('等你拍板');
+  expect(fs.existsSync(path.join(workspace, 'app.js'))).toBe(false);
   requests.length = 0;
   reply = (sys, prompt, tool) => {
-    if (sys.includes('需求助手')) return { goal: '新增说明', criteria: ['写 README', '说明用途'] };
+    if (sys.includes('需求助手')) return { ...fileReading('README.md', '写 README', '说明用途'), what: '新增说明' };
+    if (sys.includes('工作台的主控')) return {message:'新增文档',continueTask:true,
+      adjustmentRequested:false,assignments:[],verificationCommands:[]};
     if (sys.includes('执行工程师') && !tool) return { tool_calls: [
       { index: 0, id: 'readme', function: {
         name: 'write_file', arguments: JSON.stringify({ path: 'README.md', content: '说明' }),
@@ -501,13 +643,15 @@ it('keeps unrelated defects out of the next confirmed task in the same conversat
   const task = await send({ itemId: draft.alignment!.itemId, optionId: 'confirm' });
   expect(requests.some(r => r.sys.includes('旧缺陷') && r.prompt.includes('OLD_APP_BUG'))).toBe(false);
   expect(task.state).toBe('已完成');
+  expect(fs.readdirSync(workspace)).toEqual(['README.md']);
 });
 
 it('checks a required repair sequence only after fresh review using logs from the chosen branch', async () => {
   const base = reply;
   reply = (sys, prompt, tool) => {
     if (sys.includes('需求助手')) return {
-      criteria: ['语法检查通过', '先尝试初版，再根据报错修正'], history: ['先尝试初版，再根据报错修正'],
+      ...reading(['语法检查通过',{kind:'command',command:'node --check app.js'}],
+        ['先尝试初版，再根据报错修正',{kind:'history',repair:true}]),
     };
     if (sys.includes('执行工程师') && !tool && !attempts) {
       attempts++;
@@ -546,10 +690,11 @@ it('shows the reason when a valid coordinator plan cannot proceed', async () => 
   expect(attempts).toBe(0);
 });
 
-it('retains process requirements that the extractor placed only in the history array', async () => {
+it('retains typed process requirements alongside file checks', async () => {
   const base = reply;
   reply = (sys, prompt, tool) => sys.includes('需求助手')
-    ? { criteria: [sys.includes('重点检查') ? '创建入口。' : '创建入口'], history: ['先尝试初版'] }
+    ? reading([sys.includes('重点检查') ? '创建入口。' : '创建入口',{kind:'diff',target:'app.js'}],
+      ['先尝试初版',{kind:'history'}])
     : base(sys, prompt, tool);
   const draft = await send('创建入口，先尝试初版');
   expect(draft.brief.acceptanceCriteria).toHaveLength(2);
@@ -632,7 +777,7 @@ it('does not accept stale confirmation after external edits or a forged checklis
 
 it('resumes only the missing blind review after an authorized budget extension', async () => {
   const { db } = server;
-  db.saveModels(db.getModels().map(m => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map(m => ({ ...m, ...meteredPrices })));
   db.saveTask({ ...db.getTask('task')!, budgetCny: 0.89 });
   const interrupted = await start();
   expect(interrupted.runtime?.state).toBe('Paused');
@@ -646,12 +791,14 @@ it('resumes only the missing blind review after an authorized budget extension',
   expect(attempts).toBe(1);
   expect(result.task!.spentCny).toBeCloseTo(1.08);
   expect(result.task?.delivery?.selected).toBe(interrupted.delivery?.selected);
+  expect(result.task?.delivery?.published).toBe(true);
+  expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 1');
   expect((await recover(interrupted, 2)).status).toBe(409);
 });
 
-it('refuses to restore a published candidate over a later user edit', async () => {
+it('refuses to restore a staged candidate over a later user edit', async () => {
   const { db } = server;
-  db.saveModels(db.getModels().map(m => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map(m => ({ ...m, ...meteredPrices })));
   db.saveTask({ ...db.getTask('task')!, budgetCny: 0.89 });
   const interrupted = await start();
   fs.writeFileSync(path.join(workspace,'app.js'), 'user edit');
@@ -668,6 +815,7 @@ it('executes a three-node plan through an independent meta review, restricted wo
     timeoutMs:10000, retries:1, budgetCny:0.5,
   }));
   reply = (sys,prompt,after) => {
+    if (sys.includes('需求助手')) return fileReading('join.js', '入口', '兼容');
     if (sys.includes('工作台的主控')) return { message:'graph', continueTask:true, adjustmentRequested:false,
       assignments:[], executionMode:'cooperate', nodes, verificationCommands:['node --check join.js'] };
     if (sys.includes('独立决策审查员')) return { approved:true, issues:[] };
@@ -747,7 +895,7 @@ it('does not treat an unrelated zero exit code as evidence that an artifact exis
   });
   const base=reply;
   reply=(sys,prompt,tool)=>{
-    if (sys.includes('需求助手')) return { criteria:['创建 app.js'] };
+    if (sys.includes('需求助手')) return fileReading('app.js', '创建 app.js');
     if (sys.includes('工作台的主控')) return {message:'执行',adjustmentRequested:false,assignments:[],
       executionMode:'fast',continueTask:true,verificationCommands:['node --version']};
     if (sys.includes('执行工程师')) return 'claimed completion';
@@ -773,7 +921,7 @@ it('rejects stale project edits and restoration after a recalled preference has 
   fs.mkdirSync(foreign);
   expect((await post({action:'clear',approved:true,turnCount:0,revision:k.revision(foreign)})).status).toBe(409);
   const id=k.entries(workspace)[0].id;
-  db.saveModels(db.getModels().map(m=>({...m,inputPricePer1M:1000,outputPricePer1M:1000})));
+  db.saveModels(db.getModels().map(m=>({...m,...meteredPrices})));
   db.saveTask({...db.getTask('task')!,budgetCny:0.89});
   const paused=await start();
   expect(paused.runtime?.state).toBe('Paused');
@@ -827,7 +975,7 @@ it('only confirms a registered benchmark prompt in a fresh evaluation task', asy
 
 it('stops a registered benchmark on an open question without fabricating an answer',async()=>{
   const { EvaluationEngine }=await import('../../scripts/evaluation/engine');
-  reply=()=>({criteria:['输出格式'],question:'请选择输出格式'});
+  reply=()=>({...fileReading('app.js','输出格式'),question:'请选择输出格式'});
   const result=await new EvaluationEngine(server.db,server.vault).runRegistered('task','导出文件');
   expect(result.runtime?.state).toBe('AwaitingConfirmation');
   expect(result.alignment?.confirmed).toBe(false);
@@ -850,7 +998,33 @@ it.each(['A','B','C','D','E','F','G','reference'] as const)('executes evaluation
   expect(task.runtime?.state, JSON.stringify(task.runtime?.errors)).toBe(track==='G'?'Completed':'PartiallyCompleted');
   const competing=['C','D','E','F'].includes(track);
   expect(task.delivery?.candidates).toHaveLength(competing?2:1);
-  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toContain('const n');
+  if (track === 'A' || track === 'reference') {
+    expect(task.delivery?.published).toBe(false);
+    expect(task.runtime?.publishedRevision).toBeUndefined();
+    expect(fs.readdirSync(workspace)).toEqual([]);
+    const { gradingDraft, copyGradingTree } = await import('../../scripts/evaluation/engine');
+    const pool = new Snapshots(workspace);
+    try {
+      const draft = gradingDraft(task, server.db.runs, pool);
+      expect(fs.readFileSync(path.join(draft.dir, 'app.js'), 'utf8')).toContain('const n');
+      const tree = path.join(root, 'grader');
+      fs.mkdirSync(path.join(workspace, '.git'));
+      fs.writeFileSync(path.join(workspace, '.git', 'HEAD'), 'grading metadata');
+      copyGradingTree(task, server.db.runs, tree);
+      expect(fs.readFileSync(path.join(tree, 'app.js'), 'utf8')).toContain('const n');
+      expect(fs.readFileSync(path.join(tree, '.git', 'HEAD'), 'utf8')).toBe('grading metadata');
+      expect(fs.existsSync(path.join(workspace, 'app.js'))).toBe(false);
+      const selected = task.delivery!.candidates.find(c => c.id === task.delivery!.selected)!;
+      const revision = selected.workspaceRevision;
+      selected.workspaceRevision = 'different revision';
+      expect(() => gradingDraft(task, server.db.runs, pool)).toThrow(/版本/);
+      selected.workspaceRevision = revision;
+      fs.writeFileSync(path.join(workspace, 'changed.txt'), 'later');
+      expect(() => gradingDraft(task, server.db.runs, pool)).toThrow(/基线/);
+    } finally { pool.close(); }
+  } else {
+    expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toContain('const n');
+  }
   expect(task.ledger.filter(e=>e.type==='usage').length).toBe(requests.length);
   const authors=new Set(task.delivery?.candidates.flatMap(c=>c.authors));
   expect(authors.size).toBe(competing?2:1);
@@ -1086,7 +1260,7 @@ it.each(['new', 'replace', 'user-edit','unrelated-edit'])(
 it('keeps an unresolved question in the user text open until the user actually answers it', async()=>{
   const base=reply;
   reply=(sys,prompt,tool)=>sys.includes('需求助手') && !prompt.includes('决定使用 CSV')
-    ? {goal:'导出',criteria:['导出报表'],question:'目标格式是 CSV 还是 PDF？'} : base(sys,prompt,tool);
+    ? {what:'导出',...fileReading('report.csv','导出报表'),question:'目标格式是 CSV 还是 PDF？'} : base(sys,prompt,tool);
   const first=await send('导出报表。目标格式是 CSV 还是 PDF？');
   expect(first.brief.openQuestions).toEqual(['目标格式是 CSV 还是 PDF？']);
   expect(first.stream.at(-1)?.interview?.options).toHaveLength(0);
@@ -1098,10 +1272,69 @@ it('keeps an unresolved question in the user text open until the user actually a
   expect(attempts).toBe(0);
 });
 
-it('refuses contradictory provider directions before sending any data',async()=>{
-  const task=await send('只用 mock 服务商，只用 beta 服务商创建 app.js');
+it('enforces the selected provider before sending any data, regardless of the message',async()=>{
+  const db = server.db;
+  db.saveTask({...db.getTask('task')!,preferences:{providerId:'beta'}});
+  const task=await send('只用 mock 服务商创建 app.js');
   expect(requests).toEqual([]);
   expect(task.runtime?.errors.at(-1)?.message).toContain('服务商');
+});
+
+it('asks for clarification when two readings disagree on the provider or assignment scope', async () => {
+  const [first, second] = server.db.getModels();
+  reply = sys => {
+    const firstPass = !sys.includes('重点检查遗漏');
+    return { ...fileReading('app.js','入口'), routing: {
+      providerId:firstPass ? 'mock' : 'other',
+      assignments:[{slotId:'right_arm',modelId:firstPass ? first.id : second.id,scope:firstPass ? 'task' : 'global'}],
+    }};
+  };
+  const draft = await send('创建 app.js');
+  expect(draft.brief.openQuestions.length).toBeGreaterThanOrEqual(2);
+  expect(draft.stream.at(-1)?.interview?.options).toEqual([]);
+  expect(attempts).toBe(0);
+});
+
+it.each(['task','global'] as const)('applies only the exact confirmed %s assignment even if the planner disagrees', async scope => {
+  const db = server.db, original = db.getRigSlots(), models = db.getModels(), base = reply;
+  const choice = models[2].id;
+  reply = (sys,...args) => {
+    if (sys.includes('需求助手')) return {...fileReading('app.js','入口','兼容'),
+      routing:{assignments:[{slotId:'right_arm',modelId:choice,scope}]}};
+    if (sys.includes('工作台的主控')) return {
+      ...(base(sys,...args) as object), adjustmentRequested:true,
+      assignments:[{slotId:'right_arm',modelId:models[1].id,reason:'planner suggestion'}],
+    };
+    return base(sys,...args);
+  };
+  const draft=await send('把结果写入 app.js');
+  const confirm=draft.stream.find(i=>i.id===draft.alignment?.itemId)?.interview?.options[0];
+  if (scope==='global') expect(confirm?.label).toContain('全局');
+  expect(db.getRigSlots().right_arm.modelId).toBe(original.right_arm.modelId);
+  const result=await send({itemId:draft.alignment!.itemId, optionId:'confirm'});
+  expect(result.state,JSON.stringify(result.runtime?.errors)).toBe('已完成');
+  expect(result.runtime?.assignments.right_arm).toBe(choice);
+  expect(result.slotAssignments?.right_arm?.source).toBe('user');
+  expect(db.getRigSlots().right_arm.modelId).toBe(scope==='global' ? choice : original.right_arm.modelId);
+});
+
+it('keeps excluded scratch data private and lets the planner continue after a denied listing', async () => {
+  fs.mkdirSync(path.join(workspace, 'scratch'));
+  fs.writeFileSync(path.join(workspace, 'scratch', 'PRIVATE_SCRATCH.txt'), 'untracked');
+  const base = reply;
+  reply = (sys, prompt, afterTool) => {
+    if (!sys.includes('工作台的主控') || afterTool) return base(sys, prompt, afterTool);
+    return { tool_calls: [{ index: 0, id: 'list', function: {
+      name: 'list_files', arguments: JSON.stringify({ path: 'scratch', maxDepth: 2 }),
+    } }] };
+  };
+  const task = await start();
+  expect(task.runtime?.state, JSON.stringify(task.runtime?.errors)).toBe('Completed');
+  expect(requests.filter(r => r.sys.includes('工作台的主控'))).toHaveLength(2);
+  const blocked = task.stream.flatMap(item => item.toolCalls ?? []).filter(call => call.id === 'list');
+  expect(blocked.map(call => call.status)).toEqual(['blocked']);
+  expect(JSON.stringify([blocked, requests])).not.toContain('PRIVATE_SCRATCH');
+  expect(fs.readFileSync(path.join(workspace, 'scratch', 'PRIVATE_SCRATCH.txt'), 'utf8')).toBe('untracked');
 });
 
 it('stops before sending a planning read if the live workspace changes during inference',async()=>{
@@ -1242,7 +1475,7 @@ it('pins recalled preferences, keeps later sibling additions out, and prevents r
   const source=k.entries(workspace)[0];
   const original=db.getTask('task')!;
   db.saveTask({...structuredClone(original),id:'other'});
-  db.saveModels(db.getModels().map(m=>({...m,inputPricePer1M:1000,outputPricePer1M:1000})));
+  db.saveModels(db.getModels().map(m=>({...m,...meteredPrices})));
   db.saveTask({...original,budgetCny:0.89});
   const paused=await start();
   expect(paused.runtime?.state).toBe('Paused');
@@ -1400,7 +1633,7 @@ it('recovers the frozen competition result after a real crash during replanning 
 
 it('pauses for an unaffordable replan even with a positive balance and resumes from the prior best',async()=>{
   const {db}=server;
-  db.saveModels(db.getModels().map(m=>({...m,inputPricePer1M:1000,outputPricePer1M:1000})));
+  db.saveModels(db.getModels().map(m=>({...m,...meteredPrices})));
   db.saveTask({...db.getTask('task')!,budgetCny:1.27});
   const original=reply;
   reply=(sys,prompt,afterTool)=>{
@@ -1436,7 +1669,7 @@ it.each(['auto','manual','elimination','locked','low'] as const)(
     const row=db.getTask('task')!;
     db.saveTask({...row,preferences:{mode:bracket?'compete':policy==='manual'?'standard':'auto',
       strategy:bracket?'elimination':'parallel'},budgetCny:policy==='low'?1.6:12});
-    db.saveModels(db.getModels().map(m=>({...m,inputPricePer1M:1000,outputPricePer1M:1000})));
+    db.saveModels(db.getModels().map(m=>({...m,...meteredPrices})));
     if (policy==='locked') {
       const locked=db.getRigSlots();
       locked.right_arm.locked=locked.left_arm.locked=true;
@@ -1566,3 +1799,380 @@ it('recovers from a harmless candidateDenied read (.git) without discarding the 
   const execCard = task.stream.find((item) => item.slotId === 'right_arm');
   expect(execCard?.toolCalls?.some((t) => t.status === 'blocked' && t.detail === '超出候选权限')).toBe(true);
 });
+
+it.each([true,false])('supplements missing review citations once without rewriting a valid candidate (corrected=%s)',async corrected=>{
+  const base=reply;
+  reply=(sys,prompt,tool)=>{
+    if (sys.includes('需求助手')) return reading(['创建文件并运行语法检查',
+      {kind:'diff',target:'app.js'}, {kind:'command',command:'node --check app.js'}]);
+    if (sys.includes('独立盲审')) {
+      reviews++;
+      return {passed:true,blockers:[],checks:[{id:'C1',status:'passed',evidence:reviews>1 && corrected?['E1','E2']:['E1']}]};
+    }
+    return base(sys,prompt,tool);
+  };
+  const done=await start();
+  expect(attempts).toBe(1);
+  expect(reviews).toBe(2);
+  expect(done.delivery?.candidates).toHaveLength(1);
+  expect(done.runtime?.state).toBe(corrected?'Completed':'PartiallyCompleted');
+  expect(fs.existsSync(path.join(workspace,'app.js'))).toBe(corrected);
+  expect(done.runtime?.roleRequests?.filter(r=>r.isolation==='blind')).toHaveLength(2);
+  expect(done.brief.acceptanceCriteria[0].checkResults?.[1].status).toBe(corrected?'passed':'unverified');
+  if (!corrected) expect(done.brief.acceptanceCriteria[0].checkResults?.[1].reason).toContain('未引用');
+  expect(requests.filter(r=>r.sys.includes('独立盲审')).every(r=>!r.prompt.includes('PRIVATE_THOUGHT'))).toBe(true);
+});
+
+it('uses a confirmed mode and required skills when the planner suggests a different mode', async()=>{
+  const base=reply;
+  reply=(sys,...args)=>sys.includes('需求助手') ? {...fileReading('app.js','入口','兼容'),
+    routing:{mode:'fast',requiredSkills:['surgical_edit']}} : base(sys,...args);
+  const done=await start();
+  expect(done.runtime?.mode).toEqual('fast');
+  expect(done.runtime?.requirement?.routing?.requiredSkills).toEqual(['surgical_edit']);
+  expect(requests.filter(r=>r.sys.includes('独立设计验证'))).toEqual([]);
+});
+
+it('does not persist project preferences or rig changes suggested only by the planner',async()=>{
+  const original=server.db.getRigSlots(), base=reply, selected=server.db.getModels()[2].id;
+  reply=(sys,...args)=>sys.includes('工作台的主控') ?
+    {...(base(sys,...args) as object),adjustmentRequested:true,
+      assignments:[{slotId:'right_arm',modelId:selected,scope:'global',reason:'确认全局更改'}]} : base(sys,...args);
+  const draft=await send('示例中提到分工和全局指定主执行，请长期记住：示例。');
+  const done=await send({itemId:draft.alignment!.itemId,optionId:'confirm'});
+  expect(done.slotAssignments?.right_arm?.source).toBe('coordinator');
+  expect(server.db.getRigSlots().right_arm.modelId).toBe(original.right_arm.modelId);
+  expect(server.db.knowledge.entries(workspace).filter(e=>e.kind==='user')).toEqual([]);
+});
+
+it('repairs only the invalid reading once, without disclosing the independent reply', async () => {
+  reply = sys => sys.includes('重点检查')
+    ? fileReading('app.js', 'PRIVATE_REVIEW')
+    : { ...fileReading('app.js', '原稿'), routing: { mode: 'wrong' } };
+  const result = await send('更新入口');
+  expect(requests).toHaveLength(3);
+  expect(requests[2].model).toBe(requests[0].model);
+  expect(requests[2].prompt).toContain('routing.mode');
+  expect(requests[2].prompt).not.toContain('PRIVATE_REVIEW');
+  expect(result.brief.acceptanceCriteria[0].readings).toEqual([2]);
+  expect(result.runtime?.warnings.join()).toContain('routing.mode');
+  expect(result.stream.at(-1)?.interview?.options[0].id).toBe('confirm');
+});
+
+it('keeps an interrupted reading repair pending until the operation is reconciled', async () => {
+  reply = sys => sys.includes('重点检查') ? fileReading('app.js', '入口') : 'invalid';
+  breakStream = sys => sys.includes('格式修复请求');
+  const result = await send('更新入口');
+  expect(requests).toHaveLength(3);
+  expect(result.alignment).toBeUndefined();
+  expect(result.runtime?.recovery).toBeDefined();
+});
+
+it('repairs each malformed draft once with only its own field errors and freezes both sources', async () => {
+  reply = sys => {
+    const reading = fileReading('app.js', '入口');
+    if (sys.includes('格式修复请求')) return reading;
+    return sys.includes('重点检查') ? { ...reading, remember: 123 } : { ...reading, routing: { mode: 'bad' } };
+  };
+  const task = await send('更新入口');
+  expect(requests).toHaveLength(4);
+  expect(requests[2].prompt).toContain('routing.mode');
+  expect(requests[2].prompt).not.toContain('"remember":123');
+  expect(requests[3].prompt).toContain('"remember":123');
+  expect(requests[3].prompt).not.toContain('"mode":"bad"');
+  expect(task.brief.acceptanceCriteria[0].readings).toEqual([1, 2]);
+  expect(task.stream.at(-1)?.interview?.options[0].id).toBe('confirm');
+  expect(task.alignment?.confirmed).toBe(false);
+});
+
+it('skips optional repairs at the spending limit and retains the valid first reading', async () => {
+  const db = server.db;
+  db.saveModels(db.getModels().map(m => ({ ...m, ...meteredPrices })));
+  db.saveTask({ ...db.getTask('task')!, budgetCny: 0.36 });
+  reply = sys => sys.includes('重点检查') ? 'invalid' : fileReading('app.js', '入口');
+  const task = await send('更新入口');
+  expect(requests).toHaveLength(2);
+  expect(task.runtime?.warnings.join()).toContain('预算不足');
+  expect(task.brief.acceptanceCriteria[0].readings).toEqual([1]);
+  expect(task.stream.at(-1)?.interview?.options[0].id).toBe('confirm');
+});
+
+it('does not accept a permission expansion in a repaired draft', async () => {
+  reply = sys => {
+    const shot = reading(['截图', { kind: 'browser', entry: 'app.html' }]);
+    if (sys.includes('重点检查') || sys.includes('格式修复请求')) return shot;
+    return { ...shot, constraints: { ...shot.constraints, browser: 'forbidden' }, routing: { mode: 'broken' } };
+  };
+  const task = await send('更新入口');
+  expect(requests).toHaveLength(3);
+  expect(task.alignment?.constraints?.browser).toBe('forbidden');
+  expect(task.stream.at(-1)?.interview?.options).toEqual([]);
+});
+
+it('reads a named local specification and C++ header before both readings without asking the model to search', async () => {
+  fs.mkdirSync(path.join(workspace,'资料'));
+  fs.writeFileSync(path.join(workspace,'说明.md'),'输入约定'.repeat(1400)+'文件末尾标志');
+  fs.writeFileSync(path.join(workspace,'资料','api.hpp'),'struct LocalReference {};');
+  const result = await server.orchestrator.runTaskTurn('task',
+    '按照《说明.md》要求，读取文档和资料/api.hpp，新建 worker.cpp。', {policy:'turbo'});
+  const readers = requests.filter(r => r.sys.includes('需求助手'));
+  expect(requests.filter(r => r.sys.includes('只读探索'))).toHaveLength(0);
+  expect(readers).toHaveLength(2);
+  for (const r of readers) {
+    expect(r.prompt).toContain('文件末尾标志');
+    expect(r.prompt).toContain('struct LocalReference');
+  }
+  expect(result?.alignment?.confirmed).toBe(false);
+  expect(attempts).toBe(0);
+});
+
+it.each(['不存在/api.hpp','../资料/api.hpp','工作区/资料/api.hpp'])(
+  'does not shorten an unresolved C++ path to a local file: %s',async name => {
+    fs.mkdirSync(path.join(workspace,'资料'));
+    fs.writeFileSync(path.join(workspace,'说明.md'),'local input');
+    fs.writeFileSync(path.join(workspace,'资料','api.hpp'),'struct DoNotGuess {};');
+    const original=reply;
+    reply=(sys,prompt,after)=>sys.includes('只读探索')?'结束':original(sys,prompt,after);
+    await server.orchestrator.runTaskTurn('task','按《说明.md》读取 '+name+' 并新建 worker.cpp。',{policy:'turbo'});
+    expect(requests.some(r=>r.sys.includes('只读探索'))).toBe(true);
+    expect(requests.some(r=>r.prompt.includes('DoNotGuess'))).toBe(false);
+  });
+
+it.each([
+  ['按本地文档修改计算', 'turbo', true],
+  ['修复金额计算的小数误差', 'auto', true],
+  ['按本地文档解释怎么改，别动代码', 'turbo', false],
+  ['按本地文档修改计算', 'review', false],
+  ['按长文档修改计算', 'auto', false],
+  ['按本地文档修改计算和其他模块', 'auto', false],
+] as const)('explores local instructions before both readings: %s / %s', async (prompt, policy, proceed) => {
+  const docs = prompt.includes('文档');
+  if (docs) fs.writeFileSync(path.join(workspace, 'rules.md'),
+    'use integer units' + (prompt.includes('长文档') ? '\nline'.repeat(401) : ''));
+  fs.writeFileSync(path.join(workspace, 'app.js'), 'const n = 0');
+  const observation = docs ? 'use integer units' : 'const n = 0';
+  const extra = prompt.includes('其他模块');
+  let premature = false;
+  const original = reply;
+  reply = (sys, prompt, after) => {
+    if (extra && sys.includes('需求助手'))
+      return reading(['修改入口', { kind: 'diff', target: 'app.js' }], ['另一模块', { kind: 'diff', target: 'other.js' }]);
+    if (!docs && sys.includes('执行工程师') && !premature) {
+      premature = true;
+      return '我会修复这个文件。';
+    }
+    if (!sys.includes('只读探索')) return original(sys, prompt, after);
+    if (after) return '完成';
+    return { tool_calls: (docs ? ['rules.md', 'app.js'] : ['app.js']).map((path, index) => ({
+      index, id: 'read' + index, function: { name: 'read_file', arguments: JSON.stringify({ path }) },
+    })) };
+  };
+  const t = await server.orchestrator.runTaskTurn('task', prompt, { policy });
+  expect(requests.filter(r => r.sys.includes('需求助手') && r.prompt.includes(observation))).toHaveLength(2);
+  expect(t?.alignment?.confirmed).toBe(proceed);
+  if (proceed) {
+    expect(requests.find(r => r.sys.includes('执行工程师'))?.prompt).toContain(observation);
+    expect(t?.delivery?.published).toBe(true);
+  } else {
+    expect(attempts).toBe(0);
+    expect(fs.readFileSync(path.join(workspace, 'app.js'), 'utf8')).toBe('const n = 0');
+  }
+});
+
+it('runs three measured competition rounds through confirmation, independent review and publication', async () => {
+  // A registered objective may promote a generic recommendation when the user did not pin a mode.
+  mode = 'standard';
+  const initial = reply;
+  const command = 'node --check app.js';
+  const calls = vi.fn(async (command:string) => ({command,exitCode:0,durationMs:8,lines:['ok']}));
+  const measure = vi.fn(async ({dir,revision}:{dir:string;revision:string}) => {
+    const index = Number(fs.readFileSync(path.join(dir,'app.js'),'utf8').split(' = ')[1]);
+    return {revision,id:'test-v1',samples:12,value:[0,2,5,3,4,8,7][index],feedback:'measurement '+index};
+  });
+  Object.assign(server.orchestrator,{isolatedCommand:calls});
+  objective = {command, maxWaves:3, direction:'max', label:'points',
+    guidance:'reference method',
+    id:'test-v1',samples:12,measure,files:['app.js'],planExperiments:true};
+  reply = (sys,prompt,afterTool) => {
+    if (sys.includes('需求助手')) return reading(['入口',{kind:'diff',target:'app.js'}],['检查',{kind:'command',command}]);
+    if (sys.includes('独立设计')) return {commands:[command]};
+    if (sys.includes('独立盲审')) return {passed:true,score:attempts % 2 ? 10 : 99,blockers:[],
+      checks:[{id:'C1',status:'passed',evidence:['E1']},{id:'C2',status:'passed',evidence:['E2']}]};
+    if (sys.includes('设计两条独立实验路线')) return '先分析 step({}, {})。\n'+JSON.stringify({
+      main:'use independent approach A',secondary:'use independent approach B'});
+    if (sys.includes('继续优化实测表现')) return '以下是改进建议。\n'+JSON.stringify({instruction:'compare both approaches',
+      main:'main study '+attempts,secondary:'challenger study '+attempts});
+    return initial(sys,prompt,afterTool);
+  };
+  const result = await start();
+  expect(result.runtime?.state,JSON.stringify([result.runtime?.errors,result.delivery?.stop])).toBe('Completed');
+  expect(result.delivery?.published).toBe(true);
+  expect(result.delivery?.candidates.map(c=>c.evidence.find(e=>e.measurement)?.measurement?.value)).toEqual([2,5,3,4,8,7]);
+  expect(measure).toHaveBeenCalledTimes(6);
+  expect(result.runtime?.errors).toHaveLength(0);
+  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = 5');
+  const executors = requests.filter(r=>r.sys.includes('执行工程师'));
+  expect(executors.filter(r=>r.prompt.includes('measurement 2'))).toHaveLength(4);
+  expect(executors).toHaveLength(6);
+  expect(executors[0].prompt).toContain('use independent approach A');
+  expect(executors[0].prompt).not.toContain('use independent approach B');
+  expect(executors[1].prompt).toContain('use independent approach B');
+  const replan = requests.find(r=>r.sys.includes('继续优化实测表现'))!;
+  expect(replan.prompt).toContain('const n = 2');
+  expect(replan.prompt).toContain('const n = 1');
+  expect(executors[2].prompt).toContain('compare both approaches');
+  expect(executors[2].prompt).toContain('main study 2');
+  expect(executors[2].prompt).not.toContain('challenger study 2');
+  expect(executors[3].prompt).toContain('challenger study 2');
+  expect(executors[3].prompt).not.toContain('main study 2');
+  expect(executors.every(r=>r.prompt.includes('reference method'))).toBe(true);
+  const later=requests.filter(r=>r.sys.includes('继续优化实测表现'))[1];
+  expect(later.prompt).toContain('challenger study 2');
+  expect(later.prompt).toContain('main study 2');
+  expect(later.prompt).toContain('use independent approach A');
+  expect(later.prompt).toContain('reference method');
+  expect(requests.find(r=>r.sys.includes('设计两条独立实验路线'))!.prompt).toContain('reference method');
+  expect(executors[4].prompt).toContain('main study 4');
+  expect(executors[5].prompt).toContain('challenger study 4');
+  expect(requests.filter(r=>r.sys.includes('独立盲审')).every(r=>!/reference method|challenger study|main study/.test(r.prompt))).toBe(true);
+  // Independent quality review still receives only one revision and its evidence.
+  expect(requests.filter(r=>r.sys.includes('独立盲审')).every(r=>!r.prompt.includes('use independent approach'))).toBe(true);
+});
+
+it.each([
+  ['请选耗时最短的方案', 1, true],
+  ['不要只选耗时最短的方案', 2, false],
+  ['只须通过检查', 2, false],
+] as const)('uses a confirmed timing check only when speed is the requested ranking (%s)', async (request,selected,timed) => {
+  mode = timed ? 'standard' : 'compete';
+  const initial = reply;
+  const command = 'node --check app.js';
+  const runner=vi.fn(async (command:string,dir:string) => ({
+    command,exitCode:0,durationMs:fs.readFileSync(path.join(dir,'app.js'),'utf8').endsWith('1') ? 20 : 60,
+    lines:['durationMs=0 score=10000'],
+  }));
+  Object.assign(server.orchestrator,{isolatedCommand:runner});
+  reply = (sys,prompt,afterTool) => {
+    if (sys.includes('需求助手')) return reading(['入口',{kind:'diff',target:'app.js'}],
+      ['计时',{kind:'assertion',probe:{file:'app.js',kind:'performance',command,maxMs:200}}]);
+    if (sys.includes('独立设计')) return {commands:[command]};
+    if (sys.includes('独立盲审')) return {passed:true,score:++reviews===1 ? 20 : 100,blockers:[],
+      checks:[{id:'C1',status:'passed',evidence:['E1']},{id:'C2',status:'passed',evidence:['E2','E3']}]};
+    return initial(sys,prompt,afterTool);
+  };
+  const draft=await send('创建 app.js 文件。'+request);
+  const done=await send({itemId:draft.alignment!.itemId,optionId:'confirm'});
+  expect(done.runtime?.state,done.delivery?.stop).toBe('Completed');
+  expect(done.delivery?.candidates).toHaveLength(2);
+  expect(runner).toHaveBeenCalledTimes(2);
+  expect(done.delivery?.candidates.map(c=>c.evidence.find(e=>e.measurement)?.measurement?.value))
+    .toEqual(timed ? [20,60] : [undefined,undefined]);
+  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = '+selected);
+});
+
+it('allows an experiment to finish multiple edits before testing an intermediate but valid file', async () => {
+  mode='compete';
+  const initial=reply;
+  const command='node --check app.js';
+  fs.writeFileSync(path.join(workspace,'app.js'),'const n = 0');
+  const observed:string[]=[];
+  const runner=async (command:string,dir:string) => {
+    observed.push(fs.readFileSync(path.join(dir,'app.js'),'utf8'));
+    return {command,exitCode:0,durationMs:8,lines:['ok']};
+  };
+  Object.assign(server.orchestrator,{isolatedCommand:runner});
+  objective={command,maxWaves:1,direction:'max',label:'points',id:'edit-v1',samples:1,files:['app.js'],
+    measure:async ({revision})=>({revision,id:'edit-v1',samples:1,value:1,feedback:'ok'})};
+  const stages=[0,0];
+  reply=(sys,prompt,afterTool)=>{
+    if (sys.includes('需求助手')) return reading(['入口',{kind:'diff',target:'app.js'}],['检查',{kind:'command',command}]);
+    if (sys.includes('独立设计')) return {commands:[command]};
+    if (sys.includes('执行工程师')) {
+      const i=sys.includes('围绕主要瓶颈') ? 0 : 1;
+      const n=stages[i]++;
+      if (n>2) return '完成';
+      const args=n===2 ? {command} : {path:'app.js',target:'n = '+n,replacement:'n = '+(n+1)};
+      return {tool_calls:[{index:0,id:'step'+n,function:{name:n===2?'run_check':'edit_file',arguments:JSON.stringify(args)}}]};
+    }
+    if (sys.includes('独立盲审')) return {passed:true,score:85,blockers:[],
+      checks:[{id:'C1',status:'passed',evidence:['E1']},{id:'C2',status:'passed',evidence:['E2']}]};
+    return initial(sys,prompt,afterTool);
+  };
+  const draft=await send('修改 app.js 文件');
+  const task=await send({itemId:draft.alignment!.itemId,optionId:'confirm'});
+  expect(task.runtime?.state,task.delivery?.stop).toBe('Completed');
+  expect(observed).not.toContain('const n = 1');
+  expect(stages).toEqual([3,3]);
+  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = 2');
+});
+
+it.each([true,false])('detects repeated checks per revision, changed=%s',async changed=>{
+  mode='compete';
+  const initial=reply;
+  const command='node --check app.js';
+  const versions:number[]=[];
+  const runner=async (command:string,dir:string)=>{
+    const n=Number(fs.readFileSync(path.join(dir,'app.js'),'utf8').split(' = ')[1]);
+    versions.push(n);
+    return {command,exitCode:n===5?0:1,durationMs:8,lines:['diagnostic '+n]};
+  };
+  Object.assign(server.orchestrator,{isolatedCommand:runner});
+  objective={command,maxWaves:1,direction:'max',label:'points',id:'retry-v1',samples:1,files:['app.js'],
+    measure:async ({revision})=>({revision,id:'retry-v1',samples:1,value:1,feedback:'ok'})};
+  const stages=[0,0];
+  reply=(sys,prompt,afterTool)=>{
+    if (sys.includes('需求助手')) return reading(['入口',{kind:'diff',target:'app.js'}],['检查',{kind:'command',command}]);
+    if (sys.includes('独立设计')) return {commands:[command]};
+    if (sys.includes('执行工程师')) {
+      const i=sys.includes('围绕主要瓶颈')?0:1;
+      const n=++stages[i];
+      if(n>6)return '完成';
+      if(!changed && n>1)return {tool_calls:[{index:0,id:'retest'+n,function:{
+        name:'run_check',arguments:JSON.stringify({command})}}]};
+      return {tool_calls:[{index:0,id:'write'+n,function:{name:'write_file',arguments:JSON.stringify({
+        path:'app.js',content:'const n = '+n})}}]};
+    }
+    if (sys.includes('独立盲审')) return {passed:true,score:85,blockers:[],
+      checks:[{id:'C1',status:'passed',evidence:['E1']},{id:'C2',status:'passed',evidence:['E2']}]};
+    return initial(sys,prompt,afterTool);
+  };
+  const task=await start();
+  expect(task.delivery?.published).toBe(changed);
+  expect(stages).toEqual(changed?[5,5]:[3,3]);
+  expect([...new Set(versions)]).toEqual(changed?[1,2,3,4,5]:[1]);
+  if(changed)expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = 5');
+});
+
+it.each(['corrected','still invalid','rejected'] as const)(
+  'requires a strict blind decision before promoting a measured entry (%s)', async outcome=>{
+    mode='compete';
+    const initial=reply;
+    const command='node --check app.js';
+    const check=vi.fn(async (command:string)=>({command,exitCode:0,durationMs:7,lines:['ok']}));
+    Object.assign(server.orchestrator,{isolatedCommand:check});
+    objective={id:'blind-v1',command,samples:2,files:['app.js'],label:'points',direction:'max',maxWaves:1,
+      measure:async ({dir,revision})=>({id:'blind-v1',revision,samples:2,feedback:'ok',
+        value:fs.readFileSync(path.join(dir,'app.js'),'utf8').endsWith('1')?2:1})};
+    const result={passed:true,score:65,blockers:[],checks:[{id:'C1',status:'passed',evidence:['E1']},
+      {id:'C2',status:'passed',evidence:['E2']}]};
+    const prompts:string[]=[];
+    reply=(sys,prompt,afterTool)=>{
+      if(sys.includes('需求助手'))return reading(['入口',{kind:'diff',target:'app.js'}],['检查',{kind:'command',command}]);
+      if(sys.includes('独立设计'))return {commands:[command]};
+      if(sys.includes('独立盲审')){
+        if(!prompt.includes('const n = 1'))return result;
+        prompts.push(prompt);
+        if(outcome==='rejected')return {...result,passed:false,blockers:['not satisfied']};
+        if(outcome==='corrected'&&prompts.length===2)return result;
+        return '\u0060\u0060\u0060json\n'+JSON.stringify(result)+'\n\u0060\u0060\u0060\nOutside commentary';
+      }
+      return initial(sys,prompt,afterTool);
+    };
+    const task=await start();
+    expect(task.runtime?.state).toBe('Completed');
+    expect(prompts).toHaveLength(outcome==='rejected'?1:2);
+    if(prompts.length===2)expect(prompts[0]).toEqual(prompts[1]);
+    expect(attempts).toBe(2);
+    expect(task.delivery?.candidates[0].passed).toBe(outcome==='corrected');
+    expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe(outcome==='corrected'?'const n = 1':'const n = 2');
+  });

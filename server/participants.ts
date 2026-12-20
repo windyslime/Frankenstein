@@ -9,9 +9,10 @@ import {
 } from './scoring';
 
 import { attributable, measurableOutcome } from './learning';
+import { blockingFailures } from './proof';
 import { type RoleTurnTelemetry } from './routing';
 import type { AgentRuntime } from './agentRuntime';
-export function participantScorer(runtime: AgentRuntime, task: TaskRecord, confirmedRequest: string,
+export function participantScorer(runtime: AgentRuntime, task: TaskRecord,
   roleTelemetry: RoleTurnTelemetry[], planningError: boolean) {
   const nextTurn = task.turnCount;
   const scoreParticipants = (passedOverall: boolean, completedWave: number,
@@ -20,7 +21,7 @@ export function participantScorer(runtime: AgentRuntime, task: TaskRecord, confi
     if (task.workspacePath && !runtime.db.knowledge.enabled(task.workspacePath)) return;
     const reports = task.delivery?.candidates ?? [];
     const selected = reports.find(c=>c.id===task.delivery?.selected);
-    if (task.runtime?.requirement && (!selected || !measurableOutcome(selected))) return;
+    if (task.runtime?.requirement && (!selected || !measurableOutcome(selected, task.runtime.requirement))) return;
     const currentScores = runtime.db.getRawModelSkillScores(task?.runtime ? task.workspacePath : undefined);
     const nowIso = new Date().toISOString();
     // Deduplicate per (model.id, slotId) within a multi-wave turn so one turn records one fair observation
@@ -40,22 +41,15 @@ export function participantScorer(runtime: AgentRuntime, task: TaskRecord, confi
     const dedupedTelemetry = [...dedupedTelemetryMap.values()];
     for (const entry of dedupedTelemetry) {
       const skills = inferExecutedActionSkills({
-        mode: task.mode,
-        slotId: entry.slotId,
-        roleKind: entry.roleKind,
-        promptText: `${task.brief.goal}\n${confirmedRequest}`,
-        toolCalls: entry.toolCalls,
-        touchedFiles: entry.touchedFiles,
-        isRework: entry.isRework,
-        hasDeliverable: Boolean(task.deliverableMarkdown),
-        explicitSkills: entry.explicitSkills,
+        roleKind: entry.roleKind, toolCalls: entry.toolCalls, isRework: entry.isRework,
       });
+      if (!skills.length) continue;
       const candidateReports = task.delivery?.candidates ?? [];
       const own = entry.roleKind === 'executor' ? candidateReports.filter(c =>
         (c.authorIds?.length
           ? c.authorIds.length === 1 && c.authorIds[0] === entry.model.id
           : c.authors?.length === 1 && c.authors[0] === entry.model.modelId) &&
-        (task.runtime?.requirement ? measurableOutcome(c) : c.evidence.length && !c.deferred) && c.kind !== 'fusion' && c.kind !== 'integrated').at(-1) : undefined;
+        (task.runtime?.requirement ? measurableOutcome(c, task.runtime.requirement) : c.evidence.length && !c.deferred) && c.kind !== 'fusion' && c.kind !== 'integrated').at(-1) : undefined;
       // The v2 delivery records attribute each executor score to its own
       // candidate. Legacy replay runs have no candidate ledger, so there the
       // turn-level outcome remains the only evidence of execution quality.
@@ -74,7 +68,7 @@ export function participantScorer(runtime: AgentRuntime, task: TaskRecord, confi
         reviewerPassed: entry.reviewerPassed,
         reviewerFormatValid: entry.reviewerFormatValid,
         caughtBlockersLaterFixed: Boolean(entry.caughtBlockers && passedOverall && completedWave > 1),
-        legsFailed: own ? own.evidence.some(e=>!e.ok) : evalResult.verificationFailed,
+        legsFailed: own ? blockingFailures(own.evidence, own.checks, own.visualReview).length > 0 : evalResult.verificationFailed,
         eyesFailed: Boolean((evalResult as { eyesFailed?: boolean }).eyesFailed),
         visualRubricScore: (evalResult as { eyesScore?: number }).eyesScore,
         verifierRanCheck: entry.verifierRanCheck,

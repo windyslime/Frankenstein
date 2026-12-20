@@ -1,3 +1,4 @@
+import { RunFailure } from './failures';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -148,7 +149,7 @@ export class RunStore {
 
   private write(task: TaskRecord, entries: EventEntry[]) {
     const board = task.runtime;
-    if (!board) throw new Error('缺少运行标识');
+    if (!board) throw new RunFailure('conflict', '缺少运行标识');
     const beforeBoard = structuredClone(board);
     const beforeTask = structuredClone(task);
     let events: RunEvent[];
@@ -193,7 +194,7 @@ export class RunStore {
     if (existing) {
       const prior = JSON.parse(String(existing.payload)) as RunEvent;
       if (prior.type !== type || prior.detail !== detail.slice(0, 1200) || (options.next && options.next !== prior.state) || prior.candidateId !== options.candidateId)
-        throw new Error('不同事件不能复用幂等标识');
+        throw new RunFailure('conflict', '不同事件不能复用幂等标识');
       // Replaying a keyed transition after recovery re-establishes the phase
       // it recorded. The original event stays the audit record; no duplicate
       // is appended and its commit has already been applied.
@@ -207,7 +208,7 @@ export class RunStore {
     const latest = this.sql.prepare('SELECT seq,run_id FROM run_events WHERE task_id=? ORDER BY seq DESC LIMIT 1')
       .get(task.id) as { seq: number; run_id: string } | undefined;
     if ((latest?.seq ?? 0) !== board.seq || (type !== 'TaskCreated' && latest?.run_id !== board.runId))
-      throw new Error('运行记录已变更，拒绝过期事件');
+      throw new RunFailure('conflict', '运行记录已变更，拒绝过期事件');
     if (options.next) advance(task, options.next);
     this.claimOwnership(task, type);
     const at = new Date().toISOString();
@@ -216,7 +217,7 @@ export class RunStore {
       at, detail: detail.slice(0, 1200), candidateId: options.candidateId };
     board.updatedAt = at;
     if (type === 'RequirementConfirmed') {
-      if (!board.requirement) throw new Error('不能确认空需求');
+      if (!board.requirement) throw new RunFailure('conflict', '不能确认空需求');
       this.sql.prepare('INSERT INTO requirements VALUES (?,?,?)').run(task.id, board.requirementVersion,
         JSON.stringify(board.requirement));
     }
@@ -231,7 +232,7 @@ export class RunStore {
   // copy of the transition events that created the recorded phase.
   restorePhase(task: TaskRecord, target: RunState) {
     const board = task.runtime;
-    if (!board) throw new Error('缺少运行标识');
+    if (!board) throw new RunFailure('conflict', '缺少运行标识');
     if (board.state === target) return;
     const queue: RunState[][] = [[board.state]];
     const seen = new Set<RunState>([board.state]);
@@ -246,7 +247,7 @@ export class RunStore {
         queue.push([...current, step]);
       }
     }
-    if (!path) throw new Error('无法恢复已记录的运行阶段 ' + board.state + ' → ' + target);
+    if (!path) throw new RunFailure('conflict', '无法恢复已记录的运行阶段 ' + board.state + ' → ' + target);
     const beforeBoard = { ...board };
     const flags = { running: task.running, state: task.state, paused: task.paused };
     try {
@@ -332,7 +333,7 @@ export class RunStore {
   assertSettled(runId: string, includePending = false) {
     const row = this.sql.prepare("SELECT op_key FROM run_operations WHERE run_id=? AND (state='unknown' OR (? AND state='pending')) LIMIT 1")
       .get(runId, Number(includePending));
-    if (row) throw new Error('操作中断待核对 ' + row.op_key);
+    if (row) throw new RunFailure('conflict', '操作中断待核对 ' + row.op_key);
   }
 
   unknown(runId: string) {
@@ -345,9 +346,9 @@ export class RunStore {
       const hash = digest(input);
       const existing = this.sql.prepare('SELECT * FROM run_operations WHERE run_id=? AND op_key=?').get(runId, key) as unknown as Operation | undefined;
       if (existing) {
-        if (existing.input_hash !== hash) throw new Error('操作参数与检查点不一致');
+        if (existing.input_hash !== hash) throw new RunFailure('conflict', '操作参数与检查点不一致');
         if (existing.state === 'done') return { replay: true, result: JSON.parse(existing.result_json!) as T };
-        if (existing.state !== 'failed') throw new Error('操作结果未知，必须先核对 ' + key);
+        if (existing.state !== 'failed') throw new RunFailure('conflict', '操作结果未知，必须先核对 ' + key);
       }
       this.sql.prepare("INSERT OR REPLACE INTO run_operations VALUES (?,?,?,'pending',NULL,?)")
         .run(runId, key, hash, new Date().toISOString());
@@ -359,7 +360,7 @@ export class RunStore {
     this.transaction(() => {
       const changed = this.sql.prepare("UPDATE run_operations SET state=?, result_json=?, updated_at=? WHERE run_id=? AND op_key=? AND state IN ('pending','unknown')")
         .run(state, JSON.stringify(result), new Date().toISOString(), runId, key);
-      if (changed.changes !== 1) throw new Error('操作已结束或不存在');
+      if (changed.changes !== 1) throw new RunFailure('conflict', '操作已结束或不存在');
       commit?.();
       if (task) this.save(task);
     });
@@ -367,13 +368,13 @@ export class RunStore {
 
   reconcilePublication(task: TaskRecord, id: string, revision: string, confirm:()=>void) {
     const board = task.runtime!;
-    if (!board.recovery) throw new Error('中断任务已变更');
+    if (!board.recovery) throw new RunFailure('conflict', '中断任务已变更');
     this.record(task, 'OperationReconciled', '已核对并补全本地发布，工作区与完整候选一致', {
       candidateId: id, commit: () => {
         const result = this.sql.prepare("UPDATE run_operations SET state='done', result_json=?, updated_at=? WHERE run_id=? AND op_key=? AND input_hash=? AND state IN ('unknown','pending')")
           .run(JSON.stringify(revision), new Date().toISOString(), board.runId, 'publish/' + id,
             digest([revision,board.requirement?.digest]));
-        if (result.changes !== 1) throw new Error('发布状态已变更');
+        if (result.changes !== 1) throw new RunFailure('conflict', '发布状态已变更');
         confirm();
         board.publishedRevision = revision;
         board.bestCandidateId = id;
@@ -384,12 +385,12 @@ export class RunStore {
 
   reconcile(task:TaskRecord, key:string, note:string) {
     const board=task.runtime!;
-    if (!board.recovery || !note.trim()) throw new Error('中断任务已变更');
+    if (!board.recovery || !note.trim()) throw new RunFailure('conflict', '中断任务已变更');
     this.record(task,'OperationReconciled',key+' · 用户核实未生效 · '+note,{
       commit:()=>{
         const result=this.sql.prepare("UPDATE run_operations SET state='failed', updated_at=? WHERE run_id=? AND op_key=? AND state IN ('unknown','pending')")
           .run(new Date().toISOString(),board.runId,key);
-        if (result.changes!==1) throw new Error('操作状态已变化');
+        if (result.changes!==1) throw new RunFailure('conflict', '操作状态已变化');
         board.recovery={...board.recovery!,unresolved:this.unknown(board.runId)};
       },
     });

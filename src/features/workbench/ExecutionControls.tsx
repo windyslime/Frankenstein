@@ -6,6 +6,7 @@ import { formatCny } from '../../services/pricing';
 import { useAppStore } from '../../store/useAppStore';
 import type { TaskRecord } from '../../types/domain';
 import type { ExecutionPreferences } from '../../types/runtime';
+import { hasVerificationTargets } from '../../types/verification';
 
 export const modeNames = { auto: '自动', fast: '快速', standard: '标准', cooperate: '协作', compete: '竞争' };
 export const strategyNames = { sequential: '顺序竞争', parallel: '并行竞争', elimination: '淘汰赛' };
@@ -63,6 +64,7 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
     menu.current?.querySelector('summary')?.focus();
     if (menu.current) menu.current.open = false;
   };
+  const providers = useAppStore(s => s.providers).filter(p => p.protocol !== 'local-cli');
   const currentMode = modeNames[task.preferences?.mode ?? 'auto'];
   return (
     <details className="composer-permissions run-options" ref={menu}
@@ -85,11 +87,21 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
       }}>
         <fieldset disabled={busy || !!task.runtime?.recovery}>
           <legend>本会话的执行选项</legend>
+          <label>仅向此服务商发送模型请求
+            <select name="providerId" value={options.providerId ?? ''} onChange={e => update({ ...options, providerId:e.target.value || undefined })}>
+              <option value="">不限定</option>
+              {options.providerId && !providers.some(p => p.id === options.providerId) &&
+                <option value={options.providerId}>原连接不可用</option>}
+              {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.id}</option>)}
+            </select>
+          </label>
+          <p>含首次需求分析。请在发送前选择同一服务商的主控。</p>
           <label>执行模式
-            <select value={mode} onChange={e => update({ ...options, mode: e.target.value as ExecutionPreferences['mode'] })}>
+            <select name="mode" value={mode} onChange={e => update({ ...options, mode: e.target.value as ExecutionPreferences['mode'] })}>
               {Object.entries(modeNames).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             </select>
           </label>
+          {(mode==='auto'||mode==='fast') && <p>范围明确、能在本地验证的小改动由单个 Agent 完成。跨模块任务可分工执行，合并后统一验证。</p>}
           {competing && <>
             <label>竞争策略
               <select value={options.strategy ?? 'sequential'}
@@ -106,7 +118,7 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
               value={budget} onChange={e => setBudget(e.target.value)} />
           </label>
           <label>会话 Token 上限
-            <input type="number" min={1} max={100000000} step={1} placeholder="默认" value={options.tokenLimit ?? ''}
+            <input type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1} placeholder="留空不限总量" value={options.tokenLimit ?? ''}
               onChange={e => update({ ...options, tokenLimit: e.target.value ? Number(e.target.value) : undefined })} />
           </label>
           <label>超时（秒）
@@ -135,6 +147,7 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
   const recovery = task.runtime?.recovery;
   if (!recovery) return null;
   const operation = recovery.unresolved.find(id => !id.startsWith('publish/'));
+  const legacy = task.runtime?.requirement && !hasVerificationTargets(task.runtime.requirement);
   const publication = !operation && recovery.unresolved.some(id=>id.startsWith('publish/'));
   const amount = Number(extra);
   const additionalTokens = Number(tokens);
@@ -163,7 +176,8 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
             <input type="text" value={note} maxLength={800} onChange={e => setNote(e.target.value)} placeholder="记录核对结果，请勿填写密钥" />
           </label>
           <button className="chrome-button" type="button" disabled={!note.trim()} onClick={() => ask('reconcile')}>登记未生效</button>
-        </> : <form className="flex flex-wrap items-center gap-2" onSubmit={e => {
+        </> : legacy ? <p role="status">旧任务缺少验证目标或执行限制。请先核对已写入的文件，停止本次运行，再补充需求并重新确认。历史记录会保留。</p>
+          : <form className="flex flex-wrap items-center gap-2" onSubmit={e => {
           e.preventDefault();
           if (needsApproval) ask('extend');
           else resume();
@@ -175,7 +189,7 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
               onChange={e => setExtra(e.target.value)} />
           </label>
           {task.preferences?.tokenLimit && <label>追加 Token
-            <input type="number" min={task.runtime?.tokenShortfall ?? 0} max={100000000 - task.preferences.tokenLimit}
+            <input type="number" min={task.runtime?.tokenShortfall ?? 0} max={Number.MAX_SAFE_INTEGER - task.preferences.tokenLimit}
               step={1} value={tokens} required={!!task.runtime?.tokenShortfall} placeholder={String(task.runtime?.tokenShortfall ?? 0)}
               onChange={e => setTokens(e.target.value)} />
           </label>}

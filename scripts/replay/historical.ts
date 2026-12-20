@@ -15,7 +15,7 @@ import type {
     TaskRecord
 } from '../../src/types/domain';
 import {
-    buildModelSkillSummaries, type ExecutedToolTelemetry, inferTaskRequiredSkills,
+    buildModelSkillSummaries, type ExecutedToolTelemetry,
     normalizeActionSkills,
     parseCoordinatorMetaReview,
     rankModelsForSlotOrSkills,
@@ -32,7 +32,6 @@ import { TaskRun } from '../../server/taskRun';
 import { inspectWorkspaceWebpage } from '../../server/headlessInspect';
 import {
     executeWorkspaceCommand,
-    extractExplicitUserCommand,
     resolveWorkspaceContainerBinding
 } from '../../server/policy';
 import {
@@ -56,7 +55,8 @@ import {
     inspectWorkspace
 } from '../../server/workspace';
 
-import { nowTimeStr, ASSIGNMENT_TOPIC, PLACEHOLDER_GOALS, FIM_ONLY_PATTERN, MAX_DYNAMIC_ROLES_PER_TURN, type CoordinatorPlan, type ReviewVerdict, type QueuedDynamicRoleExecution, type RoleTurnTelemetry, extractProviderConstraint, filterModelsByProviderConstraint, extractExcludedExecutorPattern, filterExecutorPool, rankModelsForPrompt, pickBestModelForCapability, parseCoordinatorPlan, resolveDecision, getFoundationalSpec, isSlotPinned, slotRoleKey, customRoleSlug } from '../../server/routing';
+import { extractExplicitUserCommand, explicitlyAssigned, resolveModelFromPool, ASSIGNMENT_TOPIC, FIM_ONLY_PATTERN, MAX_DYNAMIC_ROLES_PER_TURN, extractProviderConstraint, filterModelsByProviderConstraint, extractExcludedExecutorPattern, filterExecutorPool, getFoundationalSpec, inferTaskRequiredSkills } from './legacyRouting';
+import { nowTimeStr, PLACEHOLDER_GOALS, type CoordinatorPlan, type ReviewVerdict, type QueuedDynamicRoleExecution, type RoleTurnTelemetry, rankModelsForPrompt, pickBestModelForCapability, parseCoordinatorPlan, resolveDecision, isSlotPinned, slotRoleKey, customRoleSlug } from '../../server/routing';
 import { participantScorer } from '../../server/participants';
 import { FrankensteinOrchestrator } from '../../server/orchestrator';
 
@@ -270,6 +270,18 @@ function formatDiffsForPrompt(diffs: DiffFileEvidence[], maxTotalChars = 16000):
 // Mentioning team composition or excluding a candidate is not a manual selection.
 
 export class HistoricalReplay extends FrankensteinOrchestrator {
+  private replayAssignments(...args: Parameters<FrankensteinOrchestrator['applySlotAssignmentList']>) {
+    const [task, assignments, coordinator, slots, pool, label, skip, options] = args;
+    const request = [...task.stream].reverse().find(item => item.kind === 'user')?.content ?? '';
+    const resolved = assignments.map(a => ({...a, modelId:resolveModelFromPool(a.modelId,pool)?.id ?? a.modelId}));
+    const named = resolved.every(a => {
+      const model = pool.find(m => m.id === a.modelId);
+      return model && explicitlyAssigned(request,a.slotId,model);
+    });
+    const source = named ? 'user' : options?.source === 'user' ? 'coordinator' : options?.source;
+    return this.applySlotAssignmentList(task,resolved,coordinator,slots,pool,label,skip,{...options,source});
+  }
+
   public async runTaskTurn(
     taskId: string,
     rawContent: string | TaskDecision,
@@ -641,10 +653,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
       let dynamicRoleCount = 0;
       const touchedFiles = new Set<string>();
       const foundationalSpec = getFoundationalSpec(task);
-      const allowHostRepoEdits =
-        /frankenstein|弗兰肯斯坦|商鞅|orchestrator|rig-studio|anatomical|localBackend/i.test(
-          `${foundationalSpec}\n${confirmedRequest}`,
-        );
 
       const headToolCtxBase = (): ToolExecutionContext => ({
         workspacePath,
@@ -657,7 +665,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           this.taskApprovedCommands.get(task.id) ?? new Set<string>(),
         vault: this.vault,
         signal,
-        allowHostRepoEdits,
         touchedFiles,
         requestPermission: (input) =>
           this.requestInteractivePermission(
@@ -701,7 +708,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           tools: coordinatorTools,
           cwd: workspacePath,
           signal,
-          maxOutputTokens: 49152,
           onDelta: ({ reasoning }) => {
             const item = task.stream.find((s) => s.id === headItemId);
             if (!item || !reasoning || signal.aborted) return;
@@ -876,7 +882,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
                 });
                 toolOutputText = '错误：当前可用模型池为空，无法自动分配模型。';
               } else {
-                const applyRes = this.applySlotAssignmentList(
+                const applyRes = this.replayAssignments(
                   task,
                   [{ slotId, modelId: resolvedModelId, reason, requiredSkills: effectiveSkills }],
                   headModelUsed,
@@ -967,7 +973,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               const { customRole, chosenModel, matchedSkills } = this.registerCustomRole({
                 task,
                 roleTitle,
-                modelId,
+                modelId:resolveModelFromPool(modelId,candidatePool)?.id ?? modelId,
                 requiredSkills: reqSkills,
                 capability,
                 systemPrompt,
@@ -1208,7 +1214,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           (a) => !headToolAssignedSlots.has(a.slotId),
         );
         if (remainingAssignments.length > 0) {
-          const applied = this.applySlotAssignmentList(
+          const applied = this.replayAssignments(
             task,
             remainingAssignments,
             headModelUsed,
@@ -1240,7 +1246,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           const { customRole, matchedSkills } = this.registerCustomRole({
             task,
             roleTitle: spec.roleTitle,
-            modelId: spec.modelId,
+            modelId: resolveModelFromPool(spec.modelId,candidatePool)?.id ?? spec.modelId,
             requiredSkills: normalizeActionSkills(spec.requiredSkills),
             capability: spec.capability ?? 'executor',
             systemPrompt: spec.systemPrompt,
@@ -1356,7 +1362,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           });
         }
         if (autoSlots.length > 0) {
-          this.applySlotAssignmentList(
+          this.replayAssignments(
             task,
             autoSlots,
             headModelUsed,
@@ -1575,9 +1581,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               '严禁在定位报告中预设具体的代码改法、文法改写方案或算法处方，以免锚定下游双主刀的独立思路！只提供客观文件路径、行号与测试命令。',
             initialUserPrompt: this.buildSessionContext(task, 'chest', wsInfo, content),
             workspacePath,
-            allowHostRepoEdits: false,
             maxSteps: 6,
-            maxOutputTokens: 4096,
             changes: new WorkspaceChanges(workspacePath),
             explicitFallbackCommand: null,
             signal,
@@ -1652,7 +1656,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
             userPrompt: this.buildSessionContext(task, 'chest', wsInfo, content),
             cwd: workspacePath,
             signal,
-            maxOutputTokens: 8192,
             onDelta: ({ text, reasoning }) => {
               if (signal.aborted) return;
               const item = task.stream.find((s) => s.id === planItemId);
@@ -1711,7 +1714,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
       // PHASE 2: Dynamic Specialists + Agentic Executor (right_arm)
       // ======================================================
       task.state = '执行中';
-      const scoreParticipants = participantScorer(this,task,confirmedRequest,roleTelemetry,planningError);
+      const scoreParticipants = participantScorer(this,task,roleTelemetry,planningError);
       const changes = new WorkspaceChanges(workspacePath);
       activeChanges = changes;
 
@@ -1777,9 +1780,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
             customRoleSlug(q.customRole.roleTitle),
           ),
           workspacePath,
-          allowHostRepoEdits,
           maxSteps: 20,
-          maxOutputTokens: 49152,
           changes,
           explicitFallbackCommand: null,
           signal,
@@ -1867,7 +1868,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           const { customRole, chosenModel, matchedSkills } = this.registerCustomRole({
             task,
             roleTitle: req.roleTitle,
-            modelId: req.preferredModelId,
+            modelId: resolveModelFromPool(req.preferredModelId,candidatePool)?.id ?? req.preferredModelId,
             requiredSkills: req.requiredSkills,
             capability: req.capability ?? 'executor',
             reason: req.reason,
@@ -1963,9 +1964,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
           extraNotesForExec || undefined,
         ),
         workspacePath,
-        allowHostRepoEdits,
         maxSteps: isLargeSpec ? 64 : 42,
-        maxOutputTokens: 49152,
         changes,
         allowOffline: !headRes.usedRealApi,
         explicitFallbackCommand: explicitUserCmd,
@@ -2008,9 +2007,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               '## 异构独立竞技提示\n你在完全独立的沙箱副本中作答，未注入其他模型的思路预设。请完全独立地从原始问题和仓库源码出发推导根因、检查全部边界与优先级/对称规则，将 git diff 保持为最干净的最小生产代码修复，并通过 run_command 在 /tmp 跑完复现、已有单文件单元测试与边界用例后汇报结果。',
             ),
             workspacePath: sandboxDirB,
-            allowHostRepoEdits,
             maxSteps: isLargeSpec ? 48 : 36,
-            maxOutputTokens: 49152,
             changes: new WorkspaceChanges(sandboxDirB),
             explicitFallbackCommand: null,
             signal,
@@ -2137,7 +2134,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               this.taskApprovedCommands.get(task.id) ?? new Set<string>(),
             vault: this.vault,
             signal,
-            allowHostRepoEdits,
             touchedFiles,
             requestPermission: (input) =>
               this.requestInteractivePermission(
@@ -2230,9 +2226,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
             ].join('\n'),
           ),
           workspacePath,
-          allowHostRepoEdits,
           maxSteps: 20,
-          maxOutputTokens: 49152,
           changes,
           explicitFallbackCommand: null,
           signal,
@@ -2399,9 +2393,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               '你是独立的客观验证角色，拥有文件检查、命令执行、无头浏览器 WebGL 检查（inspect_webpage）与角色记忆工具。只依据真实工具返回结果判定通过或失败，不凭空猜测。',
             initialUserPrompt: legsPrompt,
             workspacePath,
-            allowHostRepoEdits,
             maxSteps: isLargeSpec ? 16 : isRepoCodeTask ? 16 : 8,
-            maxOutputTokens: isLargeSpec ? 16384 : 8192,
             changes,
             explicitFallbackCommand: null,
             signal,
@@ -2838,7 +2830,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
                 imageDataUrls,
                 cwd: workspacePath,
                 signal,
-                maxOutputTokens: 4096,
                 onDelta: ({ text, reasoning }) => {
                   if (signal.aborted) return;
                   const cur = task.stream.find((s) => s.id === eyesItemId);
@@ -3151,7 +3142,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
             userPrompt: blindPromptParts.join('\n\n'),
             cwd: workspacePath,
             signal,
-            maxOutputTokens: 8192,
             onDelta: ({ text, reasoning }) => {
               if (signal.aborted) return;
               const item = task.stream.find((s) => s.id === reviewItemId);
@@ -3495,9 +3485,7 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
             reworkFeedback,
           ),
           workspacePath,
-          allowHostRepoEdits,
           maxSteps: isLargeSpec || hasHundredRubricTurn ? 44 : 30,
-          maxOutputTokens: 49152,
           changes,
           explicitFallbackCommand: null,
           signal,
@@ -3683,7 +3671,6 @@ export class HistoricalReplay extends FrankensteinOrchestrator {
               cwd: workspacePath,
               vault: this.vault,
               signal,
-              maxOutputTokens: 1024,
               onDelta: () => {},
             });
             this.recordUsage(task, 'head', headModelUsed, metaRes);

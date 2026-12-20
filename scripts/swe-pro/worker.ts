@@ -3,13 +3,14 @@ import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { FrankensteinDatabase } from '../../server/db';
 import { SecretVault } from '../../server/keychain';
-import { EvaluationEngine, usage } from '../evaluation/engine';
+import { EvaluationEngine, copyGradingTree, usage } from '../evaluation/engine';
 import type { IsolatedCommand } from '../../server/tools';
 import type { CommandExecutionResult } from '../../server/policy';
 import type { ModelConfig, ProviderConfig, TaskRecord } from '../../src/types/domain';
 
 export interface Config {
   provider: ProviderConfig;
+  deepseekProvider: ProviderConfig;
   models: ModelConfig[];
   slots: ReturnType<FrankensteinDatabase['getRigSlots']>;
   instruction: string;
@@ -49,7 +50,7 @@ globalThis.fetch = async (url, init) => {
   });
 };
 
-async function work({ provider, models, slots, instruction }: Config) {
+async function work({ provider, deepseekProvider, models, slots, instruction }: Config) {
   const workspacePath = process.cwd();
   if (process.platform !== 'linux' || !['/app', '/testbed'].includes(workspacePath)) throw new Error('sandbox only');
   execFileSync('git', ['rev-parse', '--verify', 'HEAD']);
@@ -57,7 +58,7 @@ async function work({ provider, models, slots, instruction }: Config) {
   const vault = new SecretVault(db.dataDir);
   process.env.STDIO_RELAY = 'stdio-only';
   try {
-    db.saveProviders([{ ...provider, baseUrl: api, apiKeyRef: 'ENV://STDIO_RELAY' }]);
+    db.saveProviders([provider, deepseekProvider].map(p => ({ ...p, baseUrl: api, apiKeyRef: 'ENV://STDIO_RELAY' })));
     db.saveModels(models);
     db.saveRigSlots(slots);
     db.saveSettings({ activePermissionTier: 'turbo', mode: 'frankenstein' });
@@ -81,11 +82,13 @@ async function work({ provider, models, slots, instruction }: Config) {
     ].join('\n');
     const done = await engine.runRegistered(task.id, guide + '\n\n' + instruction);
     if (!done) throw new Error('No task result');
+    const gradingDraft = done.delivery?.published === false && !!done.delivery.selected;
+    if (gradingDraft) copyGradingTree(done, db.runs, '/tmp/frank/grading');
     const agents = done.stream.filter(item => item.kind === 'agent').map(item => ({
       slot: item.slotId, model: item.modelName, source: item.executionSource, tokens: item.tokens,
       tools: item.toolCalls?.map(t => ({ label: t.label, status: t.status })),
     }));
-    send({ done: { ...usage(done), agents, unresolved: done.brief.openQuestions.length } });
+    send({ done: { ...usage(done), agents, gradingDraft, unresolved: done.brief.openQuestions.length } });
   } finally {
     db.close();
   }

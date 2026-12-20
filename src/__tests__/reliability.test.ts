@@ -6,6 +6,7 @@
 //    lifecycle events or checkpoints, while genuinely new waves are kept;
 // 3. a recovery budget extension and TaskRecovered commit atomically, so a
 //    transient failure followed by a retry adds the money exactly once.
+import { fileReading, meteredPrices } from './reading';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +40,7 @@ beforeEach(async () => {
   requests.length = attempts = reviews = 0;
   mode = 'standard';
   reply = (sys, _, afterTool) => {
-    if (sys.includes('需求助手')) return { goal: '创建文件', criteria: ['入口', '兼容'] };
+    if (sys.includes('需求助手')) return { ...fileReading('app.js', '入口', '兼容'), what: '创建文件' };
     if (sys.includes('工作台的主控'))
       return {
         message: '分配',
@@ -248,6 +249,7 @@ function useGraph() {
     timeoutMs: 10000, retries: 1, budgetCny: 0.5,
   }));
   reply = (sys, prompt, after) => {
+    if (sys.includes('需求助手')) return fileReading('join.js', '入口', '兼容');
     if (sys.includes('工作台的主控')) return {
       message: 'graph', continueTask: true, adjustmentRequested: false,
       assignments: [], executionMode: 'cooperate', nodes, verificationCommands: ['node --check join.js'],
@@ -393,12 +395,15 @@ it.each([
 
 it('keeps only the genuine deferred-review outcome when a budget resume completes', async () => {
   const { db } = server;
-  db.saveModels(db.getModels().map((m) => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map((m) => ({ ...m, ...meteredPrices })));
   db.saveTask({ ...db.getTask('task')!, budgetCny: 0.89 });
   const interrupted = await start();
   expect(interrupted.runtime?.state).toBe('Paused');
   const before = server.db.runs.events('task');
-  expect(before).toHaveLength(21);
+  expect(before).toHaveLength(19);
+  expect(interrupted.delivery?.published).toBe(false);
+  expect(interrupted.runtime?.publishedRevision).toBeUndefined();
+  expect(fs.readdirSync(workspace)).toEqual([]);
   expect(countByType(before)).toMatchObject({
     RouteChanged: 1, AgentAssigned: 4, ExecutionStarted: 1, ArtifactChanged: 1, VerificationFinished: 1,
   });
@@ -406,7 +411,8 @@ it('keeps only the genuine deferred-review outcome when a budget resume complete
   const result = await recover(interrupted, 2);
   expect(result.status, result.error).toBe(200);
   const after = server.db.runs.events('task');
-  expect(after).toHaveLength(29);
+  expect(after).toHaveLength(27);
+  expect(result.task?.delivery?.published).toBe(true);
   // (a) Unchanged restored work is not recorded again.
   expect(after.filter((e) => e.type === 'RouteChanged')).toHaveLength(1);
   expect(after.filter((e) => e.type === 'AgentAssigned')).toHaveLength(4);
@@ -426,11 +432,11 @@ it('keeps only the genuine deferred-review outcome when a budget resume complete
     .toEqual(['reviewed', 'published']);
   expect(recoveryEvents.filter((e) => e.type === 'ReviewFinished').map((e) => e.detail)).toEqual(['逐项通过']);
   expect(after.filter((e) => e.type === 'CheckpointCreated').map((e) => e.detail.split(' · ')[0]))
-    .toEqual(['executed', 'verified', 'reviewed', 'published', 'reviewed', 'published']);
+    .toEqual(['executed', 'verified', 'reviewed', 'reviewed', 'published']);
   expect(after.filter((e) => e.type === 'ReviewFinished')).toHaveLength(2);
   // The earlier deferred outcome still exists once in the pre-recovery trail.
   expect(before.filter((e) => e.type === 'CheckpointCreated').map((e) => e.detail.split(' · ')[0]))
-    .toEqual(['executed', 'verified', 'reviewed', 'published']);
+    .toEqual(['executed', 'verified', 'reviewed']);
   expect(before.filter((e) => e.type === 'ReviewFinished')).toHaveLength(1);
   expect(before.filter((e) => e.type === 'ReviewFinished')[0].detail).not.toBe('逐项通过');
   // Only the missing blind review is issued.
@@ -440,7 +446,7 @@ it('keeps only the genuine deferred-review outcome when a budget resume complete
 
 it('commits budget extension and TaskRecovered atomically and retries without double adding', async () => {
   const { db } = server;
-  db.saveModels(db.getModels().map((m) => ({ ...m, inputPricePer1M: 1000, outputPricePer1M: 1000 })));
+  db.saveModels(db.getModels().map((m) => ({ ...m, ...meteredPrices })));
   db.saveTask({ ...db.getTask('task')!, budgetCny: 0.89 });
   const interrupted = await start();
   expect(interrupted.runtime?.state).toBe('Paused');

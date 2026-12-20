@@ -46,6 +46,19 @@ it('blocks state overrides and delayed snapshots even in the same turn', () => {
   expect(useAppStore.getState().tasks[0]).toEqual(task);
 });
 
+it('preserves reconciliation for legacy runs and explains why a new confirmation is required', () => {
+  const legacy = { ...board, requirement: {
+    version:3, request:'核对接口', workspace:'/repo', workspaceRevision:'revision', digest:'old', confirmedAt:'',
+    acceptance:[{id:'C1',text:'核对接口',met:false}], intent:{what:'接口', why:'', how:[],constraints:[],preferences:[]},
+  }};
+  const { rerender } = render(<RecoveryControls task={{...task,runtime:legacy}} />);
+  expect(screen.getByText('登记未生效')).toBeVisible();
+  rerender(<RecoveryControls task={{...task,runtime:{...legacy,recovery:{...board.recovery!,unresolved:[]}}}} />);
+  expect(screen.getByText(/旧任务缺少/)).toBeVisible();
+  expect(screen.queryByText('核对版本并恢复')).toBeNull();
+  expect(screen.getByText('停止本次运行')).toBeEnabled();
+});
+
 it('requires an explicit explanation and a separate approval before retrying an uncertain operation', async () => {
   const user = userEvent.setup();
   api.mockResolvedValueOnce(Response.json({ error: '任务已变更' }, { status: 409 }));
@@ -222,4 +235,46 @@ it('keeps pending permission visible, serializes decisions and reconciles a lost
   await user.click(screen.getByRole('button',{name:'拒绝'}));
   await waitFor(()=>expect(useAppStore.getState().tasks[0].stream[0].permission?.decision).toBe('rejected'));
   expect(api.mock.calls.map(c=>c[1].method)).toEqual(['POST','GET','POST','GET']);
+});
+
+it('distinguishes local solo checks from team and independent review',()=>{
+  const runtime:RunBoard={...idle.runtime,state:'Reviewing',executionPath:'solo',mode:'fast'};
+  const view=render(<><RuntimeSummary task={{...idle,runtime}}/><DeliveryDetails delivery={{
+    mode:'fast',executionPath:'solo',tier:'sandbox',maxWaves:2,candidates:[],
+  }}/></>);
+  expect(screen.getByText('本地验收')).toBeVisible();
+  expect(screen.getByText('单 Agent · 本地验证')).toBeVisible();
+  expect(screen.queryByText('独立审查')).toBeNull();
+  view.rerender(<RuntimeSummary task={{...idle,runtime:{...runtime,executionPath:'team',mode:'cooperate'}}}/>);
+  expect(screen.getByText('独立审查')).toBeVisible();
+  expect(screen.getByText(/多角色 · 协作/)).toBeVisible();
+});
+
+it('labels a test-only run without attributing its checks to a model or a reviewer', () => {
+  const runtime: RunBoard = { ...idle.runtime, state: 'Completed', executionPath: 'local', mode: 'fast' };
+  render(<><RuntimeSummary task={{ ...idle, runtime }}/><DeliveryDetails delivery={{
+    mode: 'fast', executionPath: 'local', tier: 'sandbox', maxWaves: 1,
+    candidates: [{ id: 'local', wave: 1, checks: [], passed: true, blockers: [], evidence: [], score: 1,
+      tokens: 0, reviewTokens: 0, lane: 'main', authors: [] }],
+  }}/></>);
+  expect(screen.getAllByText('本地检查')).toHaveLength(2);
+  expect(screen.queryByText(/独立审查|主执行|本次分工|快速单路/)).toBeNull();
+});
+
+it('keeps a failed local command visible without reporting a review or a saved candidate', async () => {
+  const { ConversationStream } = await import('../features/workbench/ConversationStream');
+  const failed: TaskRecord = { ...idle, stream: [{
+    kind: 'verdict', id: 'check', seq: 1, timestamp: '', verdict: {
+      verificationCommand: 'node --test', exitCode: 1, passedCases: 0, totalCases: 1,
+      reviewFindings: { blockers: 1, suggestions: 0 }, merged: false,
+      recommendation: '指定检查未通过，工作区未改动。',
+      delivery: { mode: 'fast', executionPath: 'local', tier: 'auto', maxWaves: 1,
+        selected: 'check-1', published: false,
+        candidates: [{ id: 'check-1', wave: 1, checks: [], passed: false, blockers: [], evidence: [], score: 0 }] },
+    },
+  }] };
+  render(<ConversationStream task={failed} onOpenEvidence={() => {}}/>);
+  expect(screen.getByText(/退出码 1（验收 0\/1）/)).toBeVisible();
+  expect(screen.getByText(/工作区未改动/)).toBeVisible();
+  expect(screen.queryByText(/已保留选中版本|已保存候选|仅预览|已选用|个必改|条建议/)).toBeNull();
 });

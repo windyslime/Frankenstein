@@ -1,37 +1,55 @@
+import { RunFailure } from './failures';
 import type { AnatomicalSlotId, ModelConfig, TaskRecord } from '../src/types/domain';
 import type { ExecutionPreferences } from '../src/types/runtime';
 import { rate } from '../src/services/pricing';
+import { fitOutput } from './modelLimits';
 
 export function parsePreferences(input: unknown): ExecutionPreferences {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('无效的执行选项');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new RunFailure('requirement', '无效的执行选项');
   const opts = input as Record<string, unknown>;
-  if (Object.keys(opts).some(k => !['mode','strategy','fusion','tokenLimit','timeoutMs'].includes(k)) ||
+  if (Object.keys(opts).some(k => !['mode','strategy','fusion','tokenLimit','timeoutMs','providerId'].includes(k)) ||
+      (opts.providerId !== undefined && (typeof opts.providerId !== 'string' || opts.providerId.trim() !== opts.providerId ||
+        !opts.providerId || opts.providerId.length > 256)) ||
       (opts.mode !== undefined && !['auto','fast','standard','cooperate','compete'].some(m => m === opts.mode)) ||
       (opts.strategy !== undefined && !['sequential','parallel','elimination'].some(s => s === opts.strategy)) ||
       (opts.fusion !== undefined && typeof opts.fusion !== 'boolean') ||
-      (opts.tokenLimit !== undefined && (!Number.isSafeInteger(opts.tokenLimit) ||
-        Number(opts.tokenLimit) < 1 || Number(opts.tokenLimit) > 100_000_000)) ||
+      (opts.tokenLimit !== undefined && (!Number.isSafeInteger(opts.tokenLimit) || Number(opts.tokenLimit) < 1)) ||
       (opts.timeoutMs !== undefined && (!Number.isSafeInteger(opts.timeoutMs) ||
         Number(opts.timeoutMs) < 100 || Number(opts.timeoutMs) > 86_400_000)))
-    throw new Error('执行模式、竞争策略或资源上限不正确');
+    throw new RunFailure('requirement', '服务商、执行模式、竞争策略或资源上限不正确');
   return { ...opts } as ExecutionPreferences;
 }
 
+// Leave tight budgets to the serial scheduler. These estimates choose only
+// when to start independent requests, never replace the admission checks.
+export function canOverlap(task:TaskRecord, a:ModelConfig, b:ModelConfig) {
+  if (task.preferences?.tokenLimit) return false;
+  if (a.providerId===b.providerId) {
+    // Same-model roles use a shared admission queue. A single-lane provider
+    // or competing priced reservations still require sequential admission.
+    return a.id===b.id && a.modelId===b.modelId &&
+      [a,b].every(m=>m.maxConcurrency>=2&&!m.inputPricePer1M&&!m.outputPricePer1M);
+  }
+  const estimated=[a,b].reduce((n,m)=>n+
+    ((m.inputPricePer1M??0)*65536+(m.outputPricePer1M??0)*fitOutput(m, 65536))/1e6,0);
+  return estimated < task.budgetCny-task.spentCny;
+}
+
 type Quota = { cost: number; tokens: number };
-interface Reservation { maxOutputTokens: number; release(tokens: number, cost: number | null, inputTokens?: number): void }
+interface Reservation { reservedCostCny: number; maxOutputTokens: number; release(tokens: number, cost: number | null, inputTokens?: number): void }
 
 // Admission is synchronous. Two executors cannot both observe an unreserved
 // shared balance. Provider-reported costs replace the provisional reservation.
 export class Budget {
   private lanes = new Map<AnatomicalSlotId, Quota>();
-  private nodes = new Map<AnatomicalSlotId, Quota>();
+  private nodes = new Map<AnatomicalSlotId, Map<string, Quota>>();
   private reserved: Quota = { cost: 0, tokens: 0 };
   private readonly start = performance.now();
   private refusal = '';
   get refusalReason() { return this.refusal; }
   private refused(reason: string): never {
     this.refusal = reason;
-    throw new Error(reason);
+    throw new RunFailure('budget', reason);
   }
 
   constructor(private task: TaskRecord) {}
@@ -82,8 +100,21 @@ export class Budget {
       if (e.type !== 'usage' || e.runId !== this.task.runtime?.runId) return false;
       const [kind,,,id] = e.operation?.split('/') ?? [];
       return kind === 'execute' && id === node;
-    }).reduce((sum,e) => sum + (e.costCny ?? cost), 0) : 0;
-    this.nodes.set(slot, { cost:Math.max(0,cost-spent), tokens: Infinity });
+    }).reduce((sum,e) => {
+      // Match release() for successful but unpriced calls. A legacy record
+      // with no reservation or an uncertain outcome remains conservative.
+      const held = e.reservedCostCny;
+      const known = !e.outcomeUnknown && !e.identityUnconfirmed &&
+        held!==undefined && Number.isFinite(held) && held>=0;
+      return sum+(e.costCny ?? (known ? held : cost));
+    }, 0) : 0;
+    const limits = this.nodes.get(slot) ?? new Map<string,Quota>();
+    const quota = { cost:Math.max(0,cost-spent), tokens:Infinity };
+    // Unnamed legacy calls use the most recent limit. Named workers share a
+    // model queue, but must never see the budget of the last admitted sibling.
+    if (node) limits.set(node, quota);
+    limits.set('', quota);
+    this.nodes.set(slot, limits);
   }
 
   timeLeft() { return (this.task.preferences?.timeoutMs ?? Infinity) - (performance.now() - this.start); }
@@ -98,9 +129,12 @@ export class Budget {
 
   exhausted() { return !!this.limitReason(); }
 
-  reserve(slot: AnatomicalSlotId, model: ModelConfig, inputEstimate: number, outputLimit: number): Reservation {
+  reserve(slot: AnatomicalSlotId, model: ModelConfig, inputEstimate: number, outputLimit: number, operation?: string): Reservation {
     const remaining = this.remaining();
-    const quotas = [this.lanes.get(slot), this.nodes.get(slot)].filter((q): q is Quota => !!q);
+    const limits = this.nodes.get(slot);
+    const node = operation?.match(/^execute\/\d+\/(?:main|secondary)\/([^/]+)\//)?.[1];
+    if (limits && node && !limits.has(node)) this.refused('执行节点没有已登记的费用预算');
+    const quotas = [this.lanes.get(slot), limits?.get(node ?? '')].filter((q): q is Quota => !!q);
     const money = Math.min(remaining.cost, ...quotas.map(q => q.cost));
     const tokens = Math.min(remaining.tokens, ...quotas.map(q => q.tokens));
     if (this.timeLeft() <= 0) this.refused('任务时间预算已耗尽');
@@ -131,15 +165,19 @@ export class Budget {
     };
     this.reserved.cost += hold.cost;
     this.reserved.tokens += hold.tokens;
+    for (const quota of quotas) {
+      quota.cost -= hold.cost;
+      quota.tokens -= hold.tokens;
+    }
     let released = false;
-    return { maxOutputTokens, release: (actualTokens, actualCost) => {
+    return { reservedCostCny:hold.cost, maxOutputTokens, release: (actualTokens, actualCost) => {
       if (released) return;
       released = true;
       this.reserved.cost = Math.max(0, this.reserved.cost - hold.cost);
       this.reserved.tokens = Math.max(0, this.reserved.tokens - hold.tokens);
       for (const quota of quotas) {
-        quota.cost -= actualCost ?? hold.cost;
-        quota.tokens -= actualTokens;
+        quota.cost += hold.cost - (actualCost ?? hold.cost);
+        quota.tokens += hold.tokens - actualTokens;
       }
       if ((actualCost ?? 0) > money || actualTokens > tokens) {
         const warning = '服务商返回用量超过本次额度，以实际报告计入账本';

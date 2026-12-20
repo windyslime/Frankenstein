@@ -1,14 +1,15 @@
+import { configuredVerifier } from './containerVerifier';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { isChatModel } from '../src/data/availableModels';
-import { ANATOMICAL_SLOTS } from '../src/data/anatomicalSlots';
+import { isChatModel, isDirectDeepSeek, providerReady } from '../src/data/availableModels';
+import { ANATOMICAL_SLOTS, DIRECT_FLASH_ID } from '../src/data/anatomicalSlots';
 import type {
     AnatomicalSlotId, ModelConfig, ProviderConfig,
     RigSlotAssignment, TaskRecord
 } from '../src/types/domain';
 import {
-    inferTaskRequiredSkills
+    requiredSkillsFor
 } from './scoring';
 import type { FrankensteinDatabase } from './db';
 import { ModelQueue } from './modelQueue';
@@ -25,34 +26,6 @@ import { applySlotAssignmentList, registerCustomRole } from './assignments';
 import { buildSessionContext } from './roleContext';
 import { loadTaskRoleMemories, recordRoleMemory, formatRoleMemoryForPrompt, recallRoleMemoriesForTool, ensureRoleProfiles, bumpRoleTokens } from './roleContext';
 
-// File prompts carry a "write_file <path>" style label instead of a command.
-// Convert them to the resource keys evaluateFilePolicy already understands.
-const FILE_APPROVAL_KEYS: [RegExp, string][] = [
-  [/^(?:write_file|edit_file)\s+(.+)$/, 'write:'],
-  [/^(?:read_file|list_files)\s+(.+)$/, 'read:'],
-];
-
-function runApprovalKeys(commandOrResource: string, workspacePath?: string): string[] {
-  const label = commandOrResource.trim();
-  for (const [pattern, prefix] of FILE_APPROVAL_KEYS) {
-    const match = pattern.exec(label);
-    const raw = match?.[1]?.trim();
-    if (!raw) continue;
-    const keys = new Set([prefix + raw]);
-    if (workspacePath) {
-      // evaluateFilePolicy keys on the normalized relative path inside the
-      // workspace (and the absolute path outside), so grant those spellings
-      // as well as the raw prompt label.
-      const absolute = path.resolve(workspacePath, raw);
-      const relative = path.relative(workspacePath, absolute);
-      if (relative) keys.add(prefix + relative);
-      keys.add(prefix + absolute);
-    }
-    return [...keys];
-  }
-  return [];
-}
-
 export class AgentRuntime {
   requireModelIdentity = false;
   readonly allowCandidateNetwork: boolean = true;
@@ -61,7 +34,7 @@ export class AgentRuntime {
   readonly activeRuns = new Map<string, TaskRun>();
   readonly pendingPermissions = new Map<
     string,
-    (res: PermissionResolution) => void
+    { resolve: (res: PermissionResolution) => void; approvalKey: string }
   >();
   readonly taskApprovedCommands = new Map<string, Set<string>>();
   lastDeltaBroadcastAt = 0;
@@ -69,7 +42,9 @@ export class AgentRuntime {
   constructor(
     readonly db: FrankensteinDatabase,
     readonly vault: SecretVault,
-    readonly isolatedCommand?: import('./tools').IsolatedCommand,
+    readonly isolatedCommand: import('./tools').IsolatedCommand | undefined = configuredVerifier(vault),
+    /** Trusted host registration, scoped to a task. No workspace or model supplied scoring code. */
+    readonly competitionObjective?: (task: TaskRecord) => import('./competitionObjective').CompetitionObjective | undefined,
   ) {
     this.db.runs.subscribe(event => this.broadcast('run_event', event));
   }
@@ -192,7 +167,7 @@ export class AgentRuntime {
         .filter(
           (provider) =>
             provider.protocol !== 'local-cli' &&
-            Boolean(this.vault.getSecret(provider.apiKeyRef)),
+            providerReady({ ...provider, hasSecret: Boolean(this.vault.getSecret(provider.apiKeyRef)) }),
         )
         .map((provider) => provider.id),
     );
@@ -221,9 +196,13 @@ export class AgentRuntime {
     const resolvePair = (id: string | null | undefined) => {
       if (!id) return null;
       const model = models.find((m) => m.id === id);
-      if (!model) return null;
-      const provider = providers.find((p) => p.id === model.providerId);
-      if (!provider) return null;
+      const provider = model && providers.find((p) => p.id === model.providerId);
+      if (id === DIRECT_FLASH_ID &&
+          (!provider || !isDirectDeepSeek(provider) || provider.status === 'error' ||
+           model?.modelId !== 'deepseek-flash' || (task && !this.vault.getSecret(provider.apiKeyRef)))) {
+        throw new Error('默认分工需要 DeepSeek Flash 独立渠道，请检查服务商和模型目录。');
+      }
+      if (!model || !provider) return null;
       return { model, provider };
     };
 
@@ -255,7 +234,7 @@ export class AgentRuntime {
     const connected = rankModelsForPrompt(
       this.getConnectedModels(),
       this.routingScores(task),
-      inferTaskRequiredSkills(task?.mode ?? 'frankenstein', task?.brief.goal ?? '', slotId),
+      requiredSkillsFor(task, slotId),
     );
     if (connected.length > 0) {
       const best = resolvePair(connected[0].id);
@@ -339,7 +318,7 @@ export class AgentRuntime {
     try {
       resolution = await new Promise<PermissionResolution>((resolve, reject) => {
         abort = () => reject(new Error('权限请求已取消或超时'));
-        this.pendingPermissions.set(permItemId, resolve);
+        this.pendingPermissions.set(permItemId, { resolve, approvalKey: input.approvalKey });
         signal.addEventListener('abort', abort, { once: true });
         this.persistAndPushTask(task);
         if (signal.aborted) abort();
@@ -364,10 +343,6 @@ export class AgentRuntime {
       }
     }
     signal.throwIfAborted();
-    if (resolution.decision === 'approved' && (resolution.scope === 'task' || resolution.scope === 'whitelist')) {
-      this.grantRunScopedApproval(task.id, input.commandOrResource, input.approvalKey, task.workspacePath);
-    }
-
     return resolution.decision === 'approved';
   }
 
@@ -389,21 +364,23 @@ export class AgentRuntime {
   // project key), so persisting a prompt approval as a rule would silently
   // auto-approve it in every other project. The set is cleared when the run
   // ends, and execution passes it as both command and resource approvals.
-  private grantRunScopedApproval(
-    taskId: string,
-    commandOrResource: string,
-    approvalKey?: string,
-    workspacePath?: string,
-  ): void {
-    const command = commandOrResource.trim();
-    if (!command && !approvalKey?.trim()) return;
-    const set = this.taskApprovedCommands.get(taskId) ?? new Set<string>();
-    if (command) {
-      set.add(command);
-      for (const key of runApprovalKeys(command, workspacePath)) set.add(key);
+  private grantRunScopedApproval(task: TaskRecord, key: string) {
+    // The tool supplies the approval key separately from the translated card.
+    // Derive file aliases only from the read:/write: resource namespace.
+    if (!key.trim()) return;
+    const set = this.taskApprovedCommands.get(task.id) ?? new Set<string>();
+    set.add(key);
+    if (key.startsWith('write:') || key.startsWith('read:')) {
+      const prefix = key.slice(0, key.indexOf(':') + 1);
+      const raw = key.slice(prefix.length);
+      if (raw && task.workspacePath) {
+        const absolute = path.resolve(task.workspacePath, raw);
+        const relative = path.relative(task.workspacePath, absolute);
+        const outside = relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative);
+        set.add(prefix + (outside ? absolute : relative || '.'));
+      }
     }
-    if (approvalKey?.trim()) set.add(approvalKey.trim());
-    this.taskApprovedCommands.set(taskId, set);
+    this.taskApprovedCommands.set(task.id, set);
   }
 
   public resolvePendingPermission(
@@ -418,7 +395,8 @@ export class AgentRuntime {
     const task=run.task;
 
     const targetItem = task.stream.find((s) => s.id === itemId);
-    if (targetItem?.permission?.decision !== 'pending' || !this.pendingPermissions.has(itemId)) return null;
+    const pending = this.pendingPermissions.get(itemId);
+    if (targetItem?.permission?.decision !== 'pending' || !pending) return null;
     const cmd = targetItem.permission.commandOrResource;
 
     const scopeLabel = scope === 'once' ? '仅这一次'
@@ -449,12 +427,9 @@ export class AgentRuntime {
     // Only a durable, run-scoped decision grants access. The waiting tool
     // still has to pass the pause and cancellation checks before using it.
     if (decision === 'approved' && (scope === 'task' || scope === 'whitelist'))
-      this.grantRunScopedApproval(taskId, cmd, undefined, task.workspacePath);
-    const resolver = this.pendingPermissions.get(itemId);
-    if (resolver) {
-      this.pendingPermissions.delete(itemId);
-      resolver({ decision, scope });
-    }
+      this.grantRunScopedApproval(task, pending.approvalKey);
+    this.pendingPermissions.delete(itemId);
+    pending.resolve({ decision, scope });
     this.persistAndPushTask(task);
     return task;
   }

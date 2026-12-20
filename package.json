@@ -10,6 +10,7 @@
     "desktop": "concurrently -k -n server,web,electron \"tsx server/main.ts\" \"vite --port 5173 --host 127.0.0.1\" \"node scripts/launch-electron.mjs\"",
     "swe-pro": "tsx scripts/swe-pro/cli.ts",
     "eval": "tsx scripts/evaluation/cli.ts",
+    "eval:autonomy": "tsx scripts/autonomy/compare.ts",
     "migrate": "tsx scripts/qa/migrate.ts",
     "cli": "tsx bin/frankenstein.ts",
     "build": "tsc -b && vite build",

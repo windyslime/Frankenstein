@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { describeConstraints, describeRouting, describeTarget } from '../src/services/verificationLabels';
 import type { FrozenRequirement, RequirementChange, RequirementHistory } from '../src/types/runtime';
 import { digest } from './runStore';
 
@@ -38,17 +40,24 @@ export function diffRequirements(from: FrozenRequirement, to: FrozenRequirement)
   const removedCriteria = [...fromCriteria].filter(([key]) => !toCriteria.has(key)).map(([, c]) => c.text.trim());
   const changedCriteria = [...toCriteria].flatMap(([key, current]) => {
     const previous = fromCriteria.get(key);
-    if (!previous || (previous.requires ?? null) === (current.requires ?? null)) return [];
+    if (!previous) return [];
+    const before = (previous.checks ?? []).map(({id:_,...check}) => check);
+    const after = (current.checks ?? []).map(({id:_,...check}) => check);
+    if (previous.requires === current.requires && before.length === after.length &&
+        before.every(a => after.some(b => isDeepStrictEqual(a,b)))) return [];
+    const target = (row: typeof current) => row.checks?.map(describeTarget).join(' + ') || row.requires;
     return [{
       text: current.text.trim(),
-      ...(previous.requires ? { before: previous.requires } : {}),
-      ...(current.requires ? { after: current.requires } : {}),
+      before:target(previous), after:target(current),
     }];
   });
 
-  const constraints = listDelta(from.intent.constraints, to.intent.constraints);
+  const limits = (r: FrozenRequirement) => [...r.intent.constraints, ...(r.constraints ? [describeConstraints(r.constraints)] : [])];
+  const choices = (r: FrozenRequirement) => [...r.intent.preferences, ...describeRouting(r.routing ?? {}),
+    ...(r.remember ?? []).map(text=>'保存项目偏好　'+text)];
+  const constraints = listDelta(limits(from), limits(to));
   const methods = listDelta(from.intent.how, to.intent.how);
-  const preferences = listDelta(from.intent.preferences, to.intent.preferences);
+  const preferences = listDelta(choices(from), choices(to));
   const requestChanged = normalized(from.request) !== normalized(to.request);
   const goalChanged = normalized(from.intent.what) !== normalized(to.intent.what);
   const whyChanged = normalized(from.intent.why) !== normalized(to.intent.why);

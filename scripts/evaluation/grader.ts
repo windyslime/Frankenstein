@@ -108,7 +108,7 @@ export function readFiles(root: string): Files {
 
 function context(workspacePath: string, vault: SecretVault): ToolExecutionContext {
   return { workspacePath, vault, requestPermission: async () => false, activeTier: 'sandbox', rules: [],
-    taskApprovedResources: new Set(), touchedFiles: new Set(), allowHostRepoEdits: false,
+    taskApprovedResources: new Set(), touchedFiles: new Set(),
     roleTitle: '独立评分', modelName: '本地', mode: 'frankenstein', signal: new AbortController().signal };
 }
 

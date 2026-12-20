@@ -113,7 +113,9 @@ it('starts both competitors from the original tree and carries the selected auth
 });
 
 it('does not allow a diff to stand in for a browser replay or test result', () => {
-  const criteria = ['回放完整动画', '运行单元测试'].map((text, i) => ({ text, id: String(i), met: false }));
+  const criteria = ['回放完整动画', '运行单元测试'].map((text, i) => ({
+    text, id: String(i), met: false, requires: i ? 'command' as const : 'replay' as const,
+  }));
   const result = assess(
     criteria,
     JSON.stringify({

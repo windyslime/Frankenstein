@@ -32,7 +32,7 @@ export interface Pin {
   prices: [number,number,number];
   vision: boolean;
 }
-export interface Limits { budgetCny: number; timeoutMs: number; tokenLimit: number }
+export interface Limits { budgetCny: number; timeoutMs: number; tokenLimit?: number | null }
 export type Condition = 'same-cost' | 'same-time' | 'full';
 export interface Experiment {
   tracks: Track[];
@@ -90,8 +90,8 @@ export function validateExperiment(e: Experiment) {
     throw new Error('必须登记对应条件和共同预算');
   for (const l of [...Object.values(e.conditions), ...(e.fullReference !== undefined ? [e.fullReference] : [])]) {
     exact(l,'budgetCny timeoutMs tokenLimit');
-    if (!Number.isFinite(l.budgetCny) || l.budgetCny <= 0 || !l.timeoutMs || !l.tokenLimit) throw new Error('缺少明确预算');
-    parsePreferences({timeoutMs:l.timeoutMs, tokenLimit:l.tokenLimit});
+    if (!Number.isFinite(l.budgetCny) || l.budgetCny <= 0 || !l.timeoutMs) throw new Error('缺少明确预算');
+    parsePreferences({timeoutMs:l.timeoutMs, tokenLimit:l.tokenLimit ?? undefined});
   }
   const providers = new Map<string,string>();
   const envs = new Map<string,string>();

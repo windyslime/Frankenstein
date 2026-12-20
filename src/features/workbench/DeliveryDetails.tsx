@@ -1,3 +1,5 @@
+import { describeCheck } from '../../services/verificationLabels';
+import { PERMISSION_TIERS } from '../../data/initialPolicies';
 import { formatCny } from '../../services/pricing';
 import type { AcceptanceCheck, Delivery } from '../../types/domain';
 import { useState } from 'react';
@@ -15,12 +17,15 @@ export const proofNames: Record<NonNullable<AcceptanceCheck['requires']>, string
 
 export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const local = delivery.executionPath === 'local';
+  const reviewed = !local && delivery.executionPath !== 'solo';
   return (
     <section aria-label="验收证据" className="mb-3 space-y-2 text-xs">
       <div className="flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
-        <strong>{names[delivery.mode]}</strong>
+        <strong>{local ? '本地检查' : reviewed ? names[delivery.mode] : '单 Agent · 本地验证'}</strong>
         <span>
-          {delivery.tier} · 最多 {delivery.maxWaves} 轮
+          {PERMISSION_TIERS.find(t => t.id === delivery.tier)?.cnLabel ?? delivery.tier}
+          {!local && ` · 最多 ${delivery.maxWaves} 轮`}
         </span>
       </div>
       {delivery.candidates.map((c) => (
@@ -29,8 +34,10 @@ export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
           open={delivery.selected === c.id}
           className="break-words [overflow-wrap:anywhere] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2"
         >
-          <summary className="cursor-pointer leading-6">
-            第 {c.wave} 轮 · {c.id} {delivery.selected === c.id ? '· 已选用' : ''}
+          <summary className="cursor-pointer leading-6" title={c.id}>
+            {local ? '仅检查' : `第 ${c.wave} 轮`}{reviewed && ' · ' + c.id}
+            {!local && delivery.selected === c.id ?
+              delivery.published === false ? ' · 仅预览，未写入工作区' : ' · 已选用' : ''}
             <span
               className={c.passed ? 'ml-2 text-[var(--tone-ok-text)]' : 'ml-2 text-[var(--tone-warn-text)]'}
             >
@@ -40,17 +47,20 @@ export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
           {(c.workspaceRevision || c.lane || c.tokens !== undefined) && <div className="run-panel">
             {c.workspaceRevision && <p title={c.workspaceRevision}>需求 v{c.requirementVersion} · 工作区 {c.workspaceRevision.slice(0, 12)}</p>}
             {c.verifiedAt && <p>验证于 {new Date(c.verifiedAt).toLocaleString('zh-CN')}</p>}
+            {c.evidence.map(({id, measurement:m}) => m && <p key={id}>
+              {m.label} {m.value} · {m.samples} 个样本 · {m.direction === 'max' ? '越高越好' : '越低越好'}
+            </p>)}
             {delivery.rounds?.filter(r=>r.wave===c.wave).map(r=><p key={r.wave}>{r.reason}</p>)}
-            <p>{c.kind === 'integrated' ? '联合执行' : c.lane ? lanes[c.lane] : '执行'}
-              {!!c.authors?.length && ' · ' + c.authors.join('、')}</p>
+            {!local && <p>{c.kind === 'integrated' ? '联合执行' : c.lane ? lanes[c.lane] : '执行'}
+              {!!c.authors?.length && ' · ' + c.authors.join('、')}</p>}
             <p>{c.kind === 'fusion' ? '来源合计' : '本轮执行'} {c.costCny == null ? '费用未知' : formatCny(c.costCny)}
               {c.tokens !== undefined && ' · ' + c.tokens + ' Token'}
               {c.durationMs !== undefined && ' · ' + (c.durationMs / 1000).toFixed(1) + ' 秒'}</p>
-            {c.reviewTokens !== undefined && <p>独立审查 {c.reviewCostCny == null ? '费用未知' : formatCny(c.reviewCostCny)}
+            {reviewed && c.reviewTokens !== undefined && <p>独立审查 {c.reviewCostCny == null ? '费用未知' : formatCny(c.reviewCostCny)}
               {' · ' + c.reviewTokens + ' Token'}</p>}
             {c.eliminatedBy && <p>未晋级 · 晋级候选 {c.eliminatedBy}</p>}
             {!!c.parents?.length && <p>来源 {c.parents.join('、')}</p>}
-            {c.reviewer && <p>审查 {c.reviewer}</p>}
+            {reviewed && c.reviewer && <p>审查 {c.reviewer}</p>}
           </div>}
           {!!c.files?.length && <details className="run-panel">
             <summary>候选差异 · {c.files.length} 个文件</summary>
@@ -73,7 +83,7 @@ export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
               >
                 {checkLabel(row)}
               </span>
-              {row.requires && (
+              {!row.checks?.length && row.requires && (
                 <span className="text-[var(--text-secondary)]" title="所需证据类型">
                   （需{proofNames[row.requires]}证据）
                 </span>
@@ -81,8 +91,18 @@ export function DeliveryDetails({ delivery }: { delivery: Delivery }) {
               {' · '}
               {row.text}
               <div className="text-[var(--text-secondary)]">
-                {row.evidence?.join('、')} {row.reason}
-                {row.verifiedAt && <p title={row.workspaceRevision}>{row.candidateId} · v{row.requirementVersion} · {row.workspaceRevision?.slice(0, 12)} · {new Date(row.verifiedAt).toLocaleString('zh-CN')}</p>}
+                {row.checks?.map(check => {
+                  const result = row.checkResults?.find(r => r.id === check.id);
+                  return <p key={check.id}>
+                    {describeCheck(check)} · {resultLabels[result?.status ?? 'unverified']}
+                    {!!result?.evidence.length && ' · ' + result.evidence.join('、')}
+                    {result?.reason && ' · ' + result.reason}
+                  </p>;
+                })}
+                {!row.checks?.length && row.evidence?.join('、')} {row.reason}
+                {row.verifiedAt && <p title={[row.candidateId, row.workspaceRevision].join(' · ')}>
+                  {reviewed && row.candidateId && row.candidateId + ' · '}v{row.requirementVersion} · {row.workspaceRevision?.slice(0, 12)} · {new Date(row.verifiedAt).toLocaleString('zh-CN')}
+                </p>}
               </div>
             </div>
           ))}

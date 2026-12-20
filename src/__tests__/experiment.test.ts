@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { fileReading } from './reading';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -38,7 +39,7 @@ beforeEach(async()=>{
         checks:[{id:'C1',status:mode==='negative'?'failed':'passed',evidence:['E1']}],
       };
       const scripted = blind ? review :
-        system.includes('需求助手') ? {what:'输出 JSON', criteria:['填写结果']} :
+        system.includes('需求助手') ? {...fileReading('answer.json', '填写结果'), what:'输出 JSON'} :
         system.includes('工作台的主控') ? {message:'按已确认要求提交文件',continueTask:true,adjustmentRequested:false,
           assignments:[],executionMode:'standard',verificationCommands:[]} :
         system.includes('独立设计最小可复现检查') ? {commands:[]} :
@@ -72,6 +73,21 @@ it('validates experiment boundaries and prevents registering public material as 
   const first=await register(dir,config,'discovery',pack);
   await expect(register(dir+'2',config,'holdout',pack,first,'a'.repeat(64))).rejects.toThrow(/重叠/);
   expect(replies).toEqual([]);
+});
+
+it.each([{budgetCny:1,timeoutMs:30000}, {budgetCny:1,timeoutMs:30000,tokenLimit:null}])(
+  'allows an unbounded token total with a fixed time and cost budget %j', async limits => {
+    const f=await register(dir,{...config,conditions:{'same-cost':limits}},'discovery',pack);
+    expect(await runSeries(dir,{profile:fingerprint(f),count:1,capCny:1})).toMatchObject({dispatched:1,graded:1});
+    const {results}=collect(dir,readFreeze(dir));
+    expect(results[0]).toMatchObject({violations:[],artifactAccepted:true,metering:{tokens:360}});
+    expect(replies.map(raw=>JSON.parse(raw).max_tokens)).toEqual([16384,16384]);
+  });
+
+it('still rejects invalid budgets when the total token limit is optional',()=>{
+  for(const change of [{tokenLimit:0},{tokenLimit:-1},{tokenLimit:0.1},{timeoutMs:0},{budgetCny:0}]) {
+    expect(()=>validateExperiment({...config,conditions:{'same-cost':{...budget,...change}}})).toThrow();
+  }
 });
 
 it('pre-registers before dispatch, preserves first submissions and never calls a model on a grade retry',async()=>{

@@ -1,9 +1,16 @@
 // @vitest-environment node
-import { expect, it } from 'vitest';
-import { readCatalog, pilotId } from '../../scripts/swe-pro/catalog';
+import { expect, it, vi } from 'vitest';
+import { readCatalog, pilotId, revision } from '../../scripts/swe-pro/catalog';
 import { commandShell } from '../../server/policy';
 import { verdict } from '../../scripts/swe-pro/docker';
 import { benchmarkModels, benchmarkRig, confirmResponse } from '../../scripts/swe-pro/rig';
+import { report } from '../../scripts/swe-pro/report';
+import { localRig } from '../../scripts/swe-pro/relay';
+import * as workBuddy from '../../server/localWorkBuddy';
+import { FrankensteinDatabase } from '../../server/db';
+import { INITIAL_PROVIDERS } from '../data/initialProviders';
+import { INITIAL_MODELS } from './models';
+import { DEFAULT_RIG } from '../data/anatomicalSlots';
 import { assess, type Attempt } from '../../scripts/swe-pro/assess';
 import { queue } from '../../scripts/swe-pro/series';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -31,16 +38,85 @@ it('keeps verifier failures separate from unresolved patches and refuses conflic
   expect(() => verdict(0, 'Required tests: 0\nRESULT: PASSED', '1')).toThrow();
 });
 
-it('exposes only the four approved model IDs and pins every role to this pool', () => {
-  const allowed = ['kimi-k3.1-pro', 'deepseek-v4.1-flash', 'minimax-m4', 'glm-5.4'];
-  const models = [...allowed, 'glm-5.3', 'kimi-k3.1-pro-preview', 'auto'].map(modelId =>
-    ({ modelId, id: 'wb:' + modelId, providerId: 'wb' }));
-  const selected = benchmarkModels(models, 'wb', models.map(m => m.modelId));
-  expect(selected.map(m => m.modelId)).toEqual(allowed);
-  expect(() => benchmarkModels(models, 'wb', allowed.slice(1))).toThrow();
+const gateway = 'workbuddy-gateway';
+const candidate = (modelId: string, providerId = gateway) => ({ modelId, id: providerId + ':' + modelId, providerId });
+const direct = candidate('deepseek-flash', 'deepseek');
+const allowed = ['minimax-m4', 'glm-5.4'];
+const pool = [direct, ...allowed.map(name => candidate(name))];
+
+it('uses the application default and refuses a gateway substitute for direct Flash', () => {
+  const models = [...pool, ...['deepseek-flash','deepseek-v4.1-flash', 'glm-5.3', 'kimi-k3.1-pro',
+    'kimi-k3.1-pro-preview', 'auto'].map(name => candidate(name))];
+  const selected = benchmarkModels(models, allowed);
+  expect(new Set(selected)).toEqual(new Set(pool));
+  expect(() => benchmarkModels(models.slice(1), allowed)).toThrow();
+  expect(() => benchmarkModels([...models, direct], allowed)).toThrow();
+  expect(() => benchmarkModels(models, allowed.slice(1))).toThrow();
   const roles = Object.values(benchmarkRig(selected));
-  expect(new Set(roles.map(s => s.modelId))).toEqual(new Set(allowed.map(m => 'wb:' + m)));
+  for (const role of roles) expect(role.modelId).toBe(DEFAULT_RIG.assignments[role.slotId].modelId);
   expect(roles.every(s => s.locked && !s.backupModelId)).toBe(true);
+});
+
+it('keeps direct Flash separate from the gateway even without a fingerprint', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pro-routing-'));
+  const db = new FrankensteinDatabase(root, root);
+  try {
+    vi.stubEnv('FRANKENSTEIN_DATA_DIR', root);
+    vi.stubEnv('FRANKENSTEIN_DISABLE_KEYCHAIN', '1');
+    vi.stubEnv('SWE_PRO_FLASH_FINGERPRINT', undefined);
+    vi.stubEnv('SWE_PRO_HEAD', undefined);
+    vi.spyOn(workBuddy, 'loadWorkBuddyModelIds').mockReturnValue(allowed);
+    vi.stubEnv('PRO_TEST_WB', 'gateway-fixture');
+    vi.stubEnv('PRO_TEST_DS', 'direct-fixture');
+    const base = { ...INITIAL_PROVIDERS[2], protocol:'openai-compatible' as const, status:'connected' as const };
+    const wb = { ...base, id:gateway, baseUrl:'http://127.0.0.1:9876/v1', apiKeyRef:'ENV://PRO_TEST_WB' };
+    const ds = { ...base, id:'deepseek', baseUrl:'https://api.deepseek.com/v1', apiKeyRef:'ENV://PRO_TEST_DS' };
+    db.saveModels(pool.map(m => ({ ...INITIAL_MODELS[0], ...m })));
+    db.saveProviders([wb, ds]);
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      const { model } = JSON.parse(String(options.body));
+      const key = new Headers(options.headers).get('authorization');
+      calls.push([url, model, key].join(' '));
+      return new Response('data: ' + JSON.stringify({model,choices:[{}]}) + '\n');
+    });
+    const rig = localRig();
+    expect(JSON.stringify(rig.config)).not.toContain('fixture');
+    for (const { modelId } of pool) {
+      const reply = await rig.relay({ model:modelId, messages:[] }, new AbortController().signal);
+      expect(reply.status).toBe(200);
+    }
+    expect(calls).toEqual(['https://api.deepseek.com/v1/chat/completions deepseek-flash Bearer direct-fixture',
+      ...allowed.map(model => 'http://127.0.0.1:9876/v1/chat/completions ' + model + ' Bearer gateway-fixture')]);
+    await expect(rig.relay({model:'kimi-k3.1-pro', messages:[]}, new AbortController().signal)).rejects.toThrow();
+    expect(calls).toHaveLength(3);
+    db.saveProviders([wb]);
+    expect(() => localRig()).toThrow(/独立渠道/);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    db.close();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
+it('reads past four-model reports separately and validates new three-model reports offline', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pro-report-'));
+  const legacy = ['kimi-k3.1-pro', 'deepseek-v4.1-flash', ...allowed].map(name => candidate(name));
+  const read = (models: typeof pool, past = false) => {
+    const config = { provider:{id:gateway}, models, slots:{head:{modelId:models[0].id}},
+      ...(!past && {deepseekProvider:{id:'deepseek'}}) };
+    writeFileSync(join(root,'plan.json'), JSON.stringify({revision, config, ...(!past &&
+      {flash:{model:'deepseek-flash',url:'https://api.deepseek.com/v1/chat/completions'}})}));
+    return report(root, ids).models;
+  };
+  try {
+    expect(read(legacy, true)).toEqual(legacy.map(m => m.modelId));
+    expect(read(pool)).toEqual(pool.map(m => m.modelId));
+    expect(() => read([...pool, legacy[0]])).toThrow();
+    expect(() => read([candidate('deepseek-flash'), ...pool.slice(1)])).toThrow();
+  } finally { rmSync(root, {recursive:true, force:true}); }
 });
 
 const ids = Array.from({ length: 642 }, (_, i) => 'task-' + i);
@@ -123,12 +199,11 @@ it('archives an unavailable gateway only when no model ever answered and there i
 });
 
 it('changes only the head in a paired trial and rejects any other head selection', () => {
-  const models = ['kimi-k3.1-pro', 'deepseek-v4.1-flash', 'minimax-m4', 'glm-5.4']
-    .map(modelId => ({ id: 'wb:' + modelId, modelId, providerId: 'wb' }));
-  const baseline = benchmarkRig(models);
-  const challenger = benchmarkRig(models, 'deepseek-v4.1-flash');
-  expect(challenger).toEqual({ ...baseline, head: { ...baseline.head, modelId: 'wb:deepseek-v4.1-flash' } });
-  expect(() => benchmarkRig(models, 'auto')).toThrow();
+  const baseline = benchmarkRig(pool);
+  const challenger = benchmarkRig(pool, 'minimax-m4');
+  expect(baseline.head.modelId).toBe(direct.id);
+  expect(challenger).toEqual({ ...baseline, head: { ...baseline.head, modelId: gateway + ':minimax-m4' } });
+  expect(() => benchmarkRig(pool, 'auto')).toThrow();
 });
 
 it('only accepts the official Flash alias for the pinned Flash backend with its matching fingerprint', () => {
@@ -136,9 +211,11 @@ it('only accepts the official Flash alias for the pinned Flash backend with its 
   const frame = (model: string, system_fingerprint?: string) =>
     'data: ' + JSON.stringify({ model, system_fingerprint, choices: [{ delta: { content: 'ok' } }] }) + '\n';
   const exact = frame('deepseek-flash', fingerprint);
-  const flash = 'deepseek-v4.1-flash';
+  const flash = 'deepseek-flash';
   expect(confirmResponse(exact, flash, fingerprint)).toBe(true);
-  expect(confirmResponse(exact, flash)).toBe(false);
+  expect(confirmResponse(exact, flash)).toBe(true);
+  expect(confirmResponse(exact, 'deepseek-v4.1-flash')).toBe(false);
+  expect(confirmResponse(frame('kimi-k3.1-pro'), 'kimi-k3.1-pro')).toBe(false);
   expect(confirmResponse(exact, 'minimax-m4', fingerprint)).toBe(false);
   expect(confirmResponse(exact + frame('deepseek-flash', 'b'.repeat(32)), flash, fingerprint)).toBe(false);
   expect(confirmResponse(frame('deepseek-flash'), flash, fingerprint)).toBe(false);

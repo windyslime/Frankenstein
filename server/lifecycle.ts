@@ -1,7 +1,7 @@
 import { qualifies } from './evidence';
 import { randomUUID } from 'node:crypto';
 import type { TaskRecord, TaskState } from '../src/types/domain';
-import type { FailureCause, RunBoard, RunState } from '../src/types/runtime';
+import type { RunBoard, RunState } from '../src/types/runtime';
 
 export const activeStates: readonly RunState[] = ['Understanding', 'Planning', 'Executing', 'Verifying', 'Reviewing', 'Reworking', 'Replanning'];
 const end: RunState[] = ['Failed', 'Cancelled'];
@@ -75,24 +75,6 @@ export function advance(task: TaskRecord, next: RunState) {
   task.running = !isTerminal(next) && next !== 'AwaitingConfirmation' && !(next === 'Paused' && board.recovery);
   task.paused = next === 'Paused';
   board.ownerPid = task.running ? process.pid : undefined;
-}
-
-const actions: Record<FailureCause, string> = {
-  requirement: '重新确认歧义', context: '补齐项目上下文', planning: '重新拆解任务', implementation: '定向修复并复测',
-  environment: '核对环境后重试', tool: '补充验证工具', model: '切换可用模型或暂停', conflict: '保留原版本并重新核对',
-  permission: '等待权限决定', budget: '等待追加预算',
-};
-export function failure(message: string) {
-  const cause: FailureCause = /费用|预算|budget|token 上限/i.test(message) ? 'budget'
-    : /权限|拒绝|拦截|禁止访问/.test(message) ? 'permission'
-    : /冲突|工作区已变更|版本不一致/.test(message) ? 'conflict'
-    : /上下文|窗口|context[_ ]length|context window/i.test(message) ? 'context'
-    : /歧义|需求|未确认/.test(message) ? 'requirement'
-    : /计划|规划|依赖图/.test(message) ? 'planning'
-    : /找不到命令|command not found|工具缺失|没有可用工具/i.test(message) ? 'tool'
-    : /网络|连接|超时|环境|容器|ECONN|timeout|隔离/i.test(message) ? 'environment'
-    : /模型|API|响应|服务商|HTTP|请求失败|model[_ ]|未获得有效结果/i.test(message) ? 'model' : 'implementation';
-  return { cause, message: message.slice(0, 800), action: actions[cause] };
 }
 
 export function closePending(task: TaskRecord, message: string) {

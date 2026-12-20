@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { fileReading } from './reading';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +29,7 @@ beforeEach(async () => {
   server = createFrankensteinServer({ dataDir: path.join(root, 'data'), defaultWorkspace: workspace });
   requests = [];
   reply = (sys, _, afterTool) => {
-    if (sys.includes('需求助手')) return { goal: '创建入口文件', criteria: ['入口文件存在', '兼容现有脚本'] };
+    if (sys.includes('需求助手')) return { ...fileReading('app.js', '入口文件存在', '兼容现有脚本'), what: '创建入口文件' };
     if (sys.includes('工作台的主控'))
       return {
         message: '分配', continueTask: true, adjustmentRequested: false, assignments: [],
@@ -123,6 +124,7 @@ it('records actual sources and tools per role, keeps blind review isolated and s
   const task = await start();
   expect(task.state, JSON.stringify(task.runtime?.errors)).toBe('已完成');
   const log = task.runtime?.roleRequests ?? [];
+  expect(log.slice(0, 2).map(row => row.operation)).toEqual(['alignment/extract', 'alignment/review']);
   expect(log.length).toBeGreaterThan(0);
   expect(new Set(log.map(entry => entry.id)).size).toBe(log.length);
   // Prompt text and reasoning are never part of the UI-facing request log.

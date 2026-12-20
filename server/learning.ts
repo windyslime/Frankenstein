@@ -1,20 +1,20 @@
 import type { CandidateReport, ModelConfig, TaskRecord } from '../src/types/domain';
 import type { ModelProfile, Observation, PairProfile, Reliability } from '../src/types/learning';
-import { inferTaskRequiredSkills } from './scoring';
-import { failure } from './lifecycle';
-import { informational } from './proof';
-import { requiredProof, supportsCheck } from './delivery';
-import { checkEvidence } from './evidence';
+import { requiredSkillsFor } from './scoring';
+import { applicableEvidence, decideChecks, matchesTarget } from './proof';
+import { checkEvidence, qualifies, recordedChecksMatch } from './evidence';
+import type { FrozenRequirement } from '../src/types/runtime';
+import { commandBlocker } from './failures';
 
 export const minimumSamples = 10;
 export const modelVersion = (m: ModelConfig) => [m.providerId, m.modelId, m.version || 'unspecified'].join('/');
 export function categoryOf(task: TaskRecord) {
   const board = task.runtime!;
-  const checks = board.requirement?.acceptance.length ?? 0;
+  const checks = board.requirement?.acceptance.reduce((sum,row) => sum + (row.checks?.length ?? 1), 0) ?? 0;
   return {
-    category: inferTaskRequiredSkills(task.mode, board.originalRequest, 'right_arm')[0] ?? task.mode,
-    difficulty: board.nodes.length >= 3 || checks >= 8 || board.originalRequest.length > 3000 ? 'complex' :
-      checks > 2 || board.originalRequest.length > 200 ? 'standard' : 'simple',
+    category: requiredSkillsFor(task, 'right_arm')[0] ?? 'unknown',
+    difficulty: board.nodes.length >= 3 || checks >= 8 || board.requirement?.routing?.highRisk ? 'complex' :
+      checks > 2 ? 'standard' : 'simple',
   };
 }
 
@@ -112,34 +112,42 @@ export function objective(report: CandidateReport, task:TaskRecord) {
           workspaceRevision:report.workspaceRevision,verifiedAt:report.verifiedAt})) return null;
     } catch {return null;}
   }
-  let covered=0;
+  let complete = true;
   for (const ac of criteria) {
-    const kind=ac.requires ?? requiredProof(ac.text);
-    const applicable=report.evidence.filter(e=>{
-      if (!e.digest || e.candidateId!==report.id || e.blocked || e.requirementVersion!==task.runtime?.requirementVersion)
-        return false;
-      if (e.kind==='assertion' && e.criterion===ac.id && e.validator)
-        return supportsCheck(ac,[{...e,ok:true}],[e.id],false);
-      if (e.kind!=='command' || kind!=='command' || informational(e.label) || e.exitCode===undefined ||
-          e.exitCode<0 || [124,126,127,130].includes(e.exitCode)) return false;
-      return supportsCheck(ac,[{...e,ok:true,exitCode:0}],[e.id]);
-    });
-    if (!applicable.length) continue;
-    if (applicable.some(e=>!e.ok || (e.kind==='command' && e.exitCode!==0))) return false;
-    covered++;
+    const measured = ac.checks;
+    if (!measured?.length) return null;
+    const records = report.evidence.filter(e => e.digest && e.candidateId === report.id && !e.blocked &&
+      e.requirementVersion === task.runtime?.requirementVersion);
+    const rows = decideChecks(ac, records, records.map(e => e.id), report.visualReview);
+    for (const check of measured) {
+      const row = rows.find(r => r.id === check.id);
+      if (!row || row.status === 'notApplicable') continue;
+      // A verdict is meaningful for a command or a machine measurement only.
+      if ((check.kind !== 'command' && check.kind !== 'assertion') ||
+          ('visualReview' in check && check.visualReview) ||
+          !records.some(e => matchesTarget(check, ac.id, e))) { complete = false; continue; }
+      if (row.status === 'failed') return false;
+      if (row.status !== 'passed') complete = false;
+    }
   }
-  return covered===criteria.length ? true : null;
+  return complete ? true : null;
 }
 
 // A missing verdict, expired process or permission refusal describes the
 // environment. Never train the router or downgrade a recipe on that basis.
-export function measurableOutcome(report: CandidateReport) {
+export function measurableOutcome(report: CandidateReport, requirement?: FrozenRequirement) {
   if (report.deferred || !report.evidence.length) return false;
-  if (report.evidence.some(e => e.blocked || (e.kind === 'command' &&
-      (e.exitCode === undefined || e.exitCode < 0 || [124,126,127,130].includes(e.exitCode))))) return false;
+  if (requirement?.schemaVersion === 2 && report.passed)
+    return qualifies(report, requirement.acceptance, requirement.version);
+  const applicable = applicableEvidence(report.evidence, requirement?.acceptance ?? report.checks, report.visualReview);
+  if (applicable.some(e => e.blocked || (e.kind === 'command' && commandBlocker(e.exitCode)))) return false;
   const first = report.evidence[0];
   if (!first.verifiedAt || !first.workspaceRevision || !first.requirementVersion) return false;
   try {
+    if (requirement?.schemaVersion === 2 && (!report.verifiedAt || !report.workspaceRevision ||
+        report.requirementVersion !== requirement.version ||
+        new Set(report.evidence.map(e => e.id)).size !== report.evidence.length ||
+        !recordedChecksMatch(report, requirement.acceptance))) return false;
     return checkEvidence(report.evidence, {
       candidateId:report.id, workspaceRevision:report.workspaceRevision ?? first.workspaceRevision,
       verifiedAt:report.verifiedAt ?? first.verifiedAt, requirementVersion:report.requirementVersion ?? first.requirementVersion,
@@ -152,7 +160,7 @@ export function observe(task: TaskRecord, models: ModelConfig[]): Observation[] 
   const date = board.updatedAt;
   const rows: Observation[] = [];
   for (const report of task.delivery?.candidates ?? []) {
-    if (!measurableOutcome(report)) continue;
+    if (!measurableOutcome(report, board.requirement)) continue;
     const matches = models.filter(m => report.authorIds?.length
       ? report.authorIds.includes(m.id) : report.authors?.includes(m.modelId));
     const execution = matches.length===1 && report.authors?.length === 1 && report.kind !== 'fusion' &&
@@ -162,10 +170,11 @@ export function observe(task: TaskRecord, models: ModelConfig[]): Observation[] 
     for (const model of [execution, review]) {
       if (!model) continue;
       const reviewer = model === review;
-      if (!attributable(task,model,op=>reviewer ? op==='blind/'+report.id :
+      const reviewOperation = (op: string) => op === 'blind/' + report.id || op === 'blind/' + report.id + '/supplement';
+      if (!attributable(task,model,op=>reviewer ? reviewOperation(op) :
           op.startsWith('execute/'+report.wave+'/'))) continue;
       const usage = task.ledger.filter(e => e.runId === board.runId && e.modelId === model.id &&
-        e.operation === 'blind/' + report.id);
+        e.operation && reviewOperation(e.operation));
       const accepted = reviewer ? report.reviewAccepted : report.passed;
       if (reviewer && accepted === undefined) continue;
       rows.push({
@@ -178,7 +187,7 @@ export function observe(task: TaskRecord, models: ModelConfig[]): Observation[] 
           ? null : usage.reduce((s,e)=>s+e.costCny!,0)) : report.costCny ?? null,
         elapsed: reviewer ? report.reviewDurationMs ?? null : report.durationMs ?? null,
         checks: Object.fromEntries(report.checks.map(c=>[c.id,c.met])), reworks:report.wave-1,
-        defects: report.blockers.map(b=>failure(b).cause), window:model.effectiveContextTokens, date,
+        defects: report.passed ? [] : [report.failureCause ?? 'unknown'], window:model.effectiveContextTokens, date,
       });
       if (reviewer && measured === null) rows.pop();
     }

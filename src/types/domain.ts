@@ -1,3 +1,4 @@
+import type { DecisionContract, VerificationCheck } from './verification';
 import type { EvidenceBinding, ExecutionPreferences, Intent, RunBoard } from './runtime';
 
 export type WorkMode = 'frankenstein' | 'shangyang';
@@ -130,6 +131,8 @@ export interface ModelConfig extends ModelPrices {
   };
   maxContextTokens: number;
   effectiveContextTokens: number;
+  /** Per-response ceiling reported by the provider, separate from the total context. */
+  maxOutputTokens?: number;
   maxConcurrency: number;
   priceSource?: 'manual' | 'catalog';
   benchTokPerSec: number;
@@ -140,6 +143,7 @@ export interface ModelConfig extends ModelPrices {
 export interface ProviderConfig {
   id: string;
   name: string;
+  gateway?: 'workbuddy';
   /** Runtime only. The daemon supplies this for locally restricted gateways. */
   allowedModelIds?: readonly string[];
   protocol: ProviderProtocol;
@@ -260,22 +264,46 @@ export interface PatchCardPayload {
 
 export type DeliveryMode = 'fast' | 'standard' | 'cooperate' | 'compete';
 
+export interface CompetitionMeasurement {
+  id: string;
+  label: string;
+  direction: 'max' | 'min';
+  samples: number;
+  value: number;
+  feedback: string;
+}
+
 export interface Evidence extends Partial<EvidenceBinding> {
+  /** Issued by the registered verifier and covered by the command evidence digest. */
+  measurement?: CompetitionMeasurement;
   digest?: string;
   truncated?: boolean;
   jsonAttempted?: boolean;
+  observation?: import('./verification').Observation;
+  checkIds?: string[];
+  target?: string;
+  entry?: string;
+  operation?: 'create' | 'modify';
+  command?: string;
+  expectedExitCode?: number;
+  probe?: import('./verification').ProbeSpec;
+  page?: Extract<VerificationCheck, { entry: string }>;
+  rule?: 'noCommands';
   id: string;
   kind: 'diff' | 'command' | 'browser' | 'document' | 'workflow' | 'history' | 'assertion';
   recipe?: string;
-  validator?: 'api' | 'performance' | 'data' | 'spatial' | 'interaction' | 'desktop' | 'viewport';
+  validator?: import('./verification').ProbeSpec['kind'];
   criterion?: string;
   label: string;
   log: string;
   ok: boolean;
   screenshot?: string;
+  reviewPreview?: true;
   replay?: boolean;
+  frameRatio?: number;
   historyOf?: { revision: string; candidate: string; failedCommands: string[] };
   blocked?: boolean;
+  blockedBy?: 'permission' | 'environment';
   exitCode?: number;
   durationMs?: number;
 }
@@ -286,11 +314,16 @@ export interface AcceptanceCheck extends Partial<EvidenceBinding> {
   met: boolean;
   status?: 'passed' | 'failed' | 'unverified' | 'blocked' | 'notApplicable';
   requires?: Evidence['kind'] | 'replay';
+  checks?: VerificationCheck[];
+  readings?: number[];
+  checkResults?: { id: string; reason?: string; status: NonNullable<AcceptanceCheck['status']>; evidence: string[]; anyOf?: string }[];
   evidence?: string[];
   reason?: string;
 }
 
 export interface CandidateReport {
+  failureCause?: import('./runtime').FailureCause;
+  retryable?: boolean;
   lane?: 'main' | 'secondary' | 'fusion';
   reviewTokens?: number;
   reviewCostCny?: number | null;
@@ -331,6 +364,7 @@ export interface CompetitionRound {
 }
 
 export interface Delivery {
+  executionPath?: import('./runtime').RunBoard['executionPath'];
   rounds?: CompetitionRound[];
   mode: DeliveryMode;
   tier: PermissionTierId;
@@ -339,6 +373,8 @@ export interface Delivery {
   fusion?: boolean;
   candidates: CandidateReport[];
   selected?: string;
+  /** A selected draft can be inspected or resumed without changing the project. */
+  published?: boolean;
   stop?: string;
 }
 
@@ -464,6 +500,8 @@ export interface DiffFileEvidence {
 }
 
 export interface LedgerEvent {
+  // Reservation for reconstructing a node quota. Never a provider charge.
+  reservedCostCny?: number;
   candidateId?: string;
   slotId?: AnatomicalSlotId;
   latencyMs?: number;
@@ -495,7 +533,7 @@ export interface TaskBrief {
   goal: string;
   scope: string;
   acceptanceCriteria: AcceptanceCheck[];
-  confirmedDecisions: { id: string; text: string; source: string; time: string }[];
+  confirmedDecisions: { kind?: 'plan' | 'confirmation' | 'clarification'; id: string; text: string; source: string; time: string }[];
   openQuestions: string[];
 }
 
@@ -528,7 +566,7 @@ export interface TaskRecord {
   spentCny: number;
   budgetCny: number;
   workflowVersion?: 2;
-  alignment?: { request: string; itemId: string; confirmed: boolean; workspace: string;
+  alignment?: Partial<DecisionContract> & { request: string; itemId: string; confirmed: boolean; workspace: string;
     intent?: Intent; version?: number; digest?: string; workspaceRevision?: string };
   runtime?: RunBoard;
   preferences?: ExecutionPreferences;

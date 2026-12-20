@@ -6,10 +6,10 @@ import type {
     TaskSlotAssignment
 } from '../src/types/domain';
 import {
-    getCharacterSkillPrior, inferTaskRequiredSkills, rankModelsForSlotOrSkills
+    getCharacterSkillPrior, requiredSkillsFor, rankModelsForSlotOrSkills
 } from './scoring';
 
-import { nowTimeStr, resolveModelFromPool, pickBestModelForCapability, explicitlyAssigned, globalAssignment, isSlotPinned, customRoleSlug } from './routing';
+import { nowTimeStr, resolveModelFromPool, pickBestModelForCapability, isSlotPinned, customRoleSlug } from './routing';
 import type { AgentRuntime } from './agentRuntime';
 
 export function applySlotAssignmentList(this: AgentRuntime,
@@ -36,22 +36,18 @@ export function applySlotAssignmentList(this: AgentRuntime,
   if (assignments.length === 0) {
     return { error: null, appliedCount: 0, summaries: [] };
   }
-  const userText = task.runtime?.requirement?.request ?? [...task.stream].reverse().find(item => item.kind === 'user')?.content ?? '';
-  // The v2 workflow has a confirmed requirement and only persists a global
-  // assignment after the user explicitly named that role and model. Legacy
-  // replay callers have no requirement board and already gate persistGlobal.
-  const v2 = task.workflowVersion === 2 && !!task.runtime?.requirement;
-  const persistGlobal = options?.persistGlobal === true && (!v2 || assignments.every(a => {
-    const m = resolveModelFromPool(a.modelId,candidatePool);
-    return m && globalAssignment(userText,a.slotId,m);
-  }));
-  const requestSource = options?.source ?? (persistGlobal ? 'user' : 'coordinator');
+  const live = task.workflowVersion === 2;
+  const requestSource = options?.source ?? 'coordinator';
+  // Only a frozen user choice can change the shared rig. Planner suggestions
+  // are task-scoped even if their reason mentions a global change.
+  const confirmed = task.runtime?.requirement?.routing?.assignments ?? [];
   const slots = this.db.getRigSlots();
   const models = this.db.getModels();
   const rawScores = this.routingScores(task);
   const resolvedChanges: {
     slotId: AnatomicalSlotId;
     source: TaskSlotAssignment['source'];
+    persistGlobal: boolean;
     model: ModelConfig;
     reason: string;
     matchedSkills: ActionSkillId[];
@@ -62,17 +58,20 @@ export function applySlotAssignmentList(this: AgentRuntime,
     const slot = slots[assignment.slotId];
     if (!slot) continue;
     const matched = resolveModelFromPool(assignment.modelId, candidatePool);
-    const named = matched && explicitlyAssigned(userText, assignment.slotId, matched);
-    const source = named ? 'user' : requestSource === 'user' ? 'coordinator' : requestSource;
-    if (isSlotPinned(task, slot) && (skipLockedSilently || (!named && !slot.locked))) continue;
+    const choice = confirmed.find(a => a.slotId === assignment.slotId);
+    if (live && requestSource === 'user' && (!choice || choice.modelId !== matched?.id))
+      return { error:'分配与已确认的模型编号不一致', appliedCount:0, summaries:[] };
+    if (live && requestSource !== 'user' && choice) continue;
+    const source = requestSource;
+    const persistGlobal = live ? source === 'user' && choice?.scope === 'global' : options?.persistGlobal === true;
     if (slot.locked) {
-      if (requestSource !== 'user') continue;
+      if (skipLockedSilently || matched?.id === slot.modelId) continue;
       return {
         error: '分工调整未应用，涉及已锁定角色。请先在分工页解锁对应角色。',
-        appliedCount: 0,
-        summaries: [],
+        appliedCount: 0, summaries: [],
       };
     }
+    if (isSlotPinned(task, slot) && (skipLockedSilently || source !== 'user')) continue;
     if (persistGlobal && slot.modelId !== originalSlots[assignment.slotId].modelId) {
       return {
         error: '分工配置在规划期间已更新，请重新发送调整要求。',
@@ -95,7 +94,7 @@ export function applySlotAssignmentList(this: AgentRuntime,
       precomputed?.skills ??
       (assignment.requiredSkills && assignment.requiredSkills.length > 0
         ? assignment.requiredSkills
-        : inferTaskRequiredSkills(task.mode, task.brief.goal, assignment.slotId));
+        : requiredSkillsFor(task, assignment.slotId));
     const ranking = rankModelsForSlotOrSkills({
       pool: candidatePool, rawScores, requiredSkills: skills, slotId: assignment.slotId,
     });
@@ -116,7 +115,7 @@ export function applySlotAssignmentList(this: AgentRuntime,
         (source === 'user' && (existing?.source !== 'user' || existing.modelId !== matched.id))) {
       resolvedChanges.push({
         slotId: assignment.slotId,
-        source,
+        source, persistGlobal,
         model: matched,
         reason: assignment.reason,
         matchedSkills: skills,
@@ -129,6 +128,7 @@ export function applySlotAssignmentList(this: AgentRuntime,
     return { error: null, appliedCount: 0, summaries: [] };
   }
 
+  const persistGlobal = resolvedChanges.some(c => c.persistGlobal);
   const updatedTask: TaskRecord = {
     ...task,
     stream: [...task.stream],
@@ -157,13 +157,12 @@ export function applySlotAssignmentList(this: AgentRuntime,
       updatedAtTurn: task.turnCount,
     };
 
-    if (persistGlobal) {
+    if (change.persistGlobal) {
       slots[slot.id] = {
         ...slots[slot.id],
         modelId: change.model.id,
         usedContextTokens: 0,
       };
-      originalSlots[slot.id] = { ...slots[slot.id] };
     }
 
     updatedTask.roleProfiles = updatedTask.roleProfiles.map((profile) =>
@@ -191,7 +190,7 @@ export function applySlotAssignmentList(this: AgentRuntime,
         reason: change.reason,
         matchedSkills: change.matchedSkills,
         matchScore: change.matchScore,
-        scope: persistGlobal ? 'global' : 'task',
+        scope: change.persistGlobal ? 'global' : 'task',
       },
     });
     summaries.push(`${roleTitle}：${previousModelName} → ${change.model.name}`);
@@ -209,13 +208,14 @@ export function applySlotAssignmentList(this: AgentRuntime,
   };
   updatedTask.ledger.push(event);
   if (persistGlobal) {
-    if (v2) {
+    if (live) {
       const profile = updatedTask.runtime!.strategyProfile;
       if (updatedTask.runtime!.configuration !== configuration(this.db, task, undefined, profile))
         throw new Error('全局配置已经变化，未覆盖较新的设置');
-      updatedTask.runtime!.configuration = configuration(this.db, updatedTask, slots, profile);
+      updatedTask.runtime = { ...updatedTask.runtime!, configuration:configuration(this.db, updatedTask, slots, profile) };
     }
     this.db.saveTaskAndRigSlots(updatedTask, slots, event);
+    for (const change of resolvedChanges) if (change.persistGlobal) originalSlots[change.slotId] = { ...slots[change.slotId] };
   } else {
     this.db.saveTask(updatedTask);
     this.db.appendAuditEvent(task.id, event);
@@ -274,7 +274,7 @@ export function registerCustomRole(this: AgentRuntime, params: {
   const effectiveSkills =
     requiredSkills && requiredSkills.length > 0
       ? requiredSkills
-      : inferTaskRequiredSkills(task.mode, `${roleTitle} ${reason}`, mappedSlot);
+      : requiredSkillsFor(task, mappedSlot);
 
   const explicitModel =
     modelId && modelId.toLowerCase() !== 'auto'

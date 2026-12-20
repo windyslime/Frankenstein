@@ -72,6 +72,7 @@ interface NewModelInput {
 
 interface NewProviderInput {
   name: string;
+  gateway?: ProviderConfig['gateway'];
   protocol: ProviderProtocol;
   baseUrl: string;
   apiKeyRef: string;
@@ -979,6 +980,7 @@ export const useAppStore = create<AppState>()(
         const created: ProviderConfig = {
           id,
           name: input.name,
+          gateway: input.gateway,
           protocol: input.protocol,
           baseUrl: input.baseUrl,
           apiKeyRef: input.apiKeyRef,

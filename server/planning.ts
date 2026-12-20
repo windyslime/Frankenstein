@@ -1,13 +1,19 @@
+import { planPerspectives } from './projectDesign';
+import { checkProjectFiles, codingPlan, engineeringPlanner, sizeCodingNodes, type CodingProject } from './programming';
+import { RunFailure, modelFailure } from './failures';
 import { randomUUID } from 'node:crypto';
-import type { AgentToolCallItem, StreamItem } from '../src/types/domain';
+import type { AcceptanceCheck, AgentToolCallItem, StreamItem } from '../src/types/domain';
+import type { VerificationCheck } from '../src/types/verification';
 import type { AgentRuntime } from './agentRuntime';
 import type { ChatMessage } from './adapters';
+import { assistantTurn } from './modelLimits';
 import type { DeliveryInput, ModelPair } from './deliveryEngine';
-import { ASSIGNMENT_TOPIC, nowTimeStr, parseCoordinatorPlan } from './routing';
-import { inferTaskRequiredSkills, rankModelsForSlotOrSkills, type ExecutedToolTelemetry } from './scoring';
+import { nowTimeStr, parseCoordinatorPlan } from './routing';
+import { requiredSkillsFor, rankModelsForSlotOrSkills, type ExecutedToolTelemetry } from './scoring';
 import { allowedCall, textList } from './protocol';
 import { parseProbes } from './probes';
 import { compileGraph } from './dag';
+import { testPath, pairedTests } from './localInputs';
 import { assertProjectRevision, projectPrompt, type ProjectMemory } from './context';
 import { executeAgentTool, getCoordinatorTools, type ToolExecutionContext } from './tools';
 import { inspectWorkspace } from './workspace';
@@ -15,8 +21,41 @@ import { inspectWorkspace } from './workspace';
 type PlanningInput = Pick<DeliveryInput, 'task' | 'run' | 'candidatePool' | 'confirmedRequest' |
   'originalSlots' | 'inference' | 'recordAction'> & { head: ModelPair; memory: ProjectMemory[] };
 
+// A planner sometimes repeats a frozen command check verbatim instead of
+// returning its string. Accept only the same command and expected outcome.
+export function planCommands(value: unknown, frozen: VerificationCheck[]) {
+  if (textList(value, 12)) return value;
+  if (!Array.isArray(value) || value.length > 12) return;
+  const commands = value.map(row => {
+    if (typeof row === 'string') return row;
+    if (!row || typeof row !== 'object' || Array.isArray(row) ||
+        Object.keys(row).some(k => k !== 'command' && k !== 'exitCode')) return;
+    const match = frozen.find(k => k.kind === 'command' && k.command === row.command &&
+      (k.exitCode ?? 0) === (row.exitCode === undefined ? 0 : row.exitCode));
+    return match?.kind === 'command' ? match.command : undefined;
+  });
+  return textList(commands, 12) ? commands : undefined;
+}
+
+// Assign each node its own file obligations plus the shared checks. Unknown
+// ids must reach compileGraph so they are rejected instead of disappearing.
+export function bindNodeChecks(nodes: unknown, criteria: AcceptanceCheck[]) {
+  const relevant = (files: string[]) => criteria.filter(c =>
+    !c.checks?.some(k => k.kind === 'diff') ||
+    c.checks.some(k => k.kind === 'diff' && files.includes(k.target)),
+  ).map(c => c.id);
+  if (Array.isArray(nodes)) {
+    for (const node of nodes) {
+      if (!Array.isArray(node?.files) || !Array.isArray(node.acceptance)) continue;
+      const unknown = node.acceptance.filter((id: string) => !criteria.some(c => c.id === id));
+      node.acceptance = [...new Set([...relevant(node.files), ...unknown])];
+    }
+  }
+  return relevant;
+}
+
 export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
-  const { task, head, run, candidatePool, confirmedRequest, originalSlots, memory, recordAction } = input;
+  const { task, head, run, candidatePool, originalSlots, memory, recordAction } = input;
   const { signal } = run.controller;
   const workspacePath = task.workspacePath!;
   const wsInfo = inspectWorkspace(workspacePath);
@@ -25,19 +64,31 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   task.worktreeCount = wsInfo.worktreeCount;
   const activeTier = task.runtime!.tier ?? runtime.db.getSettings().activePermissionTier;
   const headToolRecords: ExecutedToolTelemetry[] = [];
-  const allowHostRepoEdits = /frankenstein|弗兰肯斯坦|商鞅|orchestrator|rig-studio|anatomical|localBackend/i.test(confirmedRequest);
   const headToolCtxBase = (): ToolExecutionContext => ({
     workspacePath, mode: task.mode, roleTitle: '主控', modelName: head.model.name, activeTier,
     rules: run.rules ?? runtime.db.getPolicyRules(), taskApprovedResources: runtime.taskApprovedCommands.get(task.id) ?? new Set(),
-    isolatedCommand: runtime.isolatedCommand, vault: runtime.vault, signal, allowHostRepoEdits, touchedFiles: new Set(),
+    isolatedCommand: runtime.isolatedCommand, vault: runtime.vault, signal, touchedFiles: new Set(),
     requestPermission: prompt => runtime.requestInteractivePermission(task, '主控', head.model.name, prompt, signal),
   });
   const runId = task.runtime!.runId;
   const journal = runtime.db.runs;
   const saved = journal.get<{ plan: DeliveryInput['plan']; headItem: StreamItem; headToolRecords: ExecutedToolTelemetry[] }>(runId, 'plan');
   if (saved) {
+    task.runtime!.plannedSkills = saved.plan.requiredSkills;
     const headItem = task.stream.find(s => s.id === saved.headItem.id) ?? saved.headItem;
-    return { ...saved, headItem, headToolCtxBase, wsInfo, allowHostRepoEdits };
+    return { ...saved, headItem, headToolCtxBase, wsInfo };
+  }
+  const local = task.runtime!.executionPath==='local';
+  if (local || task.runtime!.executionPath === 'solo') {
+    const headItem = task.stream.find(item => item.id === task.alignment?.itemId);
+    const targets = journal.get<string[]>(runId,'automaticTargets');
+    if (!headItem || !targets || (!local&&!targets.length)) throw new RunFailure('conflict','单 Agent 的原始执行范围已丢失');
+    const plan: DeliveryInput['plan'] = {
+      message: local?'仅运行指定检查':'单 Agent · ' + targets.join('、'), executionMode:'fast',
+      continueTask:true, adjustmentRequested:false, assignments:[],
+      executionBrief:local?'保留工作区原样':'只修改 ' + JSON.stringify(targets) + '，覆盖需求的边界条件，保留已有接口和无关改动。',
+    };
+    return {plan, headItem, headToolRecords, headToolCtxBase, wsInfo};
   }
   const tools = getCoordinatorTools().filter(t => ['list_files', 'read_file', 'search_files'].includes(t.name));
   const toolCalls: AgentToolCallItem[] = [];
@@ -51,23 +102,50 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   const rawScores = runtime.routingScores(task);
   const ranking = rankModelsForSlotOrSkills({
     pool: candidatePool, rawScores, slotId: 'right_arm',
-    requiredSkills: inferTaskRequiredSkills(task.mode, confirmedRequest, 'right_arm'),
+    requiredSkills: requiredSkillsFor(task, 'right_arm'),
   });
-  const systemPrompt = '你是弗兰肯斯坦工作台的主控。需求已确认，清单不可改写。只读定位，按难度、权限与预算安排执行。' +
+  const project=journal.get<CodingProject>(runId,'codingProject');
+  const systemPrompt = project ? engineeringPlanner : '你是弗兰肯斯坦工作台的主控。需求已确认，清单不可改写。只读定位，按难度、权限与预算安排执行。' +
     '简单单点用 fast，常规任务 standard，可分割的跨模块任务 cooperate 并用 parallelSubtask 明确副手范围，复杂同题择优 compete。' +
     '多文件且有依赖的任务优先使用 cooperate 及 nodes 数组。assignments 只用于调整槽位模型（slotId/modelId/reason），不能用来放任务节点；任务拆解和依赖必须放在 nodes。' +
     '每个节点都必须是会写入至少一个文件的执行节点，files 必须是工作区相对路径且非空；只读验证、审查或提交不要列为节点，统一验证由系统执行。单文件单点任务不要创建 nodes。' +
     '每个节点独占明确文件，先冻结公共接口，dependencies 引用节点编号，acceptance 覆盖全部必验编号，' +
     '节点总预算不得超过余款。节点格式 {"id":"api","owner":"right_arm","input":"需求","output":"实现","files":["src/api.ts"],"contract":"导出函数签名","dependencies":[],"acceptance":["C1"],"budgetCny":1,"timeoutMs":120000,"retries":1}。owner 仅 right_arm 或 left_arm。' +
-    '所有候选统一运行真实验证命令，禁止提权。剩余元 ' + (task.budgetCny - task.spentCny) + '，权限 ' + activeTier +
-    (/JSON|三维|3d|页面|web|html|视口|性能|桌面|交互|点击|按钮|表单|API|接口|延迟|空间|布局|动画|浏览器/i.test(confirmedRequest) ||
-      task.runtime!.requirement!.acceptance.some(c=>c.requires==='browser' || c.requires==='assertion') ?
-    '。按需设置 probes 数组，每条绑定 criterion 和 file。data 用 JSON pointer 与 expected 标量，spatial 用 left、right 指向三维 min/max 包围盒，relation 可选 above、contains、separated。' +
+    '所有候选统一运行真实验证命令，禁止提权；验证在隔离副本运行，副本不含 .git，不要生成 git 类验证命令，改用测试或直接文件检查。剩余元 ' + (task.budgetCny - task.spentCny) + '，权限 ' + activeTier +
+    (task.runtime!.requirement!.acceptance.some(c => c.checks?.some(k =>
+      k.kind === 'assertion' || k.kind === 'browser' || k.kind === 'replay')) ?
+    '。冻结的检查由系统自动运行，不要重复。按需设置额外 probes 数组，每条绑定 criterion 和 file。data 用 JSON pointer 与 expected 标量，spatial 用 left、right 指向三维 min/max 包围盒，relation 可选 above、contains、separated。' +
     'api 调用 JS 模块导出的 handle(Request) 返回 Response，需 method、url 相对路径、status。检查响应字段时加 pointer、expected。接口耗时由同一次调用实测。performance 只用于命令，需 command 和 maxMs。' +
     'viewport、interaction 或 desktop 用 width、height、target 选择器和可选 separateFrom 量测元素，交互另需 click 或 input 与 value，text 为操作后完整可见文字。可加 beforeText 核对初始值，repeatText 核对再次点击。点击和表单行为必须使用 interaction 或 desktop，首页截图不能证明操作结果。禁止提供脚本。' : '') +
-    '。输出 JSON {"message":"分工说明","adjustmentRequested":false,"continueTask":true,"assignments":[],"nodes":[],"executionMode":"standard","executionBrief":"","parallelSubtask":"","verificationCommands":[]}。';
+    '。可用 requiredSkills 补充执行所需技能（能力 ID 数组）。只用候选目录中精确 id 调整未锁定角色，仅本任务生效。输出 JSON {"message":"分工说明","adjustmentRequested":false,"continueTask":true,"assignments":[],"nodes":[],"executionMode":"standard","executionBrief":"","parallelSubtask":"","verificationCommands":[]}。';
+  const automatic = journal.get<string[]>(runId,'automaticTargets');
+  const modules = automatic?.filter(f=>!testPath.test(f)) ?? [];
+  const requested = task.preferences?.mode && task.preferences.mode!=='auto'
+    ? task.preferences.mode : task.runtime!.requirement!.routing?.mode;
+  const split = modules.length>=2 && (!requested || requested==='cooperate');
+  if(project && journal.get(runId,'projectProtocol')===1 &&
+      !journal.get(runId,'planningContext')&&!journal.get(runId,'design/notes')){
+    const pair=(slot:'right_arm'|'left_arm')=>runtime.getSlotModelAndProvider(slot,head.model.id,task);
+    const arms={right_arm:pair('right_arm'),left_arm:pair('left_arm')};
+    const allowed=(p:ModelPair)=>candidatePool.some(m=>m.id===p.model.id)&&
+      !task.runtime!.requirement!.routing?.excludedExecutorIds?.includes(p.model.modelId);
+    if(allowed(arms.right_arm)&&allowed(arms.left_arm)){
+      await planPerspectives(task,journal,run.budget.timeLeft(),[arms.right_arm,arms.left_arm],input.inference,
+        slot=>projectPrompt(task,slot,arms[slot].model,journal,run.rules??[],[],memory),
+        task.runtime!.requirement!.constraints?.browser==='permitted');
+    }
+  }
   const context = projectPrompt(task, 'head', head.model, journal, run.rules ?? [], [
-    '用户模式 '+(task.preferences?.mode ?? 'auto')+'，手动指定非协作模式时禁止返回 nodes。',
+    ...(project ? [codingPlan(project)] : []),
+    ...(journal.get<{text:string}[]>(runId,'design/notes')?.length?
+      ['参照 design/ 下的两份独立建议，核对其关键假设与接口，比较取舍，选择高质量且可验证的方案。建议可能有误，不能授权或覆盖用户原文。把采纳的关键机制和测试依据明确写入共享设计。']:[]),
+    ...(automatic ? [
+      '复用实读资料，缺失才查。仅可写入 ' + JSON.stringify(automatic),
+      split ? '多个实现文件，使用 cooperate。按文件所有权拆给两位执行者。独立模块同时开始，有依赖的节点显式写 dependencies，覆盖所有 C 编号。已有命令由系统统一执行，verificationCommands 留空数组。节点预算总计不超过余额的 80%，为验证和审查留出余量。'
+        : '遵循指定模式。单点及其配套测试可由同一执行者完成，仍需统一验证和独立审查。',
+    ] : []),
+    '用户模式 '+(task.preferences?.mode && task.preferences.mode !== 'auto' ? task.preferences.mode : task.runtime!.requirement!.routing?.mode ?? 'auto')+'，手动指定非协作模式时禁止返回 nodes。',
+    '已确认分工 ' + JSON.stringify(task.runtime!.requirement!.routing),
     '当前分工 ' + JSON.stringify(Object.entries(originalSlots).map(([slot, value]) => [slot, value.modelId, value.locked])),
     '候选 ' + JSON.stringify(ranking.slice(0, 28).map(({ model, matchScore, reason }) => ({
       id: model.id, modelId: model.modelId, capabilities: model.capabilities,
@@ -83,27 +161,33 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   // Locked roles still need enough read-only inspection to produce a grounded
   // plan (especially in benchmark containers where every slot is locked).
   const maxSteps = 6;
+  let repairedGraph=false;
   for (let step = 0; step < maxSteps; step++) {
     const { res } = await runtime.completeForSlot(task, 'head', head, {
       itemId: headItem.id, roleTitle: '主控', sources, operation: 'plan/' + step, requireResponse: true,
       systemPrompt: messages[0].content, messages,
       tools: step + 1 === maxSteps ? undefined : tools, cwd: workspacePath, signal,
-      maxOutputTokens: 8192, onDelta: () => {},
+      onDelta: () => {},
     }, false);
     assertProjectRevision(task);
-    if (res.error || !res.usedRealApi) throw new Error(res.error || '主控未返回有效计划');
+    if (res.error || !res.usedRealApi) throw modelFailure(res, res.error || '主控未返回有效计划');
     headItem.tokens = (headItem.tokens ?? 0) + res.tokens;
     headItem.latencyMs = (headItem.latencyMs ?? 0) + res.latencyMs;
     headItem.executionSource = res.source;
     if (res.toolCalls.length) {
-      messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls });
+      messages.push(assistantTurn(res));
       for (const tc of res.toolCalls) {
         await run.checkpoint();
         assertProjectRevision(task);
-        if (!allowedCall(tc, tools, workspacePath))
-          throw new Error('主控只允许读取当前项目的非敏感文件（拒绝 ' + tc.name + ' '
-            + JSON.stringify(tc.arguments).slice(0, 360) + '）');
-        const out = await executeAgentTool(tc, headToolCtxBase());
+        if (!tools.some(t => t.name === tc.name))
+          throw new RunFailure('permission', '主控只允许使用已开放的只读工具');
+        // A denied read has no side effect. Keep it out of the source list,
+        // and let the bounded planning loop finish with the available files.
+        const out = allowedCall(tc, tools, workspacePath)
+          ? await executeAgentTool(tc, headToolCtxBase())
+          : { status: 'blocked' as const, label: tc.name, durationMs: 0,
+              detail: '读取范围或工具参数不符合限制，未执行',
+              outputForModel: '此读取未执行。只能使用项目快照内的非敏感资料。不要重试同一请求，依据已有资料继续规划。' };
         assertProjectRevision(task);
         if (out.status==='done') sources.push('tool/'+tc.name+'/'+String(tc.arguments.path ?? '.'));
         headToolRecords.push({ name: tc.name, path: typeof tc.arguments.path === 'string' ? tc.arguments.path : undefined, status: out.status });
@@ -117,26 +201,86 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     // short intro/outro around the object; parsing raw text avoids losing a
     // valid plan to the stricter whole-body objectFrom helper.
     const plan = parseCoordinatorPlan(res.text);
-    if (plan && ((plan.verificationCommands !== undefined && !textList(plan.verificationCommands, 12)) ||
+    if (project && !plan && step+1<maxSteps && !repairedGraph) {
+      repairedGraph=true;
+      messages.push(assistantTurn(res),{role:'user',content:'没有读到完整的规划 JSON。保留原方案并按系统指定结构返回完整 JSON。'});
+      continue;
+    }
+    if (plan?.verificationCommands !== undefined) {
+      const approved = task.runtime!.requirement!.acceptance.flatMap(c => c.checks ?? []);
+      const commands = planCommands(plan.verificationCommands, approved);
+      if (!commands) throw new RunFailure('planning', '主控验证命令格式或预期退出码与验收要求不一致');
+      plan.verificationCommands = commands;
+    }
+    if (plan && (
       (plan.executionMode !== undefined && !['fast','standard','cooperate','compete'].includes(plan.executionMode)) ||
       [plan.parallelSubtask, plan.executionBrief].some(v => v !== undefined && typeof v !== 'string')))
-      throw new Error('主控计划字段不符合协议');
+      throw new RunFailure('planning', '主控计划字段不符合协议');
     if (!plan || !plan.message.trim()) {
       const preview = runtime.vault.redact(res.text || '').replace(/\s+/g, ' ').slice(0, 2400);
-      throw new Error('主控未返回符合协议的计划，未开始执行。' + (preview ? ' 输出：' + preview : ''));
+      throw new RunFailure('planning', '主控未返回符合协议的计划，未开始执行。' + (preview ? ' 输出：' + preview : ''));
     }
+    task.runtime!.plannedSkills = plan.requiredSkills;
     plan.probes = parseProbes(plan.probes,workspacePath,task.runtime!.requirement!.acceptance.map(c=>c.id));
-    task.runtime!.nodes = compileGraph(plan.nodes, workspacePath, task.budgetCny - task.spentCny,
-      task.runtime!.requirement!.acceptance.map(c => c.id));
+    const criteria=task.runtime!.requirement!.acceptance;
+    const budget=task.budgetCny-task.spentCny;
+    try {
+      if(project){
+        if(plan.adjustmentRequested||plan.assignments.length||plan.probes?.length||
+            plan.verificationCommands?.some(cmd=>!criteria.some(c=>c.checks?.some(k=>k.kind==='command'&&k.command===cmd))))
+          throw new RunFailure('planning','保留已确认的角色、权限和检查。不要补充命令、探针或模型分配');
+        plan.executionMode='cooperate';
+        plan.nodes=sizeCodingNodes(plan.nodes,project,criteria.map(c=>c.id),budget,run.budget.timeLeft());
+      }
+      const relevant = bindNodeChecks(automatic ? plan.nodes : undefined, criteria);
+      let nodes=compileGraph(plan.nodes, workspacePath,budget,criteria.map(c=>c.id));
+      // If planning omitted the split, the already frozen independent file
+      // obligations still define disjoint ownership. Do not guess a dependency
+      // order, expand scope or replace a planner's dependency graph.
+      if (split && !nodes.length && automatic && modules.length<=8 &&
+          automatic.every(f=>modules.includes(f)||modules.filter(source=>pairedTests(source).includes(f)).length===1)) {
+        const inputs=journal.get<{source:string;text:string}[]>(runId,'referenceFiles') ?? [];
+        const independent=modules.every(file=>{
+          const input=inputs.find(i=>i.source==='tool/read_file/'+file);
+          return input && !/\b(?:import|require|from|include)\b/.test(input.text);
+        });
+        if (independent) {
+          nodes=compileGraph(modules.map((file,i)=>{
+            const files=automatic.filter(f=>f===file||pairedTests(file).includes(f));
+            return {id:'module-'+(i+1),owner:i%2?'left_arm':'right_arm',input:file,output:file,files,
+              contract:'保留原有对外接口，只完成 '+files.join('、')+' 的要求。',
+              dependencies:[],acceptance:relevant(files),budgetCny:budget*0.7/modules.length,
+              timeoutMs:120000,retries:1};
+          }),workspacePath,budget,criteria.map(c=>c.id));
+          plan.executionMode='cooperate';
+          plan.message='按已核对的文件分别执行，合并后统一验证。';
+        }
+      }
+      if(automatic && nodes.length && (nodes.some(n=>n.files.some(f=>!automatic.includes(f))) ||
+          automatic.some(f=>!nodes.some(n=>n.files.includes(f)))))
+        throw new RunFailure('planning','分工文件和已核对的范围不一致');
+      if(project)checkProjectFiles(project,workspacePath,nodes.flatMap(n=>n.files));
+      task.runtime!.nodes=nodes;
+    } catch (error) {
+      // An automatic split can be corrected once while still in the read-only
+      // planning stage. The new graph must pass the exact same validator.
+      if (!project && (!automatic || !split) || repairedGraph || step+1===maxSteps || !(error instanceof RunFailure) ||
+          error.cause!=='planning'||!plan.continueTask) throw error;
+      repairedGraph=true;
+      messages.push(assistantTurn(res),{role:'user',content:
+        '当前分工不能执行。'+runtime.vault.redact(error.message).slice(0,600)+
+        '。按原要求重新返回完整 JSON，每个目标只安排一个节点负责，依赖引用节点 id，覆盖所有验收编号，保持原权限和分工范围。'});
+      continue;
+    }
     headItem.content = plan.message;
     headItem.streaming = false;
     runtime.bumpRoleTokens(task, 'head', headItem.tokens);
     if (plan.adjustmentRequested && plan.assignments.length) {
-      const manual = ASSIGNMENT_TOPIC.test(confirmedRequest);
-      const applied = runtime.applySlotAssignmentList(task, plan.assignments, head.model, originalSlots,
-        candidatePool, manual ? '用户要求' : '主控会话选角', false,
-        { persistGlobal: true, source: manual ? 'user' : 'coordinator' });
-      if (applied.error) throw new Error(applied.error);
+      const permitted = plan.assignments.filter(a => !['right_arm','left_arm'].includes(a.slotId) ||
+        !task.runtime!.requirement!.routing?.excludedExecutorIds?.includes(a.modelId));
+      const applied = runtime.applySlotAssignmentList(task, permitted, head.model, originalSlots,
+        candidatePool, '主控会话选角', true, { source: 'coordinator' });
+      if (applied.error) throw new RunFailure('planning', applied.error);
     }
     recordAction(head.model, { slotId: 'head', roleTitle: '主控', roleKey: 'head', roleKind: 'coordinator',
       model: head.model, usedRealApi: true, toolCalls: headToolRecords, reasoningOnlyNudges: 0,
@@ -144,7 +288,7 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
       costCny: task.spentCny - before, summaryText: plan.message.slice(0, 240) });
     runtime.persistAndPushTask(task);
     journal.put(runId, 'plan', { plan, headItem, headToolRecords });
-    return { plan, headItem, headToolRecords, headToolCtxBase, wsInfo, allowHostRepoEdits };
+    return { plan, headItem, headToolRecords, headToolCtxBase, wsInfo };
   }
-  throw new Error('已达到规划步数上限，未取得有效计划。');
+  throw new RunFailure('planning', '已达到规划步数上限，未取得有效计划。');
 }

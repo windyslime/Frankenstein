@@ -383,6 +383,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'interview' && item.interview) {
               const iv = item.interview;
+              const legacy = task.alignment?.itemId === item.id && task.alignment.schemaVersion !== 2;
               const stale = item.seq < (task.projectStartSeq ?? 0) || item.id.startsWith('align-') && (task.alignment?.itemId !== item.id ||
                 task.alignment.confirmed || task.alignment.workspace !== task.workspacePath || task.state !== '问清需求');
               return (
@@ -392,6 +393,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                 >
                   {renderItemHeader(item)}
                   <MarkdownContent content={iv.question} className="mb-2.5 text-[13px] font-medium" />
+                  {legacy && !stale && <p role="status">旧清单缺少验证目标和执行限制，请补充要求后重新确认。</p>}
                   <div className="interview-options">
                     {iv.options.map((opt) => {
                       const selected = iv.answeredOptionId === opt.id;
@@ -400,7 +402,7 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                           key={opt.id}
                           type="button"
                           onClick={() => answerInterview(task.id, item.id, opt.id)}
-                          disabled={stale || !canAct || task.running || sending}
+                          disabled={stale || !canAct || (legacy && opt.id === 'confirm') || task.running || sending}
                           className="interview-option disabled:opacity-50"
                           aria-pressed={selected}
                         >
@@ -671,6 +673,8 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
 
             if (item.kind === 'verdict' && item.verdict) {
               const v = item.verdict;
+              const local = v.delivery?.executionPath === 'local';
+              const localVerification = local || v.delivery?.executionPath === 'solo';
               const previousRequest = item === lastVerdict && lastRequest && lastRequest.seq < item.seq
                 ? lastRequest.content : undefined;
               const verdictOk = v.delivery
@@ -701,16 +705,20 @@ export function ConversationStream({ task, modeNotice, onOpenEvidence }: Convers
                               }
                         }
                       >
-                        {v.exitCode === -1 ? '无命令记录' : '退出码 '+v.exitCode}（{v.passedCases}/{v.totalCases} 通过）
+                        {v.exitCode === -1 ? '无命令记录' : '退出码 ' + v.exitCode}
+                        {localVerification
+                          ? `（验收 ${v.passedCases}/${v.totalCases}）`
+                          : `（${v.passedCases}/${v.totalCases} 通过）`}
                       </span>
-                      <span className="text-[var(--text-secondary)]">
+                      {!localVerification && <span className="text-[var(--text-secondary)]">
                         审查：{v.reviewFindings.blockers} 个必改 /{' '}
                         {v.reviewFindings.suggestions} 条建议
-                      </span>
+                      </span>}
                     </div>
 
-                    {v.delivery ? (
-                      <span>{v.delivery.selected ? '已保留选中版本' : '未写入'}</span>
+                    {local ? null : v.delivery ? (
+                      <span>{v.delivery.published === false ? '已保存候选，未写入工作区' :
+                        v.delivery.selected ? '已保留选中版本' : '未写入'}</span>
                     ) : v.merged ? (
                       <span
                         className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium"

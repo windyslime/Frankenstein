@@ -15,45 +15,6 @@ export interface PolicyEvaluationResult {
   sensitive: boolean;
 }
 
-const SHELL_COMMAND_START =
-  /^(?:pnpm|npm|npx|yarn|bun|node|tsx|ts-node|tsc|vitest|jest|pytest|python3?|cargo|go|make|cmake|git|gh|echo|ls|pwd|cat|head|tail|grep|rg|find|curl|wget|sh|bash|zsh|rm|mkdir|cp|mv|touch|chmod|docker)\b/i;
-
-export function extractExplicitUserCommand(
-  userText: string,
-  modelNames?: ReadonlySet<string>,
-): string | null {
-  const withoutCodeBlocks = userText.replace(/```[\s\S]*?```/g, ' ');
-
-  for (const match of withoutCodeBlocks.matchAll(/`([^`\n]{2,160})`/g)) {
-    const value = match[1].trim();
-    if (!value) continue;
-    if (modelNames?.has(value.toLowerCase())) continue;
-    if (SHELL_COMMAND_START.test(value)) return value;
-  }
-
-  const naturalRun = withoutCodeBlocks.match(
-    /(?:运行|执行|run)\s+((?:pnpm|npm|npx|node|tsx|tsc|vitest|pytest|python3?|cargo|go|git|echo|curl|rm)\b[^\n;，。]+)/i,
-  );
-  if (naturalRun?.[1]) {
-    return naturalRun[1].trim();
-  }
-
-  const patterns: RegExp[] = [
-    /\b(pnpm\s+(?:test|build|add\s+\S+|install\b[^\n;，。]*))/i,
-    /\b(npm\s+(?:test|run\s+\S+|install\s+\S+))/i,
-    /\b(git\s+(?:status(?:\s+-sb)?|diff(?:\s+--stat)?|log\s+-n\s*\d+[^\n;，。]*|push[^\n;，。]*|branch[^\n;，。]*))/i,
-    /\b(tsc\s+--noEmit)/i,
-    /\b(curl\s+[^\s，。]+)/i,
-    /\b(echo\s+[^\n;，。]+)/i,
-    /\b(rm\s+-rf\s+[^\s，。]+)/i,
-  ];
-  for (const re of patterns) {
-    const m = withoutCodeBlocks.match(re);
-    if (m?.[1]) return m[1].trim();
-  }
-  return null;
-}
-
 function globToRegex(pattern: string): RegExp {
   const escaped = pattern
     .trim()
@@ -164,7 +125,7 @@ export function evaluateFilePolicy(
         sensitive: true,
       };
     }
-    if (taskApprovedResources.has(resourceKey) || taskApprovedResources.has(absTarget)) {
+    if (taskApprovedResources.has(resourceKey)) {
       return {
         verdict: 'allow',
         matchedRule: '当前任务内已允许',
@@ -186,7 +147,7 @@ export function evaluateFilePolicy(
     };
   }
 
-  if (taskApprovedResources.has(resourceKey) || taskApprovedResources.has(rel)) {
+  if (taskApprovedResources.has(resourceKey)) {
     return {
       verdict: 'allow',
       matchedRule: '当前任务内已允许',
@@ -424,7 +385,7 @@ function verificationProfile(cwd: string) {
   const root = fs.realpathSync(cwd);
   const runtime = path.dirname(path.dirname(fs.realpathSync(process.execPath)));
   const readable = [root, '/System', '/usr', '/bin', '/sbin', '/dev', '/private/etc', '/Library/Apple',
-    '/Library/Developer', '/opt/homebrew', '/private/var/db/timezone'];
+    '/Library/Developer', '/Library/Frameworks/Python.framework', '/opt/homebrew', '/private/var/db/timezone'];
   if (runtime.endsWith('/node') || /\/versions\/node\/[^/]+$/.test(runtime)) readable.push(runtime);
   const deps = path.join(root, 'node_modules');
   if (fs.existsSync(deps)) {
@@ -456,7 +417,7 @@ export function executeWorkspaceCommand(
     // The validation tree is disposable. Do not let package scripts write to
     // the original working directory, dependencies or another candidate.
     if (isolate && (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec'))) {
-      resolve({command, exitCode:126, durationMs:0, lines:['无法隔离验证命令，已跳过。']});
+      resolve({command, exitCode:126, durationMs:0, lines:['无法隔离验证命令，已跳过。可配置 FRANKENSTEIN_VERIFY_IMAGE 使用本地 Docker 镜像。']});
       return;
     }
     const profile = isolate ? verificationProfile(cwd) : '';
@@ -493,9 +454,16 @@ export function executeWorkspaceCommand(
       spawnArgs = args;
     }
 
+    // Resolve project tools exactly as a package script would, but never
+    // prepend project bins for system executables or arbitrary shell input.
+    const toolPath = isolate && /^(?:vitest run(?: --pool=threads --no-cache)?|tsc --noEmit)(?: [\p{L}\d_./-]+)*$/u.test(command)
+      ? [path.join(cwd,'node_modules','.bin'),process.env.PATH].join(path.delimiter)
+      : process.env.PATH;
     const child = spawn(spawnBin, spawnArgs, {
       cwd,
-      env: { ...(isolate ? { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd } : process.env), CI: '1', FORCE_COLOR: '0' },
+      // zsh uses TMPPREFIX for here-documents, independently of TMPDIR.
+      env: { ...(isolate ? { PATH: toolPath, HOME: cwd, TMPDIR: cwd, TMPPREFIX: path.join(cwd,'.verify-') }
+        : process.env), CI: '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });

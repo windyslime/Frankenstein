@@ -5,7 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, beforeEach, afterEach } from 'vitest';
 import { FrankensteinDatabase } from '../../server/db';
-import { extractProviderConstraint, filterModelsByProviderConstraint, clarificationBoundary } from '../../server/routing';
+import { filterModelsByProviderConstraint, getFoundationalSpec } from '../../server/routing';
 import { newBoard } from '../../server/lifecycle';
 import { workspaceRevision } from '../../server/snapshots';
 import { projectIndex, retrieve, fitContext, blindProof, projectContext, projectPrompt, recordSources } from '../../server/context';
@@ -79,6 +79,13 @@ it('removes prior conclusions, workflow and identity from independent review and
   expect(() => validateEnvelope({ ...packet, status: 'completed' })).toThrow();
 });
 
+it('presents measured values and exact targets to reviewers even when the diagnostic text is empty', () => {
+  const shown = JSON.parse(blindProof([{id:'E1',kind:'assertion',validator:'api',criterion:'C1',
+    checkIds:['K1'],ok:true,label:'service',log:'',observation:{status:200,actualMs:3.8},
+    probe:{kind:'api',file:'app.js',url:'/health',method:'GET',status:200,maxMs:20} }],[],4096));
+  expect(shown[0]).toMatchObject({probe:{url:'/health',maxMs:20},observation:{status:200,actualMs:3.8}});
+});
+
 it('checks parameter types and enforces role paths and real command boundaries', () => {
   const tools = getToolsForRole('frankenstein','executor').filter(t => t.name === 'write_file');
   const valid = { id: 't1', name:'write_file', arguments:{ path: 'alpha.ts', content:'abc' } };
@@ -96,6 +103,19 @@ it('checks parameter types and enforces role paths and real command boundaries',
     tools, workspace, ['alpha.ts'])).toBe(false);
   expect(allowedCall({ ...valid, arguments: { ...valid.arguments, path: path.join(workspace, '..', 'outside.ts') } },
     tools, workspace)).toBe(false);
+  // Candidates and verifiers run in a snapshot copy, while tool calls may
+  // still name the visible workspace path (`/app`). Resolve that alias into
+  // the copy rather than rejecting the call as an out-of-workspace path.
+  const snapshot = path.join(root, 'snapshot');
+  expect(normalizeToolArguments({
+    ...valid, arguments: { ...valid.arguments, path: path.join(workspace, 'alpha.ts') },
+  }, snapshot, workspace).arguments).toEqual({ ...valid.arguments, path: 'alpha.ts' });
+  expect(allowedCall({
+    ...valid, arguments: { ...valid.arguments, path: path.join(workspace, 'alpha.ts') },
+  }, tools, snapshot, ['alpha.ts'], workspace)).toBe(true);
+  expect(allowedCall({
+    ...valid, arguments: { ...valid.arguments, path: path.join(workspace, 'beta.ts') },
+  }, tools, snapshot, ['alpha.ts'], workspace)).toBe(false);
   expect(allowedCall({ ...valid, arguments:{ path:'alpha.ts', content:42 } },tools,workspace)).toBe(false);
   expect(allowedCall({ ...valid, arguments:{ ...valid.arguments, allow:true } },tools,workspace)).toBe(false);
   expect(allowedCall({ ...valid, name:'run_command' },tools,workspace)).toBe(false);
@@ -141,23 +161,13 @@ it.runIf(process.platform !== 'win32')('terminates a child ignoring SIGTERM even
   expect(alive()).toBe(false);
 });
 
-it('selects the latest explicit provider without falling back or matching lookalikes',()=>{
-  const before='只用 Alpha 服务商创建文件';
-  expect(extractProviderConstraint([before,'修改文件名','只用 Beta 网关','增加验证'].join(clarificationBoundary))).toBe('beta');
-  expect(extractProviderConstraint(before+clarificationBoundary+'修改文件名')).toBe('alpha');
-  expect(extractProviderConstraint('只用云舟服务商')).toBe('云舟');
-  expect(()=>extractProviderConstraint(before+'\nonly use Beta')).toThrow(/多个/);
-  const models=['alpha','alpha2','beta'].map(providerId=>({...INITIAL_MODELS[0],providerId,providerName:providerId.toUpperCase()}));
+it('restricts calls to exact provider ids and ignores provider names and message wording',()=>{
+  const models=['alpha','alpha2','beta'].map(providerId=>({...INITIAL_MODELS[0],providerId,providerName:'Alpha'}));
   expect(filterModelsByProviderConstraint(models,'alpha')).toEqual([models[0]]);
-  expect(filterModelsByProviderConstraint(models,'missing')).toEqual([]);
-  expect(filterModelsByProviderConstraint([models[1]],'alpha')).toEqual([]);
-  expect(extractProviderConstraint('仅使用 alpha 服务商')).toBe('alpha');
-  expect(extractProviderConstraint('Use only alpha provider')).toBe('alpha');
-  expect(extractProviderConstraint('only use the provider alpha')).toBe('alpha');
-  expect(extractProviderConstraint('只用 Node 的内置模块')).toBeNull();
-  expect(extractProviderConstraint('Only use TypeScript to build it')).toBeNull();
-  expect(extractProviderConstraint('只能选择workbuddy目录下的')).toBe('workbuddy');
-  expect(()=>filterModelsByProviderConstraint(models,'alp')).toThrow(/多个/);
+  for (const id of ['missing', 'alp', 'Alpha', 'ALPHA', '']) expect(filterModelsByProviderConstraint(models,id)).toEqual([]);
+  expect(filterModelsByProviderConstraint(models,undefined)).toEqual(models);
+  task.stream.push({ id:'large',seq:1000,kind:'user',timestamp:'',content:'只用 Alpha 服务商'.repeat(200) });
+  expect(getFoundationalSpec(task)).toBe(task.runtime?.requirement?.request ?? '');
 });
 
 it('detects a live tree changed after the index was built and never relabels it with the frozen revision',()=>{
@@ -208,4 +218,12 @@ it('filters user preferences by actual anatomical role and rejects unsupported d
   }
   k.edit(workspace,{action:'enable',id:entries[0].id,enabled:false},vault);
   expect(()=>k.restoreRecall(task,db.runs)).toThrow(/变更/);
+});
+
+it.runIf(process.platform==='darwin')('supports multiline verification inside the snapshot without granting writes to the system temp folder',async()=>{
+  const result=await executeWorkspaceCommand("node - <<'CHECK'\nconsole.log('checked in copy')\nCHECK",workspace,vault,5000,undefined,true);
+  expect(result.exitCode,result.lines.join(' ')).toBe(0);
+  expect(result.lines.join(' ')).toContain('checked in copy');
+  expect((await executeWorkspaceCommand('echo no > ../sibling',workspace,vault,5000,undefined,true)).exitCode).not.toBe(0);
+  expect(fs.readFileSync(path.join(root,'sibling'),'utf8')).toBe('private-value');
 });

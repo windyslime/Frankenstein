@@ -119,6 +119,24 @@ export function parseUnifiedDiff(rawDiff: string, maxFiles = 16): DiffFileEviden
   return files;
 }
 
+// A UI preview has a depth limit and cannot prove a filename is unique.
+// Capture visible paths during the revision walk, without a second scan or
+// persisting the list in the task. Explicit paths still work past this cap.
+export class WorkspaceInventory {
+  readonly files: string[] = [];
+  readonly rules: string[] = [];
+  truncated = false;
+
+  record = (relative: string) => {
+    const parts = relative.split(path.sep);
+    if (parts.some(p => p.startsWith('.') || IGNORED_DIRS.has(p))) return;
+    const name = parts.join('/');
+    if (parts.at(-1)?.toLowerCase() === 'agents.md') this.rules.push(name);
+    if (this.files.length < 4096) this.files.push(name);
+    else this.truncated = true;
+  };
+}
+
 export function collectTopFiles(rootDir: string, limit = 48): string[] {
   const results: string[] = [];
 

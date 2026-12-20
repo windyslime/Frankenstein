@@ -2,6 +2,7 @@
 import { INITIAL_MODELS } from './models';
 import { INITIAL_TASKS } from './initialTasks';
 import { execFile } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -13,6 +14,8 @@ import { streamModelCompletion } from '../../server/adapters';
 import { createFrankensteinServer } from '../../server/index';
 import { loadWorkBuddyModelIds } from '../../server/localWorkBuddy';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
+import { availablePresets, buildAssignmentsFromPreset, DEFAULT_RIG } from '../data/anatomicalSlots';
+import { isChatModel } from '../data/availableModels';
 
 let app: ReturnType<typeof createFrankensteinServer>;
 let upstream: http.Server;
@@ -50,6 +53,81 @@ afterEach(async () => {
 
 const post = (action: string) => fetch(url + '/api/providers/' + providerId + '/' + action, { method: 'POST' });
 
+it('resolves the three-model default by exact provider and remote ID', () => {
+  const catalog = ['workbuddy-gateway:glm-5.4', 'workbuddy-gateway:minimax-m4',
+    'workbuddy-gateway:deepseek-flash', 'deepseek:deepseek-flash'].map(id => ({
+      ...INITIAL_MODELS[0], id, providerId: id.split(':')[0], modelId: id.split(':')[1],
+    }));
+  expect(availablePresets(catalog.slice(0,-1))).toEqual([]);
+  const preset = availablePresets(catalog)[0];
+  expect(preset?.id).toBe('frankenstein-direct');
+  expect(Object.fromEntries(Object.entries(preset.assignments).map(([slot,a]) => [slot, a.modelId]))).toEqual({
+    head: catalog[3].id, right_arm: catalog[3].id, legs: catalog[3].id,
+    eyes: catalog[0].id, chest: catalog[0].id, torso: catalog[0].id,
+    throat: catalog[1].id, left_arm: catalog[1].id,
+  });
+  expect(availablePresets([...catalog.slice(0, -1), { ...catalog[3], providerId: providerId }])).toEqual([]);
+});
+
+it('keeps the direct preset after restart and stops if the independent channel goes missing', async () => {
+  const [wb] = app.db.getProviders();
+  const ds = { ...wb, id:'deepseek', name:'DeepSeek', baseUrl:'https://api.deepseek.com/v1' };
+  const slots = buildAssignmentsFromPreset(DEFAULT_RIG);
+  const ids = new Set(Object.values(slots).map(s => s.modelId!));
+  const models = [...ids, providerId + ':deepseek-flash'].map(id => ({
+    ...INITIAL_MODELS[0], id, providerId:id.split(':')[0], modelId:id.split(':')[1],
+  }));
+  app.db.saveProviders([wb, ds]);
+  app.db.saveModels(models);
+  app.db.saveRigSlots(slots);
+  app.db.saveSettings({activePresetId:DEFAULT_RIG.id});
+  await restart(['minimax-m4', 'glm-5.4', 'deepseek-flash']);
+  expect(app.db.getSettings().activePresetId).toBe(DEFAULT_RIG.id);
+  expect(app.db.getRigSlots()).toEqual(slots);
+  expect(app.orchestrator.getSlotModelAndProvider('right_arm').provider.id).toBe('deepseek');
+  app.db.saveProviders([wb, { ...ds, baseUrl: wb.baseUrl }]);
+  expect(() => app.orchestrator.getSlotModelAndProvider('head')).toThrow(/独立渠道/);
+  app.db.saveProviders([wb, ds]);
+  app.db.saveModels(models.filter(m => m.providerId !== 'deepseek'));
+  expect(() => app.orchestrator.getSlotModelAndProvider('right_arm', providerId + ':deepseek-flash')).toThrow(/独立渠道/);
+});
+
+it('keeps Kimi K3.1 Pro out of discovery, selection and dispatch even without a local allowlist', async () => {
+  let calls = 0;
+  reply = (_,res) => { calls++; res.end('not used'); };
+  const hidden = { ...INITIAL_MODELS[0], id:'former', providerId, name:'renamed',modelId:'kimi-k3.1-pro' };
+  const visible = { ...hidden, id:'current', name:'KimiK3.1Pro', modelId:'minimax-m4' };
+  app.db.saveModels([hidden,visible]);
+  const slots = app.db.getRigSlots();
+  slots.head.backupModelId = hidden.id;
+  app.db.saveRigSlots(slots);
+  expect(app.orchestrator.getBackupModelAndProvider('head', visible.id)).toBeNull();
+  expect(app.db.getModels().map(m => m.id)).toEqual(['current']);
+  expect(isChatModel(visible)).toBe(true);
+  for (const modelId of [hidden.modelId, 'KimiK3.1Pro', 'moonshotai/Kimi-K3.1-Pro',
+    'kimi-k3.1-pro-preview', 'vendor:KIMI_K3_1_PRO:latest', 'kimi/k3.1-pro-thinking', 'kimi-k3.1-pro:free',
+    'Kimi-3.1-Pro', 'ＫｉｍｉＫ３．１Ｐｒｏ']) {
+    const model = { ...hidden, modelId };
+    expect(isChatModel(model)).toBe(false);
+    const response = await streamModelCompletion({
+      provider:app.db.getProviders()[0],model,vault:app.vault,systemPrompt:'',userPrompt:'test',
+      onDelta:()=>{},signal:AbortSignal.timeout(1000),
+    });
+    expect(response.usedRealApi).toBe(false);
+    expect(response.error).toBeTruthy();
+  }
+  expect(calls).toBe(0);
+  for (const modelId of ['kimi-k3.1', 'kimi-k3.1-flash', 'kimi-k3.2-pro', 'kimi-k3.10-pro']) {
+    expect(isChatModel({ ...hidden, modelId })).toBe(true);
+  }
+  app.db.saveVisibleModels([visible]);
+  const sql = new DatabaseSync(app.db.dbPath,{readOnly:true});
+  try {
+    const row = sql.prepare("SELECT value_json FROM kv_store WHERE key='models'").get()!;
+    expect(JSON.parse(String(row.value_json))).toContainEqual(expect.objectContaining({id:'former'}));
+  } finally { sql.close(); }
+});
+
 it('only reads the personal model list in a development checkout', () => {
   const file = path.join(root, '.env.workbuddy.local');
   vi.stubEnv('NODE_ENV', 'development');
@@ -70,9 +148,29 @@ async function restart(workBuddyModelIds?: string[], serveDist = false) {
   url = await listen(app.server);
 }
 
+it('migrates old gateway restrictions once and ignores later changes to either display name', async () => {
+  const [base] = app.db.getProviders();
+  const legacy = [{ ...base, id:'custom-1', name:'团队 Work Buddy' }, { ...base, id:'custom-2',name:'团队' }];
+  const db = new DatabaseSync(app.db.dbPath);
+  try {
+    db.prepare('DELETE FROM kv_store WHERE key=?').run('gateway_kind_migrated');
+    db.prepare('UPDATE kv_store SET value_json=? WHERE key=?').run(JSON.stringify(legacy),'providers');
+  } finally { db.close(); }
+  await restart(['local']);
+  const [restricted, ordinary] = app.db.getProviders();
+  expect(restricted).toMatchObject({gateway:'workbuddy',allowedModelIds:['local']});
+  expect(ordinary.allowedModelIds).toBeUndefined();
+  app.db.saveProviders([{...restricted,name:'别名'}, {...ordinary,name:'WorkBuddy'}]);
+  await restart(['local']);
+  expect(app.db.getProviders().map(p=>p.allowedModelIds)).toEqual([['local'],undefined]);
+  const oldClient = await fetch(url + '/api/state/sync', {method:'PUT',body:JSON.stringify({providers:legacy})});
+  expect(oldClient.ok).toBe(true);
+  expect(app.db.getProviders()[0].allowedModelIds).toEqual(['local']);
+});
+
 it('limits existing WorkBuddy models by upstream ID only in the configured development instance', async () => {
   const [gateway] = app.db.getProviders();
-  app.db.saveProviders([gateway, { ...gateway, id: 'custom-wb', name: 'Work Buddy' }, INITIAL_PROVIDERS[2]]);
+  app.db.saveProviders([gateway, { ...gateway, id: 'custom-wb', gateway: 'workbuddy', name: '本地研发' }, INITIAL_PROVIDERS[2]]);
   const allowed = { ...INITIAL_MODELS[0], id: 'manual', providerId, name: '我的模型', modelId: 'glm-5.3-flash' };
   const hidden = { ...allowed, id: 'old', name: allowed.modelId, modelId: 'glm-5.3-flashx' };
   const other = { ...hidden, id: 'other', providerId: INITIAL_PROVIDERS[2].id };
@@ -276,8 +374,9 @@ it('does not restore models after the user removes the provider during sync', as
   expect(app.db.getModels()).toEqual(previous);
 });
 
-it('runs the live checker against an isolated OpenAI-compatible gateway and detects local fallback', async () => {
-  const ids = ['minimax-m4', 'deepseek-v4-pro', 'glm-5.4'];
+it('checks only GLM and MiniMax on an isolated gateway and detects local fallback', async () => {
+  const ids = ['glm-5.4', 'minimax-m4', 'deepseek-v4.1-flash', 'kimi-k3.1-pro'];
+  const expected = [ids[0], ids[1], ids[0]];
   const called: string[] = [];
   let failure: 'none' | 'review' | 'after-tool' = 'none';
   reply = (req, res) => {
@@ -296,7 +395,8 @@ it('runs the live checker against an isolated OpenAI-compatible gateway and dete
         return;
       }
       called.push(model);
-      if (failure === 'review' && model === ids[2]) return res.writeHead(403).end();
+      const review = called.length === 3 && model === expected[2];
+      if (failure === 'review' && review) return res.writeHead(403).end();
       if (failure === 'after-tool' && model === ids[1]) {
         if (messages.some((m: { role: string }) => m.role === 'tool')) return res.writeHead(403).end();
         const delta = { tool_calls: [{
@@ -307,9 +407,9 @@ it('runs the live checker against an isolated OpenAI-compatible gateway and dete
           `data: ${JSON.stringify({ choices: [{ delta }] })}\n\ndata: [DONE]\n\n`,
         );
       }
-      const content = model === ids[0] ? JSON.stringify({
+      const content = review ? '输出通过。\n{"passed":true,"blockers":[],"suggestions":[]}' : model === ids[0] ? JSON.stringify({
         message: '安排终端验证', adjustmentRequested: false, continueTask: true, assignments: [],
-      }) : model === ids[1] ? '输出 WORKBUDDY_OK' : '输出通过。\n{"passed":true,"blockers":[],"suggestions":[]}';
+      }) : '输出 WORKBUDDY_OK';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`);
     });
@@ -326,19 +426,20 @@ it('runs the live checker against an isolated OpenAI-compatible gateway and dete
   const { stdout } = await run();
   expect(stdout).toContain('协作通过 WORKBUDDY_OK exit 0');
   expect(stdout).not.toContain(key);
-  expect(called).toEqual(ids);
+  expect(called).toEqual(expected);
+  called.length = 0;
   failure = 'review';
   await expect(run()).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining('local-engine') });
+  expect(called).toEqual(expected);
+  called.length = 0;
   failure = 'after-tool';
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(called.slice(-2)).toEqual([ids[1], ids[1]]);
   failure = 'none';
   called.length = 0;
-  ids.push('deepseek-v4.1-flash');
-  const restricted = [ids[0], ids[3], ids[2]];
-  await restart(restricted);
-  await run();
-  expect(called).toEqual(restricted);
+  await restart([ids[0], ids[2], ids[3]]);
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('minimax-m4') });
+  expect(called).toEqual([]);
 }, 35000);
 
 it('preserves newly synced models on a late edit from another window', async () => {
@@ -352,4 +453,15 @@ it('preserves newly synced models on a late edit from another window', async () 
   });
   expect(response.ok).toBe(true);
   expect(app.db.getModels().filter(m => m.providerId === providerId)).toEqual([edited, second]);
+});
+
+it('offers a locked Flash team only on the direct channel and leaves the three-model default intact',()=>{
+  const direct={...INITIAL_MODELS[0],providerId:'deepseek',modelId:'deepseek-flash',id:'deepseek:deepseek-flash'};
+  const options=availablePresets([direct]);
+  expect(options.map(p=>p.id)).toEqual(['frankenstein-flash']);
+  const assigned=buildAssignmentsFromPreset(options[0]);
+  for(const slot of Object.values(assigned))
+    expect(slot).toMatchObject({modelId:direct.id,backupModelId:null,locked:true});
+  expect(availablePresets([{...direct,providerId:'proxy',id:'proxy:deepseek-flash'}])).toEqual([]);
+  expect(DEFAULT_RIG.assignments.torso.modelId).toBe('workbuddy-gateway:glm-5.4');
 });

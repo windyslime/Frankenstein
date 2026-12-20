@@ -38,8 +38,9 @@ it('applies the local list to a newly added WorkBuddy gateway before the first c
     ...state, settings: state, providers: [], workBuddyModelIds: ['model-a'],
   }));
   await state.hydrateFromBackend();
-  const created = state.addProvider(workbuddy);
+  const created = state.addProvider({...workbuddy,name:'团队模型',gateway:'workbuddy'});
   expect(created.allowedModelIds).toEqual(['model-a']);
+  expect(state.addProvider({...workbuddy,name:'WorkBuddy'}).allowedModelIds).toBeUndefined();
   expect(state.addProvider(INITIAL_PROVIDERS[2]).allowedModelIds).toBeUndefined();
 });
 
@@ -151,6 +152,9 @@ it('guides WorkBuddy setup away from the web console, and tests the new provider
   fireEvent.change(dialog.getByLabelText('服务商名称'), { target: { value: 'Workbuddy' } });
   const base = dialog.getByLabelText('Base URL');
   fireEvent.change(base, { target: { value: 'http://127.0.0.1:8316/ui/' } });
+  expect(dialog.queryByRole('alert')).toBeNull();
+  fireEvent.click(dialog.getByRole('checkbox', {name:'WorkBuddy 网关'}));
+  fireEvent.change(dialog.getByLabelText('服务商名称'), { target: { value: '团队模型' } });
   expect(dialog.getByRole('alert')).toHaveTextContent('管理页');
   expect(dialog.getByRole('button', { name: '保存' })).toBeDisabled();
   fireEvent.change(base, { target: { value: workbuddy.baseUrl } });
@@ -159,6 +163,7 @@ it('guides WorkBuddy setup away from the web console, and tests the new provider
   expect(dialog.getByRole('alert')).toHaveTextContent('openai-compatible');
   fireEvent.change(protocol, { target: { value: 'openai-compatible' } });
   fireEvent.click(dialog.getByRole('button', { name: '保存' }));
+  expect(useAppStore.getState().providers.at(-1)?.gateway).toBe('workbuddy');
   fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
   expect(await screen.findByText('目录已连接')).toBeInTheDocument();
   expect(writes).toEqual(['/api/state/sync', expect.stringMatching(/^\/api\/providers\/custom-\d+\/test$/)]);

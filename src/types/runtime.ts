@@ -25,6 +25,7 @@ export interface RunEvent {
 }
 
 export interface Intent {
+  notes?: string[];
   what: string;
   why: string;
   how: string[];
@@ -32,7 +33,7 @@ export interface Intent {
   preferences: string[];
 }
 
-export interface FrozenRequirement {
+export interface FrozenRequirement extends Partial<import('./verification').DecisionContract> {
   version: number;
   request: string;
   intent: Intent;
@@ -89,6 +90,7 @@ export interface WorkNode {
   attempts: number;
   reusedFromWave?: number;
   error?: string;
+  failureCause?: FailureCause;
 }
 
 export interface Checkpoint {
@@ -104,7 +106,7 @@ export interface Checkpoint {
 }
 
 export type FailureCause = 'requirement' | 'context' | 'planning' | 'implementation' | 'environment' |
-  'tool' | 'model' | 'conflict' | 'permission' | 'budget';
+  'tool' | 'model' | 'conflict' | 'permission' | 'budget' | 'unknown';
 
 export interface StrategyOptions {
   strategy?: CompetitionStrategy;
@@ -147,6 +149,8 @@ export interface ProjectStrategy {
 }
 
 export interface RunBoard {
+  /** Local command, single executor with checks, or the multi-role workflow. */
+  executionPath?: 'solo' | 'team' | 'local';
   strategyProfile?: ProjectStrategy;
   runId: string;
   state: RunState;
@@ -161,6 +165,8 @@ export interface RunBoard {
   ownerStart?: string;
   coordinatorId?: string;
   coordinatorSwitched?: boolean;
+  basedOnVersion?: number;
+  plannedSkills?: import('./domain').ActionSkillId[];
   providerId?: string;
   tokenShortfall?: number;
   costShortfall?: number;
@@ -172,7 +178,7 @@ export interface RunBoard {
   nodes: WorkNode[];
   assignments: Partial<Record<AnatomicalSlotId, string>>;
   executionModels?: Partial<Record<AnatomicalSlotId, string>>;
-  errors: { cause: FailureCause; message: string; action: string }[];
+  errors: { cause: FailureCause; message: string; action: string; retryable?: boolean }[];
   checkpoints: Checkpoint[];
   bestCandidateId?: string;
   usedMemories: string[];
@@ -194,6 +200,7 @@ export interface RunBoard {
 
 export type CompetitionStrategy = 'sequential' | 'parallel' | 'elimination';
 export interface ExecutionPreferences {
+  providerId?: string;
   mode?: DeliveryMode | 'auto';
   strategy?: CompetitionStrategy;
   fusion?: boolean;

@@ -1,3 +1,4 @@
+import { describeCheck, describeConstraints, describeRouting } from '../../services/verificationLabels';
 import { useEffect, useState } from 'react';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
 import { costCoverage, formatCny, formatCost, taskCosts } from '../../services/pricing';
@@ -39,6 +40,8 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
   const board = task.runtime;
   if (!board) return null;
   const { nodes, checkpoints, requirement, errors, bestCandidateId, assignments } = board;
+  const local=board.executionPath==='local';
+  const solo=local||board.executionPath==='solo';
   const estimate = taskCosts([task]);
   const tokenLimit = task.preferences?.tokenLimit;
   const timeoutMs = task.preferences?.timeoutMs;
@@ -64,8 +67,9 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
   return (
     <section className="inspector-section run-panel" aria-label="运行概况">
       <div className="flex flex-wrap justify-between gap-1">
-        <strong>{board.recovery ? '中断待恢复' : runLabels[board.state]}</strong>
-        <span>{modeNames[board.mode ?? task.preferences?.mode ?? 'auto']}
+        <strong>{board.recovery ? '中断待恢复' : solo && board.state==='Reviewing' ? '本地验收' : runLabels[board.state]}</strong>
+        <span>{local ? '本地检查' : solo ? '单 Agent · 本地验收' :
+          (board.executionPath === 'team' ? '多角色 · ' : '') + modeNames[board.mode ?? task.preferences?.mode ?? 'auto']}
           {board.mode === 'compete' && task.delivery?.strategy && ' · ' + strategyNames[task.delivery.strategy]}</span>
       </div>
       <p>需求 v{board.requirementVersion} · {requirement ? '已确认' : '待确认'} · 操作 #{board.seq}</p>
@@ -94,7 +98,7 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
           {node.error && <p className="text-[var(--tone-danger-text)]">{node.error}</p>}
         </details>)}
       </details>}
-      {!!Object.keys(assignments).length && <details>
+      {!local && !!Object.keys(assignments).length && <details>
         <summary>本次分工</summary>
         {ANATOMICAL_SLOTS.map(slot => {
           const id = board.executionModels?.[slot.id] ?? assignments[slot.id];
@@ -115,11 +119,15 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
           <p>方法 {requirement.intent.how.join('、') || '未指定'}</p>
           <p>约束 {requirement.intent.constraints.join('、') || '未指定'}</p>
           <p>偏好 {requirement.intent.preferences.join('、') || '未指定'}</p>
+          {requirement.constraints && <p>执行范围 {describeConstraints(requirement.constraints)}</p>}
+          {describeRouting(requirement.routing ?? {}).map(line=><p key={line}>{line}</p>)}
+          {requirement.remember?.map(line=><p key={line}>保存项目偏好　{line}</p>)}
+          {requirement.acceptance.flatMap(c => c.checks?.map(k => <p key={k.id}>{c.id} · {describeCheck(k)}</p>) ?? [])}
           <p title={requirement.digest}>需求摘要值 {short(requirement.digest)}</p>
         </>}
         <p title={board.workspaceRevision}>工作区基线 {short(board.workspaceRevision)}</p>
         {checkpoints.map(cp => <p key={cp.id} title={cp.workspaceRevision}>
-          {cp.candidateId} · {checkpointLabels[cp.stage]} · {short(cp.workspaceRevision)}
+          {cp.candidateId} · {solo && cp.stage==='reviewed' ? '已本地验收' : checkpointLabels[cp.stage]} · {short(cp.workspaceRevision)}
         </p>)}
       </details>
       <RequirementVersionHistory task={task} />
@@ -163,7 +171,7 @@ export function RunHistory({ task }: { task: TaskRecord }) {
       <details>
         <summary>会话历史 · {events.length}/{Math.max(target, events.length)}</summary>
         {events.slice(-limit).reverse().map(e => <div className="run-entry" key={e.id}>
-          <small>#{e.seq} · v{e.requirementVersion} · {runLabels[e.state]} · {new Date(e.at).toLocaleString('zh-CN')}</small>
+          <small>#{e.seq} · v{e.requirementVersion} · {(board.executionPath==='solo'||board.executionPath==='local') && e.runId===board.runId && e.state==='Reviewing' ? '本地验收' : runLabels[e.state]} · {new Date(e.at).toLocaleString('zh-CN')}</small>
           <p>{e.detail}{e.candidateId && ' · ' + e.candidateId}</p>
         </div>)}
         {events.length > limit && <button className="chrome-button" onClick={() => expand(n => n + 50)}>更早记录</button>}

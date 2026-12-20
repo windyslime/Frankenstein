@@ -1,10 +1,12 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { fitOutput, piProfile, positiveTokens, projectedInput } from './modelLimits';
 import fs from 'node:fs';
 import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import os from 'node:os';
 import path from 'node:path';
 import type { ModelConfig, ModelPrices, ProviderConfig } from '../src/types/domain';
 import { rate } from '../src/services/pricing';
+import { isDirectDeepSeek } from '../src/data/availableModels';
 import { isWorkBuddy, modelAllowed, workBuddyConfigError, workBuddyModelError } from '../src/services/workbuddy';
 import { inferModelCapabilities } from './db';
 import type { SecretVault } from './keychain';
@@ -27,6 +29,8 @@ export type ChatMessage =
       role: 'assistant';
       content: string;
       reasoning?: string;
+      /** Provider-measured prefix length. Never serialized to the model. */
+      contextTokens?: number;
       toolCalls?: ModelToolCall[];
     }
   | { role: 'tool'; toolCallId: string; name: string; content: string };
@@ -50,10 +54,15 @@ export interface StreamCompletionOptions {
   vault: SecretVault;
   signal: AbortSignal;
   maxOutputTokens?: number;
+  flashReasoning?: 'disabled' | 'low';
   onDelta: (delta: { text?: string; reasoning?: string }) => void;
 }
 
 export interface StreamCompletionResult {
+  deferred?: boolean;
+  accessDenied?: boolean;
+  invalidResponse?: boolean;
+  failureCause?: import('../src/types/runtime').FailureCause;
   outcomeUnknown?: boolean;
   responseModels?: string[];
   incompleteStream?: boolean;
@@ -115,6 +124,13 @@ interface RemoteModel extends Partial<ModelPrices> {
   currency?: string;
   context_length?: number;
   max_context_tokens?: number;
+  max_output_tokens?: number;
+  max_completion_tokens?: number;
+  max_tokens?: number;
+  maxTokens?: number;
+  maxOutputTokens?: number;
+  contextWindow?: number;
+  top_provider?: { max_completion_tokens?: number };
 }
 
 // The gateway can serve a web console or an error envelope with HTTP 200.
@@ -256,7 +272,7 @@ export function buildXmlToolSystemAddendum(tools: ToolDefinition[]): string {
     .join('\n');
   return [
     '\n\n## 工具调用协议',
-    '当你需要读取/搜索/创建/修改文件或执行命令时，请直接输出如下格式的标签（单轮可连续输出多个标签），等待系统返回 <tool_result> 后再继续：',
+    '如需工具，请另起一行输出以下标签，多个标签可连续放在回复末尾。参数使用严格 JSON，不要包裹在代码块里。等待 <tool_result> 后再继续。',
     '<tool_call>{"name":"工具名","arguments":{...}}</tool_call>',
     '可用工具：',
     specs,
@@ -265,82 +281,41 @@ export function buildXmlToolSystemAddendum(tools: ToolDefinition[]): string {
 }
 
 function safeParseJsonObject(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
   try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Try stripping trailing commas
-    try {
-      const relaxed = trimmed.replace(/,\s*([}\]])/g, '$1');
-      const parsed = JSON.parse(relaxed);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch { return null; }
 }
 
+// Only the explicit text-tool protocol accepts a trailing batch of tags.
+// Examples, bare JSON and incomplete batches remain ordinary response text.
 export function extractTextToolCalls(
   rawText: string,
-  allowedToolNames?: ReadonlySet<string>,
+  allowedToolNames: ReadonlySet<string>,
 ): { cleanText: string; toolCalls: ModelToolCall[] } {
+  const untouched = { cleanText: rawText, toolCalls: [] };
+  const open = '<tool_call>', close = '</tool_call>';
+  const text = rawText.trim();
+  const start = text.indexOf(open);
+  if (start < 0 || (start && text[start - 1] !== '\n')) return untouched;
   const toolCalls: ModelToolCall[] = [];
-  let seq = 0;
-
-  const tryExtract = (jsonText: string): boolean => {
-    const obj = safeParseJsonObject(jsonText);
-    if (!obj || typeof obj.name !== 'string') return false;
-    const name = obj.name.trim();
-    if (!name) return false;
-    if (allowedToolNames && !allowedToolNames.has(name)) return false;
-    const args =
-      obj.arguments && typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)
-        ? (obj.arguments as Record<string, unknown>)
-        : {};
-    seq += 1;
+  let batch = text.slice(start);
+  while (batch) {
+    if (!batch.startsWith(open)) return untouched;
+    const end = batch.indexOf(close, open.length);
+    if (end < 0) return untouched;
+    const call = safeParseJsonObject(batch.slice(open.length, end));
+    if (!call || typeof call.name !== 'string' || !allowedToolNames.has(call.name) ||
+        !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments) ||
+        Object.keys(call).some(k => k !== 'name' && k !== 'arguments')) return untouched;
     toolCalls.push({
-      id: `tc-xml-${Date.now()}-${seq}`,
-      name,
-      arguments: args,
+      id: 'tc-xml-' + Date.now() + '-' + (toolCalls.length + 1),
+      name: call.name,
+      arguments: call.arguments as Record<string, unknown>,
     });
-    return true;
-  };
-
-  let cleanText = rawText.replace(
-    /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi,
-    (full, inner: string) => (tryExtract(inner) ? '' : full),
-  );
-
-  cleanText = cleanText.replace(
-    /```tool_call\s*([\s\S]*?)```/gi,
-    (full, inner: string) => (tryExtract(inner) ? '' : full),
-  );
-
-  // Also detect fenced ```json or bare {"name":"<tool>","arguments":{...}} when model omits XML tags
-  if (toolCalls.length === 0 && allowedToolNames && allowedToolNames.size > 0) {
-    cleanText = cleanText.replace(
-      /```(?:json)?\s*(\{[\s\S]*?"name"\s*:[\s\S]*?\})\s*```/gi,
-      (full, inner: string) => (tryExtract(inner) ? '' : full),
-    );
-    if (toolCalls.length === 0) {
-      const trimmed = cleanText.trim();
-      if (trimmed.startsWith('{') && trimmed.endsWith('}') && tryExtract(trimmed)) {
-        cleanText = '';
-      }
-    }
+    batch = batch.slice(end + close.length).trimStart();
   }
-
-  return {
-    cleanText: cleanText.replace(/\n{3,}/g, '\n\n').trim(),
-    toolCalls,
-  };
+  return { cleanText: text.slice(0, start).trimEnd(), toolCalls };
 }
 
 function extractInlineThinkBlocks(rawText: string): {
@@ -461,6 +436,13 @@ export async function syncModelsFromProviderEndpoint(
         inferred.vision = modelId === 'deepseek-flash';
       }
       const existing = byKey.get(key);
+      const output = positiveTokens(entry.max_output_tokens) ?? positiveTokens(entry.maxOutputTokens) ??
+        positiveTokens(entry.max_completion_tokens) ??
+        positiveTokens(entry.top_provider?.max_completion_tokens) ?? positiveTokens(entry.maxTokens) ??
+        positiveTokens(entry.max_tokens);
+      const window = positiveTokens(entry.context_length) ?? positiveTokens(entry.max_context_tokens) ??
+        positiveTokens(entry.contextWindow);
+      const profile = piProfile({ providerId: provider.id, modelId });
       // A provider's unqualified pricing fields may be per token or in USD.
       const quote = entry.currency === 'CNY' ? entry : undefined;
       const prices = {
@@ -476,6 +458,10 @@ export async function syncModelsFromProviderEndpoint(
         if (idx >= 0) {
           updated[idx] = {
             ...existing,
+            ...(output && { maxOutputTokens: output }),
+            ...(window && { maxContextTokens: window, effectiveContextTokens: Math.min(window, existing.effectiveContextTokens) }),
+            ...(!window && officialDeepSeek && existing.maxContextTokens === 128000 &&
+              existing.effectiveContextTokens === profile?.[0] && { maxContextTokens: existing.effectiveContextTokens }),
             ...(refreshPrices && prices),
             capabilities: {
               ...existing.capabilities,
@@ -486,8 +472,7 @@ export async function syncModelsFromProviderEndpoint(
           };
         }
       } else {
-        const ctx =
-          Number(entry.context_length ?? entry.max_context_tokens) || (officialDeepSeek ? 1_000_000 : 128000);
+        const ctx = window ?? profile?.[0] ?? 128000;
         const created: ModelConfig = {
           id: `${provider.id}:${modelId}`,
           providerId: provider.id,
@@ -497,7 +482,8 @@ export async function syncModelsFromProviderEndpoint(
           accentColor: provider.accentColor,
           capabilities: inferred,
           maxContextTokens: ctx,
-          effectiveContextTokens: Math.min(ctx, 200000),
+          effectiveContextTokens: ctx,
+          ...(output && { maxOutputTokens: output }),
           maxConcurrency: 4,
           ...prices,
           benchTokPerSec: 0,
@@ -528,7 +514,7 @@ export async function syncModelsFromProviderEndpoint(
   }
 }
 
-function buildEffectiveMessages(opts: StreamCompletionOptions): ChatMessage[] {
+export function buildEffectiveMessages(opts: Pick<StreamCompletionOptions, 'messages' | 'systemPrompt' | 'userPrompt' | 'imageDataUrls'>): ChatMessage[] {
   if (opts.messages && opts.messages.length > 0) {
     const hasSystem = opts.messages[0]?.role === 'system';
     if (hasSystem || !opts.systemPrompt) return opts.messages;
@@ -826,8 +812,31 @@ async function runLocalCliCompletion(
   });
 }
 
-export function modelAccessDenied(message: string) {
-  return /model not allowed|model_not_found|model.?access.?denied|model.{0,60}(?:forbidden|not available for your account)|无权使用.{0,12}模型/i.test(message);
+// Transport status and structured provider fields are the only retry
+// signals. Messages are retained for diagnosis and never parsed as commands.
+export function providerIssue(status: number, body: string) {
+  let code:unknown, param:unknown, type:unknown;
+  try {
+    const value = JSON.parse(body);
+    const issue = value?.error ?? value;
+    type = issue?.type;
+    code = issue?.code ?? type;
+    param = issue?.param;
+  } catch { /* Plain text carries no machine-readable error code. */ }
+  const accessDenied = code === 'model_not_found' || code === 'model_access_denied' || code === 'model_not_allowed';
+  const context = code === 'context_length_exceeded' || code === 'max_tokens_exceeded';
+  const lowerTokens = status === 400 && !accessDenied && (context || param === 'max_tokens' || param === 'max_completion_tokens');
+  const withoutTools = !accessDenied && !lowerTokens && (status === 501 || ([400,422].includes(status) &&
+    (param === 'tools' || param === 'tool_choice' || code === 'unsupported_tools' || code === 'tools_not_supported')));
+  const outcomeUnknown = status === 408 || status === 504;
+  // A gateway that has no usable account needs an operator or a quota
+  // reset. An immediate retry against the same pool cannot repair it.
+  const deferred = status === 503 && (type === 'no_available_account' || code === 'no_available_account');
+  const retryable = !deferred && !outcomeUnknown && !accessDenied && ([425,429].includes(status) || (status >= 500 && status !== 501));
+  const failureCause: import('../src/types/runtime').FailureCause = accessDenied ? 'model'
+    : context ? 'context' : status === 401 || status === 403 ? 'permission'
+    : outcomeUnknown || status >= 500 ? 'environment' : retryable || lowerTokens || withoutTools ? 'model' : 'unknown';
+  return { accessDenied, lowerTokens, withoutTools, outcomeUnknown, retryable, failureCause, ...(deferred&&{deferred}) };
 }
 
 export async function streamModelCompletion(
@@ -841,7 +850,7 @@ export async function streamModelCompletion(
     vault,
     signal,
     onDelta,
-    maxOutputTokens = 16384,
+    maxOutputTokens,
   } = opts;
 
   const configError = workBuddyConfigError(provider) ??
@@ -903,6 +912,12 @@ export async function streamModelCompletion(
     let cacheCreationTokens: number | undefined;
     let outputTokens: number | undefined;
     const nativeToolCalls: ModelToolCall[] = [];
+    let invalidToolBatch = false;
+    const addNativeCall = (id: string, name: string, raw: string) => {
+      const args = safeParseJsonObject(raw || '{}');
+      if (!name || !args) { invalidToolBatch = true; return; }
+      nativeToolCalls.push({ id, name, arguments: args });
+    };
     let transportPending = false;
     let sawStreamError = false;
     let sawTerminalFrame = false;
@@ -947,56 +962,16 @@ export async function streamModelCompletion(
 
         transportPending = false;
         if (!res.ok || !res.body) {
-          const errBody = await readRedactedError(res, vault, 220);
-          if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
-            return {
-              retryLowerTokens:
-                tokenLimit > 32768
-                  ? 32768
-                  : tokenLimit > 16384
-                    ? 16384
-                    : tokenLimit > 8192
-                      ? 8192
-                      : 4096,
-              result: {
-                usedRealApi: false,
-                source: 'local-engine',
-                text: '',
-                reasoning: '',
-                toolCalls: [],
-                tokens: 0,
-                latencyMs: Date.now() - started,
-                error: `HTTP ${res.status}: ${errBody}`,
-              },
-            };
-          }
-          if (useNativeTools && hasTools && !modelAccessDenied(errBody) && (res.status === 400 || res.status === 422 || res.status === 501)) {
-            return {
-              retryWithoutTools: true,
-              result: {
-                usedRealApi: false,
-                source: 'local-engine',
-                text: '',
-                reasoning: '',
-                toolCalls: [],
-                tokens: 0,
-                latencyMs: Date.now() - started,
-                error: `HTTP ${res.status}: ${errBody}`,
-              },
-            };
-          }
+          const body = await readRedactedError(res, vault, 8192);
+          const issue = providerIssue(res.status, body);
           return {
+            retryLowerTokens: issue.lowerTokens && tokenLimit > 1 ? Math.floor(tokenLimit / 2) : undefined,
+            retryWithoutTools: !!(useNativeTools && hasTools && issue.withoutTools),
             result: {
-              usedRealApi: false,
-              source: 'local-engine',
-              text: '',
-              reasoning: '',
-              toolCalls: [],
-              tokens: 0,
-              latencyMs: Date.now() - started,
-              error: `HTTP ${res.status}: ${errBody}`,
-              outcomeUnknown: res.status === 408 || res.status === 504,
-              retryable: [425, 429].includes(res.status) || (res.status >= 500 && res.status !== 504),
+              usedRealApi:false, source:'local-engine', text:'', reasoning:'', toolCalls:[],
+              tokens:0, latencyMs:Date.now() - started, error:`HTTP ${res.status}: ${body.slice(0,220)}`,
+              accessDenied:issue.accessDenied, failureCause:issue.failureCause,
+              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred,
             },
           };
         }
@@ -1100,12 +1075,7 @@ export async function streamModelCompletion(
         }
 
         for (const entry of blockTools.values()) {
-          if (!entry.name) continue;
-          nativeToolCalls.push({
-            id: entry.id,
-            name: entry.name,
-            arguments: safeParseJsonObject(entry.rawJson) ?? {},
-          });
+          addNativeCall(entry.id, entry.name, entry.rawJson);
         }
       } else {
         const serializedMessages = serializeOpenAiMessages(
@@ -1118,6 +1088,9 @@ export async function streamModelCompletion(
           stream: true,
           max_tokens: tokenLimit,
           messages: serializedMessages,
+          ...(opts.flashReasoning && model.modelId === 'deepseek-flash' && isDirectDeepSeek(provider)
+            ? opts.flashReasoning==='disabled' ? { thinking: { type: 'disabled' } } : {reasoning_effort:'low'}
+            : {}),
         };
         if (useNativeTools && hasTools) {
           payload.tools = tools!.map((t) => ({
@@ -1145,60 +1118,16 @@ export async function streamModelCompletion(
 
         transportPending = false;
         if (!res.ok || !res.body) {
-          const errBody = await readRedactedError(res, vault, 220);
-          if (res.status === 400 && /max_tokens|max_completion_tokens|invalid.*token/i.test(errBody) && tokenLimit > 4096) {
-            return {
-              retryLowerTokens:
-                tokenLimit > 32768
-                  ? 32768
-                  : tokenLimit > 16384
-                    ? 16384
-                    : tokenLimit > 8192
-                      ? 8192
-                      : 4096,
-              result: {
-                usedRealApi: false,
-                source: 'local-engine',
-                text: '',
-                reasoning: '',
-                toolCalls: [],
-                tokens: 0,
-                latencyMs: Date.now() - started,
-                error: `HTTP ${res.status}: ${errBody}`,
-              },
-            };
-          }
-          if (
-            useNativeTools &&
-            hasTools && !modelAccessDenied(errBody) &&
-            (res.status === 400 || res.status === 422 || res.status === 501)
-          ) {
-            return {
-              retryWithoutTools: true,
-              result: {
-                usedRealApi: false,
-                source: 'local-engine',
-                text: '',
-                reasoning: '',
-                toolCalls: [],
-                tokens: 0,
-                latencyMs: Date.now() - started,
-                error: `HTTP ${res.status}: ${errBody}`,
-              },
-            };
-          }
+          const body = await readRedactedError(res, vault, 8192);
+          const issue = providerIssue(res.status, body);
           return {
+            retryLowerTokens: issue.lowerTokens && tokenLimit > 1 ? Math.floor(tokenLimit / 2) : undefined,
+            retryWithoutTools: !!(useNativeTools && hasTools && issue.withoutTools),
             result: {
-              usedRealApi: false,
-              source: 'local-engine',
-              text: '',
-              reasoning: '',
-              toolCalls: [],
-              tokens: 0,
-              latencyMs: Date.now() - started,
-              error: `HTTP ${res.status}: ${errBody}`,
-              outcomeUnknown: res.status === 408 || res.status === 504,
-              retryable: [425, 429].includes(res.status) || (res.status >= 500 && res.status !== 504),
+              usedRealApi:false, source:'local-engine', text:'', reasoning:'', toolCalls:[],
+              tokens:0, latencyMs:Date.now() - started, error:`HTTP ${res.status}: ${body.slice(0,220)}`,
+              accessDenied:issue.accessDenied, failureCause:issue.failureCause,
+              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred,
             },
           };
         }
@@ -1306,12 +1235,7 @@ export async function streamModelCompletion(
         const sortedKeys = Array.from(accTools.keys()).sort((a, b) => a - b);
         for (const key of sortedKeys) {
           const entry = accTools.get(key)!;
-          if (!entry.name) continue;
-          nativeToolCalls.push({
-            id: entry.id,
-            name: entry.name,
-            arguments: safeParseJsonObject(entry.rawArgs) ?? {},
-          });
+          addNativeCall(entry.id, entry.name, entry.rawArgs);
         }
       }
 
@@ -1324,7 +1248,7 @@ export async function streamModelCompletion(
       }
       let finalText = thinkSplit.cleanedText;
       let finalToolCalls = nativeToolCalls;
-      if (hasTools && nativeToolCalls.length === 0) {
+      if (!useNativeTools && allowedToolNames && !invalidToolBatch && !nativeToolCalls.length) {
         const extracted = extractTextToolCalls(finalText, allowedToolNames);
         if (extracted.toolCalls.length > 0) {
           finalText = extracted.cleanText;
@@ -1340,15 +1264,29 @@ export async function streamModelCompletion(
           : stopReason !== undefined && !NORMAL_STOP_REASONS.has(stopReason)
             ? stopReason
             : undefined;
-      const producedOutput = Boolean(finalText.trim() || finalToolCalls.length || fullReasoning.trim());
+      const producedOutput = Boolean(invalidToolBatch || finalText.trim() || finalToolCalls.length || fullReasoning.trim());
       let truncatedInReasoning = false;
-      if (!finalText.trim() && !finalToolCalls.length) {
+      if (!invalidToolBatch && !finalText.trim() && !finalToolCalls.length) {
         if (abnormalReason) {
           // The incomplete response below reports the truncation explicitly.
         } else if (fullReasoning.trim().length > 0) {
           truncatedInReasoning = true;
         } else {
-          throw new Error('空响应，未收到有效文本或工具调用。');
+          // A completed empty response is a known model failure. An interrupted
+          // stream has no such guarantee and must be reconciled before retry.
+          return {
+            result: {
+              usedRealApi: false, source: 'local-engine',
+              text: '', reasoning: '', toolCalls: [],
+              tokens: (inputTokens ?? 0) + (outputTokens ?? 0),
+              inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens,
+              responseModels: [...responseModels],
+              latencyMs: Date.now() - started,
+              error: terminalFrame ? '空响应，未收到有效文本或工具调用。' : '对话流缺少结束帧',
+              failureCause: terminalFrame ? 'model' : 'environment',
+              outcomeUnknown: !terminalFrame, retryable: terminalFrame,
+            },
+          };
         }
       }
 
@@ -1386,6 +1324,7 @@ export async function streamModelCompletion(
             latencyMs: Date.now() - started,
             error: `响应未完整结束（${field}=${abnormalReason}）` +
               (producedOutput ? '，已产生的输出可能计费，结果待核对' : '，未产生可用输出'),
+            failureCause: 'model',
             outcomeUnknown: producedOutput,
             retryable: !producedOutput,
             ...(truncatedInReasoning ? { truncatedInReasoning: true } : {}),
@@ -1401,7 +1340,11 @@ export async function streamModelCompletion(
           responseModels: [...responseModels],
           incompleteStream: !terminalFrame,
           reasoning: fullReasoning,
-          toolCalls: finalToolCalls,
+          toolCalls: invalidToolBatch ? [] : finalToolCalls,
+          ...(invalidToolBatch && terminalFrame ? {
+            error: '模型工具调用格式无效，整批操作未执行',
+            invalidResponse: true, failureCause: 'model' as const, retryable: false,
+          } : {}),
           tokens: totalTokens,
           inputTokens,
           cachedInputTokens,
@@ -1449,17 +1392,17 @@ export async function streamModelCompletion(
           inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens,
           latencyMs: Date.now() - started,
           error: vault.redact(err instanceof Error ? err.message : String(err)),
+          failureCause: transportPending ? 'environment' : 'unknown',
           outcomeUnknown: transportPending,
           responseModels: [...responseModels],
-          retryable: !signal.aborted && !transportPending,
+          retryable: false,
         },
       };
     }
   };
 
-  const isFimCompletionModel = /codewise|completion/i.test(model.modelId);
-  let useNative = hasTools && !isFimCompletionModel;
-  let currentTokenLimit = maxOutputTokens;
+  let useNative = hasTools && model.capabilities.toolCalls;
+  let currentTokenLimit = fitOutput(model, projectedInput(messages, tools), maxOutputTokens);
 
   for (let attempt = 0; attempt < 5 && !signal.aborted; attempt += 1) {
     const res = await runAttempt(useNative, currentTokenLimit);

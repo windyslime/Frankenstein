@@ -90,10 +90,33 @@ export const SLOT_ORDER_RIGHT: AnatomicalSlotId[] = ['eyes', 'chest', 'left_arm'
 export const ASSEMBLY_PRESET_ID = 'from-scratch';
 export const CUSTOM_PRESET_ID = 'custom';
 
+export const DIRECT_FLASH_ID = isBeta ? '' : 'deepseek:deepseek-flash';
+const glm = isBeta ? '' : 'workbuddy-gateway:glm-5.4';
+const mini = isBeta ? '' : 'workbuddy-gateway:minimax-m4';
+const role = (modelId: string) => ({ modelId, backupModelId: null, locked: false });
+export const DEFAULT_RIG: RigPreset = {
+  id: 'frankenstein-direct',
+  name: isBeta ? '' : '三模型协作 · 直连 DeepSeek',
+  mode: 'frankenstein',
+  assignments: {
+    head: role(DIRECT_FLASH_ID), right_arm: role(DIRECT_FLASH_ID), legs: role(DIRECT_FLASH_ID),
+    eyes: role(glm), chest: role(glm), torso: role(glm),
+    throat: role(mini), left_arm: role(mini),
+  },
+};
+
+export const FLASH_RIG: RigPreset = {
+  id: 'frankenstein-flash',
+  name: isBeta ? '' : '纯 DeepSeek Flash · 直连协作',
+  mode: 'frankenstein',
+  assignments: Object.fromEntries(ANATOMICAL_SLOTS.map(({ id }) =>
+    [id, { ...role(DIRECT_FLASH_ID), locked: true }])) as RigPreset['assignments'],
+};
+
 export const RIG_PRESETS: RigPreset[] = isBeta ? [] : [
   {
     id: 'frankenstein-octacore',
-    name: '弗兰肯斯坦 · 默认配置',
+    name: '弗兰肯斯坦 · 多模型组合',
     mode: 'frankenstein',
     assignments: {
       head: { modelId: 'claude-opus-4-6', backupModelId: 'gpt-5-2-codex', locked: true },
@@ -180,6 +203,7 @@ export function availablePresets(models: ModelConfig[]): RigPreset[] {
   const normalize = (value: string) => value.toLowerCase().replaceAll('.', '-');
   const resolve = (id: string | null) => {
     if (!id) return null;
+    if (id.includes(":")) return models.find(m => m.id === id && m.providerId + ":" + m.modelId === id)?.id ?? null;
     const target = normalize(id);
     return (
       models.find((m) => m.id === id) ??
@@ -190,7 +214,7 @@ export function availablePresets(models: ModelConfig[]): RigPreset[] {
       })
     )?.id ?? null;
   };
-  return RIG_PRESETS.flatMap(preset => {
+  return [DEFAULT_RIG, FLASH_RIG, ...RIG_PRESETS].flatMap(preset => {
     const assignments = { ...preset.assignments };
     for (const { id } of ANATOMICAL_SLOTS) {
       const slot = assignments[id];

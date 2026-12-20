@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { compileGraph, runGraph, type NodeContext } from '../../server/dag';
+import { RunFailure } from '../../server/failures';
+import { compileGraph, reviseGraph, runGraph, type NodeContext } from '../../server/dag';
 import { Snapshots, workspaceRevision } from '../../server/snapshots';
 import { Budget, parsePreferences } from '../../server/budget';
 import { newBoard } from '../../server/lifecycle';
@@ -48,7 +49,7 @@ it('starts independent writers together then unlocks the consumer, retrying just
   const starts:string[] = [];
   const result = await executeGraph(async (dir,{node,attempt}) => {
     starts.push(node.id);
-    if (node.id === 'api' && attempt === 1) { await delay(10); throw new Error('local problem'); }
+    if (node.id === 'api' && attempt === 1) { await delay(10); throw new RunFailure('implementation','权限 预算 操作结果未知',true); }
     if (node.id === 'join') expect(fs.readdirSync(dir).sort()).toEqual(['api.ts','client.ts']);
     else expect(fs.readdirSync(dir)).toEqual([]);
     fs.writeFileSync(path.join(dir,node.output),node.id);
@@ -217,4 +218,145 @@ it.each(['sequential','parallel','elimination'] as const)('keeps the winning lan
   expect(best?.report).toMatchObject({lane:'secondary',authors:['secondary'],parents:[ids[1]],passed:true});
   if(strategy==='elimination') expect(delivery.candidates[0].eliminatedBy).toBe(ids[1]);
   expect(fs.readdirSync(root)).toEqual(['secondary']);
+});
+
+it.each(['没有任何提示','transient error','temporary interruption'])('never retries a permission refusal based on prose %s', async message=>{
+  const result=await executeGraph(async (dir,{node})=>{
+    if(node.id==='api') throw new RunFailure('permission',message);
+    fs.writeFileSync(path.join(dir,node.output),node.id);
+    return {dir,authors:[]};
+  });
+  expect(result.nodes[0]).toMatchObject({attempts:1,status:'failed',failureCause:'permission'});
+});
+
+it('restores the original node reservation for an unpriced call without transferring spend from a different node',()=>{
+  const task=structuredClone(INITIAL_TASKS[0]);
+  task.runtime=newBoard(task,'request',root,workspaceRevision(root));
+  task.budgetCny=5;
+  task.spentCny=0;
+  const model={...INITIAL_MODELS[0],inputPricePer1M:1000,outputPricePer1M:1000};
+  const entry={seq:1,type:'usage' as const,time:'',detail:'',actor:'',model:'',tokens:500,costCny:null,
+    runId:task.runtime.runId,operation:'execute/1/main/api/1/0',reservedCostCny:0.35};
+  task.ledger=[entry,{...entry,seq:2,operation:'execute/1/main/other/1/0'}];
+  const budget=new Budget(task);
+  budget.limitNode('right_arm',0.5,'api');
+  const allowed=budget.reserve('right_arm',model,10,300);
+  expect(allowed.maxOutputTokens).toBeCloseTo(140,0);
+  allowed.release(20,0.02);
+  expect(task.ledger[0].costCny).toBeNull();
+  task.ledger=[{...entry,outcomeUnknown:true}];
+  budget.limitNode('right_arm',0.5,'api');
+  expect(()=>budget.reserve('right_arm',model,10,300)).toThrow(/预算/);
+});
+
+it('keeps reviewers from changing owners, budgets, checks or scope during structural plan repair',()=>{
+  const base=build();
+  const revise=(value:unknown)=>reviseGraph(base,value,root,['C1','C2']);
+  for(const patch of [{files:['other.ts']},{owner:'left_arm'},{budgetCny:4},{id:'missing'},
+    {acceptance:['C2']},{dependencies:['join']},{input:''}]){
+    expect(()=>revise([{id:'api',...patch}])).toThrow(RunFailure);
+  }
+  const next=revise([{id:'client',dependencies:['api'],input:'use the API contract'}]);
+  expect(next[1].dependencies).toEqual(['api']);
+  expect(base[1].dependencies).toEqual([]);
+  expect(next[1].files).toEqual(base[1].files);
+});
+
+it('dispatches the first ready unit in each lane instead of popping the last one', async () => {
+  const graph=build([specs[0],specs[1],{...specs[2],dependencies:[]}]);
+  const pool=new Snapshots(root);
+  const order:string[]=[];
+  try {
+    await runGraph({nodes:graph,pool,base:pool.fork(),signal:new AbortController().signal,
+      checkpoint:async()=>{},wave:1,redact:String,progress:()=>{},
+      async execute(dir,{node}) {
+        order.push(node.id);
+        fs.writeFileSync(path.join(dir,node.output),node.id);
+        return {dir,authors:[node.id]};
+      }});
+    expect(order).toEqual(['api','client','join']);
+  } finally {pool.close();}
+});
+
+it('validates a batch of 25 separate deliverables and an integrating node without relaxing ownership',()=>{
+  const items=Array.from({length:25},(_,i)=>({...specs[0],id:'part-'+i,files:[i+'.json']}));
+  const last={...specs[2],dependencies:items.map(n=>n.id)};
+  const batch=()=>compileGraph([...items,last],root,26,['C1','C2']);
+  expect(batch()).toHaveLength(26);
+  items[24].files=['0.json'];
+  expect(batch).toThrow(/文件范围冲突/);
+});
+
+it('releases a consumer as soon as its actual dependency finishes, without leaking unrelated files',async()=>{
+  const graph=build([specs[0],specs[1],{...specs[2],dependencies:['api']}]);
+  const pool=new Snapshots(root);
+  let release=()=>{};
+  const gate=new Promise<void>(done=>{release=done;});
+  const finished:string[]=[];
+  const watchdog=setTimeout(release,500);
+  try {
+    const result=await runGraph({nodes:graph,pool,base:pool.fork(),signal:new AbortController().signal,
+      checkpoint:async()=>{},wave:1,redact:String,progress:()=>{},
+      async execute(dir,{node}) {
+        if(node.id==='client')await gate;
+        if(node.id==='join'){
+          expect(fs.readdirSync(dir)).toEqual(['api.ts']);
+          release();
+        }
+        fs.writeFileSync(path.join(dir,node.output),node.id);
+        finished.push(node.id);
+        return {dir,authors:[node.id]};
+      }});
+    expect(finished).toEqual(['api','join','client']);
+    expect(fs.readdirSync(result.dir).sort()).toEqual(['api.ts','client.ts','main.ts']);
+  } finally {clearTimeout(watchdog);release();pool.close();}
+});
+
+it('schedules multiple disjoint writers of one model and merges a diamond once',async()=>{
+  const pool=new Snapshots(root);
+  const common={...specs[0],id:'common',files:['common.ts']};
+  const rows=[common,{...specs[0],dependencies:['common']},
+    {...specs[1],owner:'right_arm',dependencies:['common']},specs[2]];
+  try {
+    const graph=compileGraph(rows,root,4,['C1','C2']);
+    let active=0,peak=0;
+    const result=await runGraph({nodes:graph,pool,base:pool.fork(),signal:new AbortController().signal,
+      checkpoint:async()=>{},wave:1,redact:String,progress:()=>{},parallelism:{right_arm:2},
+      async execute(dir,{node}){
+        active++;peak=Math.max(active,peak);
+        if(node.id==='join')expect(fs.readdirSync(dir).sort()).toEqual(['api.ts','client.ts','common.ts']);
+        if(node.id==='client'||node.id==='api')expect(fs.readdirSync(dir)).toEqual(['common.ts']);
+        fs.writeFileSync(path.join(dir,node.files[0]),node.id);
+        await delay(node.id==='api'?12:2);
+        active--;
+        return {dir,authors:[node.id],operations:[node.id]};
+      }});
+    expect(peak).toBe(2);
+    expect(result.operations).toEqual(rows.map(n=>n.id));
+    expect(fs.readdirSync(result.dir).sort()).toEqual(['api.ts','client.ts','common.ts','main.ts']);
+  }finally{pool.close();}
+});
+
+it('keeps in-flight reservations separate for simultaneous workers using the same slot',()=>{
+  const task=structuredClone(INITIAL_TASKS[0]);
+  task.runtime=newBoard(task,'request',root,workspaceRevision(root));
+  task.budgetCny=5;
+  task.spentCny=0;
+  task.ledger=[];
+  const model={...INITIAL_MODELS[0],inputPricePer1M:1000,outputPricePer1M:1000};
+  const b=new Budget(task);
+  b.limitNode('right_arm',0.25,'a');
+  b.limitNode('right_arm',0.75,'b');
+  const a=b.reserve('right_arm',model,50,1000,'execute/1/main/a/1/0');
+  const c=b.reserve('right_arm',model,50,1000,'execute/1/main/b/1/0');
+  expect(a.maxOutputTokens).toBe(200);
+  expect(c.maxOutputTokens).toBe(700);
+  expect(()=>b.reserve('right_arm',model,10,10,'execute/1/main/a/1/1')).toThrow(/预算/);
+  a.release(50,0.05);
+  const next=b.reserve('right_arm',model,20,400,'execute/1/main/a/1/2');
+  expect(next.maxOutputTokens).toBeCloseTo(180,0);
+  c.release(700,0.7);
+  next.release(80,0.08);
+  b.limitNode('right_arm');
+  expect(b.reserve('right_arm',model,1,1000).maxOutputTokens).toBe(1000);
 });

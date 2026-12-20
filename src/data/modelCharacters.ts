@@ -71,7 +71,7 @@ const NAME_PATTERNS: readonly [ModelCharacterId, RegExp][] = [
   ['doubao', /dou[\s_-]*bao|豆包/i],
 ];
 
-function matchName(value: string): ModelCharacterId | null {
+export function catalogCharacter(value: string): ModelCharacterId | null {
   // Ignore an aggregator/provider prefix such as openai/claude-opus-4.
   const modelName = value.split('/').at(-1) ?? value;
   return NAME_PATTERNS.find(([, pattern]) => pattern.test(modelName))?.[0] ?? null;
@@ -81,5 +81,5 @@ export function resolveModelCharacter(
   model: Pick<ModelConfig, 'name' | 'modelId'> | null | undefined,
 ): ModelCharacterId | null {
   if (!model) return null;
-  return matchName(model.name) ?? matchName(model.modelId);
+  return catalogCharacter(model.name) ?? catalogCharacter(model.modelId);
 }

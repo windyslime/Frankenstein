@@ -1,3 +1,4 @@
+import { RunFailure } from './failures';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +11,7 @@ const skip = skipSnapshotEntry;
 
 // Hash paths, modes and complete bytes, including dirty and untracked files.
 // The inspection preview intentionally truncates and is not a revision identifier.
-export function workspaceRevision(root: string) {
+export function workspaceRevision(root: string, recordPath?: (relative: string) => void) {
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(128 * 1024);
   function walk(dir: string) {
@@ -20,7 +21,9 @@ export function workspaceRevision(root: string) {
       const stat = fs.lstatSync(file);
       if (stat.isDirectory()) { walk(file); continue; }
       if (!stat.isFile()) continue;
-      hash.update(JSON.stringify([path.relative(root, file), stat.mode & 0o777, stat.size]));
+      const relative = path.relative(root, file);
+      recordPath?.(relative);
+      hash.update(JSON.stringify([relative, stat.mode & 0o777, stat.size]));
       const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
       try {
         let bytes: number;
@@ -81,21 +84,21 @@ export interface PublicationPlan {
 function validatePublication(workspace:string, plan:PublicationPlan) {
   const paths=new Set<string>();
   for (const {name,temp} of plan.files) {
-    if (path.normalize(name)!==name || path.normalize(temp)!==temp || !safePath(workspace,name) ||
+    if (path.posix.normalize(name)!==name || path.posix.normalize(temp)!==temp || !safePath(workspace,name) ||
         !safePath(workspace,temp) || path.dirname(temp)!==path.dirname(name) ||
         !/^\.frank-stage-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(path.basename(temp)) ||
-        name===temp || paths.has(name) || paths.has(temp)) throw new Error('临时发布记录不合法');
+        name===temp || paths.has(name) || paths.has(temp)) throw new RunFailure('conflict', '临时发布记录不合法');
     paths.add(name);
     paths.add(temp);
   }
 }
 
 function fileIdentity(root:string, name:string) {
-  if (!safePath(root,name)) throw new Error('发布路径不安全 '+name);
+  if (!safePath(root,name)) throw new RunFailure('conflict', '发布路径不安全 '+name);
   const file=path.join(root,name);
   const stat=fs.lstatSync(file,{throwIfNoEntry:false});
   if (!stat) return null;
-  if (!stat.isFile()) throw new Error('发布对象不是普通文件 '+name);
+  if (!stat.isFile()) throw new RunFailure('conflict', '发布对象不是普通文件 '+name);
   const fd=fs.openSync(file,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const hash=createHash('sha256').update(String(stat.mode & 0o777)+'\n');
@@ -116,8 +119,10 @@ function changes(base: string, candidate: string) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
       else {
-        const rel = path.relative(candidate, file);
-        if (!entry.isFile()) throw new Error('不支持的候选文件类型 ' + rel);
+        // The model, frozen plan, archive and allowed-file list use '/' even
+        // when the underlying filesystem uses Windows path separators.
+        const rel = path.relative(candidate, file).split(path.sep).join('/');
+        if (!entry.isFile()) throw new RunFailure('conflict', '不支持的候选文件类型 ' + rel);
         if (!equal(path.join(base, rel), file)) paths.push(rel);
       }
     }
@@ -135,11 +140,11 @@ export class Snapshots {
   constructor(private readonly workspace: string, expectedRevision?: string) {
     try {
       if (!path.relative(workspace, this.temp).startsWith('..' + path.sep))
-        throw new Error('临时目录不能位于工作区内');
+        throw new RunFailure('conflict', '临时目录不能位于工作区内');
       copy(workspace, this.base);
       this.revision = workspaceRevision(this.base);
       if (expectedRevision && this.revision !== expectedRevision)
-        throw new Error('工作区已变更，请重新核对需求与基线');
+        throw new RunFailure('conflict', '工作区已变更，请重新核对需求与基线');
     } catch (err) {
       this.close();
       throw err;
@@ -162,10 +167,10 @@ export class Snapshots {
     const names=new Set([...previous.map(f=>f.path), ...changes(this.base,dir)]);
     return [...names].sort().map(name => {
       const file = path.join(dir, name);
-      if (!safePath(dir, name)) throw new Error('检查点包含越界文件');
+      if (!safePath(dir, name)) throw new RunFailure('conflict', '检查点包含越界文件');
       const stat = fs.lstatSync(file);
       total += stat.size;
-      if (total > maxArchiveBytes) throw new Error('本轮变更超过检查点存储上限，未发布');
+      if (total > maxArchiveBytes) throw new RunFailure('conflict', '本轮变更超过检查点存储上限，未发布');
       return { path: name, bytes: fs.readFileSync(file).toString('base64'), mode: stat.mode & 0o777 };
     });
   }
@@ -173,16 +178,16 @@ export class Snapshots {
   restore(files: ArchivedFile[], expected: string, staged: string[] = []) {
     const dir = this.fork();
     for (const name of staged) {
-      if (!safePath(dir,name)) throw new Error('临时发布路径无效');
+      if (!safePath(dir,name)) throw new RunFailure('conflict', '临时发布路径无效');
       fs.unlinkSync(path.join(dir,name));
     }
     let total = 0;
     for (const entry of files) {
       if (!safePath(dir, entry.path) || !Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777)
-        throw new Error('检查点文件路径或权限非法');
+        throw new RunFailure('conflict', '检查点文件路径或权限非法');
       const bytes = Buffer.from(entry.bytes, 'base64');
       total += bytes.length;
-      if (total > maxArchiveBytes) throw new Error('检查点过大');
+      if (total > maxArchiveBytes) throw new RunFailure('conflict', '检查点过大');
       const dest = path.join(dir, entry.path);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       // The fork may already contain a read-only version of the file.
@@ -190,7 +195,7 @@ export class Snapshots {
       fs.writeFileSync(dest, bytes, { flag: 'wx' });
       fs.chmodSync(dest, entry.mode);
     }
-    if (workspaceRevision(dir) !== expected) throw new Error('恢复后的候选版本不一致');
+    if (workspaceRevision(dir) !== expected) throw new RunFailure('conflict', '恢复后的候选版本不一致');
     return dir;
   }
 
@@ -198,10 +203,33 @@ export class Snapshots {
     const first = new Set(changes(base, a));
     const second = changes(base, b);
     const conflicts = second.filter((f) => first.has(f));
-    if (conflicts.length) throw new Error('候选修改冲突 ' + conflicts.join('、'));
+    if (conflicts.length) throw new RunFailure('implementation', '候选修改冲突 ' + conflicts.join('、'), true);
     const merged = this.fork(a);
     for (const f of second) fs.cpSync(path.join(b, f), path.join(merged, f));
     return merged;
+  }
+
+  /** Assemble an input tree from already scoped, disjoint node deltas.
+   * Only changed files are copied. A node's inherited siblings never travel
+   * with it, even when several nodes share an ancestor. */
+  compose(base: string, deltas: {dir:string; files:readonly string[]}[]) {
+    const destination = this.fork(base);
+    const seen = new Set<string>();
+    for (const delta of deltas) for (const file of delta.files) {
+      const key = file.normalize('NFC').toLowerCase();
+      if (seen.has(key) || !safePath(delta.dir,file) || !safePath(destination,file) ||
+          path.posix.normalize(file) !== file || !fs.lstatSync(path.join(delta.dir,file)).isFile())
+        throw new RunFailure('conflict','节点合并的文件无效或重复 ' + file);
+      seen.add(key);
+      const dest = path.join(destination,file);
+      fs.mkdirSync(path.dirname(dest), {recursive:true});
+      fs.copyFileSync(path.join(delta.dir,file),dest,fs.constants.COPYFILE_FICLONE);
+    }
+    return destination;
+  }
+
+  wasPresent(file: string) {
+    return safePath(this.base, file) && fs.existsSync(path.join(this.base, file));
   }
 
   diff(dir: string) {
@@ -219,7 +247,7 @@ export class Snapshots {
 
   publicationPlan(dir: string):PublicationPlan {
     return { base:this.revision,revision:workspaceRevision(dir),files:changes(this.base,dir).map(name=>({
-      name, temp:path.join(path.dirname(name),'.frank-stage-'+randomUUID()),
+      name, temp:path.posix.join(path.posix.dirname(name),'.frank-stage-'+randomUUID()),
       before:fileIdentity(this.base,name),after:fileIdentity(dir,name)!,
     })) };
   }
@@ -233,10 +261,10 @@ export class Snapshots {
     const staged:string[]=[];
     for (const f of plan.files) {
       const now=fileIdentity(workspace,f.name);
-      if (now!==f.before && now!==f.after) throw new Error('工作区已变更，未修复 '+f.name);
+      if (now!==f.before && now!==f.after) throw new RunFailure('conflict', '工作区已变更，未修复 '+f.name);
       const tmp=fileIdentity(workspace,f.temp);
       if (tmp!==null) {
-        if (tmp!==f.after) throw new Error('临时文件无法核对，保留现场 '+f.temp);
+        if (tmp!==f.after) throw new RunFailure('conflict', '临时文件无法核对，保留现场 '+f.temp);
         staged.push(f.temp);
       }
     }
@@ -246,36 +274,36 @@ export class Snapshots {
       const candidate=pool.restore(archive,plan.revision,staged);
       if (plan.files.some(f=>fileIdentity(candidate,f.name)!==f.after) ||
           pool.changedPaths(candidate).some(name=>!plan.files.some(f=>f.name===name)))
-        throw new Error('候选发布清单与归档不一致');
-      if (workspaceRevision(workspace)!==observed) throw new Error('工作区已变更，请重新核对');
+        throw new RunFailure('conflict', '候选发布清单与归档不一致');
+      if (workspaceRevision(workspace)!==observed) throw new RunFailure('conflict', '工作区已变更，请重新核对');
       // The only files eligible for cleanup are exact, randomly named
       // staging files from this same operation. Retain unexpected bytes.
       for (const name of staged) {
-        if (fileIdentity(workspace,name)!==fileIdentity(pool.base,name)) throw new Error('临时文件已变化');
+        if (fileIdentity(workspace,name)!==fileIdentity(pool.base,name)) throw new RunFailure('conflict', '临时文件已变化');
         fs.unlinkSync(path.join(workspace,name));
         fs.unlinkSync(path.join(pool.base,name));
       }
       pool.publish(candidate,plan,workspaceRevision(pool.base));
-      if (workspaceRevision(workspace)!==plan.revision) throw new Error('发布后的完整工作区版本不一致');
+      if (workspaceRevision(workspace)!==plan.revision) throw new RunFailure('conflict', '发布后的完整工作区版本不一致');
     } finally {pool.close();}
   }
 
   publish(dir: string, plan=this.publicationPlan(dir), baseRevision=this.revision) {
     validatePublication(this.workspace,plan);
     if (workspaceRevision(this.workspace) !== baseRevision)
-      throw new Error('工作区已变更，原验证证据失效，未覆盖任何文件');
-    if (workspaceRevision(dir)!==plan.revision) throw new Error('发布中的候选已变化');
+      throw new RunFailure('conflict', '工作区已变更，原验证证据失效，未覆盖任何文件');
+    if (workspaceRevision(dir)!==plan.revision) throw new RunFailure('conflict', '发布中的候选已变化');
     const files = changes(this.base, dir);
     const intents = new Map(plan.files.map(f=>[f.name,f]));
     for (const name of files) {
       const intent=intents.get(name);
       if (!intent || !safePath(this.workspace,intent.temp) ||
           fileIdentity(this.base,name)!==intent.before || fileIdentity(dir,name)!==intent.after)
-        throw new Error('发布版本不一致 '+name);
+        throw new RunFailure('conflict', '发布版本不一致 '+name);
     }
     const check = (f: string) => {
       if (!safePath(this.workspace, f) || !equal(path.join(this.base, f), path.join(this.workspace, f)))
-        throw new Error('工作区已变更，未覆盖 ' + f);
+        throw new RunFailure('conflict', '工作区已变更，未覆盖 ' + f);
     };
     files.forEach(check);
     const written: string[] = [];
@@ -291,7 +319,7 @@ export class Snapshots {
           fs.copyFileSync(path.join(dir, f), tmp, fs.constants.COPYFILE_EXCL);
           created=true;
           fs.chmodSync(tmp,fs.statSync(path.join(dir,f)).mode & 0o777);
-          if (fileIdentity(this.workspace,record.temp)!==record.after) throw new Error('临时文件摘要不匹配');
+          if (fileIdentity(this.workspace,record.temp)!==record.after) throw new RunFailure('conflict', '临时文件摘要不匹配');
           check(f);
           if (fs.existsSync(path.join(this.base, f))) fs.renameSync(tmp, target);
           else fs.linkSync(tmp, target);

@@ -13,7 +13,7 @@ import { Snapshots, workspaceRevision } from '../../server/snapshots';
 import { performedChecks, publicTests } from './publicChecks';
 import { runAblation, type Track } from './ablation';
 import { publicPrompt } from './cases';
-import { EvaluationEngine, usage } from './engine';
+import { EvaluationEngine, gradingDraft, usage } from './engine';
 import { readFiles, writeFiles, type Submission } from './grader';
 import { fingerprint, seal } from './integrity';
 import { limits, versions, type Freeze, type Key, type Pin } from './registration';
@@ -77,7 +77,7 @@ function configure(db: FrankensteinDatabase, engine: EvaluationEngine, f: Freeze
   const task: TaskRecord = {
     id: randomUUID(), title:'离线任务', mode:'frankenstein', state:'新建', paused:false,
     workspacePath:ws, workspaceLabel:'workspace', branchOrCollection:'', worktreeCount:0, turnCount:0, spentCny:0,
-    budgetCny, preferences:{timeoutMs,tokenLimit}, coordinatorModelId:slots.head.modelId!, pendingCoordinatorModelId:null,
+    budgetCny, preferences:{timeoutMs,tokenLimit:tokenLimit ?? undefined}, coordinatorModelId:slots.head.modelId!, pendingCoordinatorModelId:null,
     brief:{goal:'按登记原文提交文件',scope:'当前工作区',acceptanceCriteria:[],confirmedDecisions:[],openQuestions:[]},
     stream:[],roleProfiles:[],diffFiles:[],ledger:[],terminalOutput:{command:'',exitCode:0,durationMs:0,lines:[]},
   };
@@ -174,9 +174,13 @@ export async function dispatch(dir: string, f: Freeze, key: Key, authorized: str
       };
       try {
         if (first) record.first = submission(first.id);
-        if (selected) {
+        if (selected && task.delivery?.published === false) {
+          const draft = gradingDraft(task, db.runs, pool);
+          record.final = { files: readFiles(draft.dir), tools: draft.tools };
+        } else if (selected) {
           const final = submission(selected.id);
-          if (workspaceRevision(ws) !== selected.workspaceRevision || fingerprint(final.files) !== fingerprint(readFiles(ws)))
+          if (!selected.passed || board.publishedRevision !== selected.workspaceRevision ||
+              workspaceRevision(ws) !== selected.workspaceRevision || fingerprint(final.files) !== fingerprint(readFiles(ws)))
             throw new Error('提交与实际发布版本不一致');
           record.final = final;
         }

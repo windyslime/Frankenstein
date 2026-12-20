@@ -17,7 +17,7 @@ import { ModelIdField } from '../../components/ui/ModelIdField';
 import { ModelPriceFields, validatePrices } from '../../components/ui/ModelPriceFields';
 import { formatCny, priceLabel, rate } from '../../services/pricing';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
-import { workBuddyConfigError } from '../../services/workbuddy';
+import { isWorkBuddy, workBuddyConfigError } from '../../services/workbuddy';
 import { useAppStore } from '../../store/useAppStore';
 import type { ModelConfig, ProviderConfig, ProviderProtocol } from '../../types/domain';
 
@@ -207,6 +207,7 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
   const [secretNotice, setSecretNotice] = useState<string | null>(null);
 
   const [pName, setPName] = useState('');
+  const [workBuddy, setWorkBuddy] = useState(false);
   const [pProtocol, setPProtocol] = useState<ProviderProtocol>('openai-compatible');
   const [pBaseUrl, setPBaseUrl] = useState(isBeta ? '' : 'https://api.example.com/v1');
   const [pKeyRef, setPKeyRef] = useState('');
@@ -259,6 +260,7 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
   }, [startAdding, openAddProvider]);
 
   const closeAddProvider = useCallback(() => {
+    setWorkBuddy(false);
     setPName('');
     setPProtocol('openai-compatible');
     setPBaseUrl(isBeta ? '' : 'https://api.example.com/v1');
@@ -315,7 +317,8 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
     return { keepAliveOnce, coldStart, netSaving };
   }, [cacheHitTokensK, newTokensK, outputTokensK, wakeIntervalMin, providerModels]);
 
-  const configError = providerConfigError({ name: pName, baseUrl: pBaseUrl, protocol: pProtocol });
+  const gateway = workBuddy ? 'workbuddy' : undefined;
+  const configError = providerConfigError({ name: pName, baseUrl: pBaseUrl, protocol: pProtocol }) || workBuddyConfigError({ gateway, baseUrl: pBaseUrl, protocol: pProtocol });
   const keyRefError = useMemo(() => {
     if (!addProviderOpen) return null;
     const trimmed = pKeyRef.trim();
@@ -346,7 +349,8 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
       return;
     }
     const created = addProvider({
-      name: trimmedName,
+      name: pName.trim(),
+      gateway,
       protocol: pProtocol,
       baseUrl: pBaseUrl.trim(),
       apiKeyRef: pKeyRef.trim(),
@@ -655,7 +659,7 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                 <div className="provider-field">
                   <div className="text-[11px] text-[var(--text-muted)]">接入协议</div>
                   <div className="font-mono-num mt-1 font-medium text-[var(--text-primary)]">
-                    {activeProvider.protocol}
+                    {activeProvider.protocol}{isWorkBuddy(activeProvider) && ' · WorkBuddy'}
                   </div>
                 </div>
                 <div className="provider-field">
@@ -1104,6 +1108,10 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 text-[var(--text-secondary)]">
+                <input type="checkbox" checked={workBuddy} onChange={e => setWorkBuddy(e.target.checked)} />
+                WorkBuddy 网关
+              </label>
               <div>
                 <label htmlFor="np-url" className="mb-1 block text-[var(--text-secondary)]">
                   Base URL

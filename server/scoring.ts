@@ -1,9 +1,10 @@
+import { isChatModel } from '../src/data/availableModels';
 import {
   ACTION_SKILL_LABELS,
   ACTION_SKILL_SHORT_LABELS,
   ALL_ACTION_SKILLS,
   MODEL_CHARACTER_LABELS,
-  resolveModelCharacter,
+  catalogCharacter,
   type ModelCharacterId,
 } from '../src/data/modelCharacters';
 import type {
@@ -12,7 +13,7 @@ import type {
   AnatomicalSlotId,
   ModelConfig,
   ModelSkillSummary,
-  WorkMode,
+  TaskRecord,
 } from '../src/types/domain';
 
 export {
@@ -20,7 +21,6 @@ export {
   ACTION_SKILL_SHORT_LABELS,
   ALL_ACTION_SKILLS,
   MODEL_CHARACTER_LABELS,
-  resolveModelCharacter,
   type ModelCharacterId,
 };
 
@@ -29,9 +29,11 @@ export const EMA_DECAY_GAMMA = 0.9;
 export const OBJECTIVE_WEIGHT = 0.7;
 export const LLM_REVIEW_WEIGHT = 0.3;
 
-const FIM_ONLY_PATTERN = /codewise|completion|embed|rerank|whisper|asr|tts/i;
-const SMALL_OR_LITE_PATTERN = /(?:^|[-_/:.])(?:3b|7b|8b|wb-lite|lite|mini|flash|nano|quick-answer|auto|default)(?:$|[-_/:.])/i;
-const FLAGSHIP_PATTERN = /opus|pro|max|codex|reasoner|m4|glm-5\.[34]|kimi-k3|deepseek-v4|deepseek-r1|sonnet-4|gpt-5/i;
+
+// Personal display labels and marketing words never change routing.
+export function resolveModelCharacter(model: Pick<ModelConfig, 'modelId'> | undefined | null) {
+  return model ? catalogCharacter(model.modelId) : null;
+}
 
 const CHARACTER_BASE_PRIORS: Record<ModelCharacterId, Partial<Record<ActionSkillId, number>>> = {
   claude: {
@@ -158,17 +160,10 @@ export function normalizeActionSkills(raw: unknown): ActionSkillId[] {
 }
 
 export function getCharacterSkillPrior(model: ModelConfig, skill: ActionSkillId): number {
-  if (FIM_ONLY_PATTERN.test(model.modelId)) return 25;
+  if (!isChatModel(model)) return 25;
 
   const character = resolveModelCharacter(model);
   let prior = (character && CHARACTER_BASE_PRIORS[character]?.[skill]) ?? 70;
-
-  if (FLAGSHIP_PATTERN.test(model.modelId) || FLAGSHIP_PATTERN.test(model.name)) {
-    prior += 3;
-  }
-  if (SMALL_OR_LITE_PATTERN.test(model.modelId)) {
-    prior -= skill === 'cli_test_verification' ? 4 : 10;
-  }
 
   if (model.capabilities.reasoning) {
     if (skill === 'task_decomposition' || skill === 'blind_code_review' || skill === 'surgical_edit') {
@@ -206,56 +201,28 @@ export function getCharacterSkillPrior(model: ModelConfig, skill: ActionSkillId)
   return clampScore(prior, 25, 84);
 }
 
-export function inferTaskRequiredSkills(
-  mode: WorkMode,
-  text: string,
-  slotId: AnatomicalSlotId,
-): ActionSkillId[] {
-  if (slotId === 'head' || slotId === 'chest' || slotId === 'throat') {
-    return ['task_decomposition'];
+// Demand and execution are separate. An empty list means unknown. The
+// ranker has its own cold-start prior, never persisted as an observation.
+export function requiredSkillsFor(task: Pick<TaskRecord, 'mode' | 'runtime'> | undefined,
+  slotId: AnatomicalSlotId): ActionSkillId[] {
+  if (slotId === 'head' || slotId === 'chest' || slotId === 'throat') return ['task_decomposition'];
+  if (slotId === 'torso') return ['blind_code_review'];
+  if (slotId === 'eyes') return ['visual_critique'];
+  if (slotId === 'legs') return ['cli_test_verification'];
+  const requirement = task?.runtime?.requirement;
+  const skills = new Set<ActionSkillId>(requirement?.routing?.requiredSkills);
+  for (const skill of task?.runtime?.plannedSkills ?? []) skills.add(skill);
+  if (task?.mode === 'shangyang') skills.add('research_synthesis');
+  for (const row of requirement?.acceptance ?? []) {
+    for (const check of row.checks ?? []) {
+      if (check.kind === 'document') skills.add('research_synthesis');
+      if (check.kind === 'browser' || check.kind === 'replay' ||
+          (check.kind === 'assertion' && 'width' in check.probe)) skills.add('visual_webgl_ui');
+      if (check.kind === 'diff' && check.operation === 'modify') skills.add('surgical_edit');
+      if (check.kind === 'diff' && check.operation === 'create') skills.add('greenfield_codegen');
+    }
   }
-  if (slotId === 'torso') {
-    return ['blind_code_review'];
-  }
-  if (slotId === 'eyes') {
-    return ['visual_critique'];
-  }
-  if (slotId === 'legs') {
-    return ['cli_test_verification'];
-  }
-
-  if (mode === 'shangyang') {
-    return ['research_synthesis'];
-  }
-
-  const skills: ActionSkillId[] = [];
-  const lower = text.toLowerCase();
-  const isVisual =
-    /three\.?js|webgl|canvas|shader|着色器|3d|场景|动画|界面|页面|前端|样式|css|html|react|ui|svg|图表|海报/i.test(
-      lower,
-    );
-  const isSurgical =
-    /修复|修补|报错|崩溃|bug|fix|refactor|重构|优化|排查|修改|调整|兼容|regression|patch/i.test(
-      lower,
-    );
-  const isGreenfield =
-    /创建|新建|搭建|构建|制作|从零|实现一个|开发一个|build|create|scaffold|implement/i.test(
-      lower,
-    );
-
-  if (isVisual) skills.push('visual_webgl_ui');
-  if (isSurgical && !isGreenfield) {
-    skills.push('surgical_edit');
-  } else if (isGreenfield) {
-    skills.push('greenfield_codegen');
-  } else if (isSurgical) {
-    skills.push('surgical_edit');
-  }
-
-  if (skills.length === 0) {
-    skills.push('greenfield_codegen');
-  }
-  return skills.slice(0, 2);
+  return [...skills];
 }
 
 export interface ExecutedToolTelemetry {
@@ -267,68 +234,28 @@ export interface ExecutedToolTelemetry {
 }
 
 export interface ExecutedSkillInferenceInput {
-  mode: WorkMode;
-  slotId: AnatomicalSlotId;
   roleKind: 'coordinator' | 'planner' | 'executor' | 'verifier' | 'reviewer' | 'supervisor';
-  promptText: string;
   toolCalls: ExecutedToolTelemetry[];
-  touchedFiles: string[];
   isRework?: boolean;
-  hasDeliverable?: boolean;
-  explicitSkills?: ActionSkillId[];
 }
 
-export function inferExecutedActionSkills(input: ExecutedSkillInferenceInput): ActionSkillId[] {
-  const {
-    mode,
-    slotId,
-    roleKind,
-    promptText,
-    toolCalls,
-    touchedFiles,
-    isRework,
-    hasDeliverable,
-    explicitSkills,
-  } = input;
-
+export function inferExecutedActionSkills({ roleKind, toolCalls, isRework }: ExecutedSkillInferenceInput): ActionSkillId[] {
   if (roleKind === 'coordinator' || roleKind === 'planner') return ['task_decomposition'];
   if (roleKind === 'reviewer') return ['blind_code_review'];
   if (roleKind === 'supervisor') return ['visual_critique'];
   if (roleKind === 'verifier') return ['cli_test_verification'];
 
-  const skills = new Set<ActionSkillId>(explicitSkills ?? []);
-  const writeCount = toolCalls.filter((t) => t.name === 'write_file').length;
-  const editCount = toolCalls.filter((t) => t.name === 'edit_file').length;
-  const webInspectCount = toolCalls.filter((t) => t.name === 'inspect_webpage').length;
-  const researchCount = toolCalls.filter(
-    (t) => t.name === 'fetch_url' || t.name === 'write_deliverable',
-  ).length;
-  const visualFileTouched = touchedFiles.some((f) =>
-    /\.(?:html|css|scss|tsx|jsx|svg|glsl|vert|frag)$/i.test(f),
-  );
-
-  if (mode === 'shangyang' || hasDeliverable || researchCount > 0) {
-    skills.add('research_synthesis');
-  }
-  if (
-    webInspectCount > 0 ||
-    visualFileTouched ||
-    /three\.?js|webgl|canvas|shader|3d|前端|页面/i.test(promptText)
-  ) {
-    skills.add('visual_webgl_ui');
-  }
-  if (isRework || editCount > writeCount) {
-    skills.add('surgical_edit');
-  } else if (writeCount > 0) {
-    skills.add('greenfield_codegen');
-  }
-
-  if (skills.size === 0) {
-    for (const inferred of inferTaskRequiredSkills(mode, promptText, slotId)) {
-      skills.add(inferred);
+  const skills = new Set<ActionSkillId>();
+  for (const call of toolCalls) {
+    if (call.status !== 'done') continue;
+    if (call.name === 'fetch_url' || call.name === 'write_deliverable') skills.add('research_synthesis');
+    if (call.name === 'inspect_webpage') skills.add('visual_webgl_ui');
+    if (call.name === 'edit_file' || call.name === 'write_file') {
+      if (call.path && /\.(?:html?|css|scss|tsx|jsx|svg|glsl|vert|frag)$/i.test(call.path)) skills.add('visual_webgl_ui');
+      skills.add(call.name === 'edit_file' || isRework ? 'surgical_edit' : 'greenfield_codegen');
     }
   }
-  return [...skills].slice(0, 2);
+  return [...skills];
 }
 
 export interface ObjectiveScoreInput {
@@ -622,7 +549,7 @@ export function rankModelsForSlotOrSkills(params: RankModelsParams): RankedModel
   const skills = requiredSkills.length > 0 ? requiredSkills : (['greenfield_codegen'] as ActionSkillId[]);
   const primaryChar = resolveModelCharacter(primaryExecutorModel);
   const filteredPool = pool.filter(
-    (m) => !FIM_ONLY_PATTERN.test(m.modelId) && !(excludeModelIds && excludeModelIds.has(m.id)),
+    (m) => isChatModel(m) && !(excludeModelIds && excludeModelIds.has(m.id)),
   );
   const distinctChars = new Set(
     filteredPool.map((m) => resolveModelCharacter(m)).filter((c): c is ModelCharacterId => c !== null),

@@ -6,7 +6,7 @@ import type {
     TaskRecord
 } from '../src/types/domain';
 import {
-    ACTION_SKILL_SHORT_LABELS, type ExecutedToolTelemetry, getCharacterSkillPrior, normalizeActionSkills, rankModelsForSlotOrSkills
+    ACTION_SKILL_SHORT_LABELS, type ExecutedToolTelemetry, getCharacterSkillPrior, isActionSkillId, normalizeActionSkills, rankModelsForSlotOrSkills
 } from './scoring';
 
 export function nowTimeStr(): string {
@@ -31,9 +31,6 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export const ASSIGNMENT_TOPIC =
-  /分工|换(?:个)?模型|分配.{0,12}模型|(?:选择|挑选|切换|调整|换成|改用|交给).{0,16}模型|哪些模型|\b(?:reassign|switch models?|(?:change|update|adjust).{0,20}(?:assignments|roles)|(?:select|choose|assign).{0,20}models?)\b/i;
-
 export const PLACEHOLDER_GOALS = new Set([
   '',
   '等待确认具体目标',
@@ -43,9 +40,6 @@ export const PLACEHOLDER_GOALS = new Set([
   'new task',
   'untitled',
 ]);
-
-export const FIM_ONLY_PATTERN = /codewise|completion|embed|rerank|whisper|asr|tts/i;
-export const MAX_DYNAMIC_ROLES_PER_TURN = 4;
 
 export interface SpawnRoleSpec {
   roleTitle: string;
@@ -60,6 +54,7 @@ export interface SpawnRoleSpec {
 
 export interface CoordinatorPlan {
   nodes?: unknown;
+  requiredSkills?: ActionSkillId[];
   message: string;
   adjustmentRequested: boolean;
   continueTask: boolean;
@@ -126,65 +121,13 @@ export interface RoleTurnTelemetry {
 
 export const clarificationBoundary = '\n用户补充（以最新说明为准）\n';
 
-// A follow-up without a provider restriction inherits the most recent
-// explicit one. Multiple distinct restrictions in one turn are ambiguous.
-export function extractProviderConstraint(userText: string): string | null {
-  for (const turn of userText.split(clarificationBoundary).reverse()) {
-    const names = new Set<string>();
-    for (const rule of [
-      /(?:只|仅)(?:能|可|准)?(?:选择|选用|使用|用|挑|选)\s*([a-z0-9_.-]{1,64})\s*(?:目录|服务商|网关|(?:下|里|的)(?:的)?模型|provider)/gi,
-      /(?:只|仅)(?:能|可|准)?(?:选择|选用|使用|用|挑|选)\s*([\p{Script=Han}a-z0-9_.-]{1,64}?)\s*(?:的)?(?:服务商|网关)/giu,
-      /(?:只|仅)(?:能|可|准)?(?:选择|选用|使用|用|挑|选)\s*(?:服务商|网关)\s*[:：]?\s*([a-z0-9_.-]{1,64})/gi,
-      /\b(?:only\s+(?:use|select|choose)|(?:use|select|choose)\s+only)\s+(?:the\s+)?(?!the\b|provider\b|gateway\b)([a-z0-9_.-]{1,64})\b(?=\s+(?:provider|gateway|models?)\b|\s*(?:$|[.。!！,，;；\n]))/gi,
-      /\b(?:only\s+(?:use|select|choose)|(?:use|select|choose)\s+only)\s+(?:the\s+)?(?:provider|gateway)\s+([a-z0-9_.-]{1,64})\b/gi,
-    ]) for (const match of turn.matchAll(rule)) names.add(match[1].toLowerCase());
-    if (names.size > 1) throw new Error('同次说明指定了多个唯一服务商，请明确使用哪一家。未发送需求');
-    if (names.size) return [...names][0];
-  }
-  return null;
+export function filterModelsByProviderConstraint(models: ModelConfig[], providerId?: string): ModelConfig[] {
+  return providerId === undefined ? models : models.filter(m => m.providerId === providerId);
 }
 
-export function filterModelsByProviderConstraint(
-  models: ModelConfig[],
-  providerConstraint: string | null,
-): ModelConfig[] {
-  if (!providerConstraint) return models;
-  const ids = models.filter(m => m.providerId.toLowerCase() === providerConstraint);
-  if (ids.length) return ids;
-  const exact = models.filter(m => m.providerName.toLowerCase() === providerConstraint);
-  const matched = exact.length ? exact : models.filter(m => m.providerId.toLowerCase().includes(providerConstraint)
-    || m.providerName.toLowerCase().includes(providerConstraint));
-  if (new Set(matched.map(m => m.providerId)).size > 1)
-    throw new Error('服务商名称匹配多个不同连接，请指定完整名称。未发送需求');
-  // A unique substring is still a different provider. Ambiguity diagnostics
-  // above can help the user, but only an exact id or name can authorize data.
-  return exact;
-}
-
-export function extractExcludedExecutorPattern(userText: string): RegExp | null {
-  const families = new Set<string>();
-  const re =
-    /(?:别用|不要用|不用|禁用|排除|避开|勿用)\s*(deepseek|minimax-m2\.7|qwen|doubao|grok|kimi|glm)(?:\s*(?:当|做|作为)?\s*(?:主执行|执行|模型))?/gi;
-  for (const m of userText.matchAll(re)) {
-    if (m[1]) families.add(m[1].toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  }
-  const enRe = /\b(?:do\s+not\s+use|don't\s+use|no|avoid|exclude)\s+(deepseek|minimax-m2\.7|qwen|doubao|grok|kimi|glm)\b/gi;
-  for (const m of userText.matchAll(enRe)) {
-    if (m[1]) families.add(m[1].toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  }
-  if (families.size === 0) return null;
-  return new RegExp([...families].join('|'), 'i');
-}
-
-export function filterExecutorPool(
-  models: ModelConfig[],
-  excludedPattern: RegExp | null,
-): ModelConfig[] {
-  if (!excludedPattern) return models;
-  const filtered = models.filter(
-    (m) => !excludedPattern.test(m.id) && !excludedPattern.test(m.modelId) && !excludedPattern.test(m.name),
-  );
-  return filtered.length > 0 ? filtered : models;
+export function filterExecutorPool(models: ModelConfig[], excludedIds: readonly string[] = []): ModelConfig[] {
+  const excluded = new Set(excludedIds);
+  return models.filter(m => !excluded.has(m.id));
 }
 
 export function rankModelsForPrompt(
@@ -203,17 +146,7 @@ export function resolveModelFromPool(
   ref: string | undefined,
   pool: ModelConfig[],
 ): ModelConfig | null {
-  if (!ref?.trim()) return null;
-  const clean = ref.trim();
-  const lower = clean.toLowerCase();
-  return (
-    pool.find((m) => m.id === clean) ??
-    pool.find((m) => m.id.toLowerCase() === lower) ??
-    pool.find((m) => m.modelId.toLowerCase() === lower) ??
-    pool.find((m) => m.name.toLowerCase() === lower) ??
-    pool.find((m) => m.id.toLowerCase().endsWith(`:${lower}`)) ??
-    null
-  );
+  return pool.find(m => m.id === ref) ?? null;
 }
 
 export function pickBestModelForCapability(
@@ -274,6 +207,8 @@ export function pickBestModelForCapability(
 }
 
 export function parseCoordinatorPlan(text: string): CoordinatorPlan | null {
+  const validSkills = (skills: unknown) =>
+    skills === undefined || (Array.isArray(skills) && skills.every(isActionSkillId));
   const tryParse = (candidate: string): CoordinatorPlan | null => {
     try {
       const value = JSON.parse(candidate) as CoordinatorPlan;
@@ -282,7 +217,8 @@ export function parseCoordinatorPlan(text: string): CoordinatorPlan | null {
         typeof value.message !== 'string' ||
         typeof value.adjustmentRequested !== 'boolean' ||
         typeof value.continueTask !== 'boolean' ||
-        !Array.isArray(value.assignments)
+        !Array.isArray(value.assignments) ||
+        !validSkills(value.requiredSkills)
       ) {
         return null;
       }
@@ -307,7 +243,8 @@ export function parseCoordinatorPlan(text: string): CoordinatorPlan | null {
         if (
           !assignment ||
           !ANATOMICAL_SLOTS.some((slot) => slot.id === assignment.slotId) ||
-          typeof assignment.modelId !== 'string'
+          typeof assignment.modelId !== 'string' ||
+          !validSkills(assignment.requiredSkills)
         ) {
           return null;
         }
@@ -324,13 +261,12 @@ export function parseCoordinatorPlan(text: string): CoordinatorPlan | null {
           slotId: assignment.slotId,
           modelId: assignment.modelId,
           reason,
-          requiredSkills: normalizeActionSkills(
-            (assignment as unknown as { requiredSkills?: unknown }).requiredSkills,
-          ),
+          requiredSkills: normalizeActionSkills(assignment.requiredSkills),
         });
       }
       return {
         ...value,
+        requiredSkills: normalizeActionSkills(value.requiredSkills),
         nodes: rawNodes,
         assignments: normalizedAssignments,
       };
@@ -372,7 +308,7 @@ export function resolveDecision(task: TaskRecord, decision: TaskDecision) {
       apply() {
         for (const candidate of item.plans!) candidate.selected = candidate.id === plan.id;
         task.brief.confirmedDecisions.push({
-          id: `dec-plan-${Date.now()}`, time: nowTimeStr(), text: `选用方案：${plan.title}`, source: '方案选择 · 用户确认',
+          kind: 'plan', id: `dec-plan-${Date.now()}`, time: nowTimeStr(), text: `选用方案：${plan.title}`, source: '方案选择 · 用户确认',
         });
       },
     };
@@ -388,36 +324,16 @@ export function resolveDecision(task: TaskRecord, decision: TaskDecision) {
       interview.answeredOptionId = decision.optionId;
       interview.customAnswer = decision.customAnswer;
       task.brief.confirmedDecisions.push({
+        kind: decision.optionId === 'confirm' && item.id === task.alignment?.itemId ? 'confirmation' : 'clarification',
         id: `dec-${Date.now()}`, time: nowTimeStr(), text: answer, source: '意图访谈 · 用户确认',
       });
     },
   };
 }
 
-export function getFoundationalSpec(task: TaskRecord): string {
-  const userMessages = task.stream
-    .filter((item) => item.seq >= (task.projectStartSeq ?? 0) && item.kind === 'user' && item.content?.trim())
-    .map((item) => item.content!.trim());
-  if (userMessages.length === 0) return '';
-
-  const substantive =
-    userMessages.find((m) => m.length >= 120) ??
-    userMessages.find((m) => m.length >= 40 && !ASSIGNMENT_TOPIC.test(m)) ??
-    userMessages[0];
-
-  return substantive;
-}
-
-export function explicitlyAssigned(text: string, slotId: AnatomicalSlotId, model: ModelConfig): boolean {
-  const slot = ANATOMICAL_SLOTS.find(s => s.id === slotId)!;
-  const roles = [slot.id, slot.roleTitle, slot.shangyangRoleTitle, slot.anatomyLabel];
-  const names = [model.id, model.name, model.modelId].map(name => name.toLowerCase());
-  return text.toLowerCase().split(/[，,。；;\n]/).some(clause =>
-    roles.some(role => role && clause.includes(role)) &&
-    names.some(name => name && clause.includes(name)) &&
-    /指定|锁定|固定|担任|负责|选|用|换|切|给|设为|[:：=]|assign|use|switch|pin/.test(clause) &&
-    !/不要|别|不(?:再|用|选|换|得|要)|禁用|排除|避免|禁止|never|avoid|don't|do not/.test(clause),
-  );
+export function getFoundationalSpec(task: TaskRecord, previous?: import('../src/types/runtime').FrozenRequirement): string {
+  const frozen = task.runtime?.requirement ?? previous;
+  return frozen?.workspace === task.workspacePath ? frozen?.request ?? '' : '';
 }
 
 export function isSlotPinned(task: TaskRecord, slot: RigSlotAssignment): boolean {
@@ -455,21 +371,4 @@ export function summarizeSpecForGoal(text: string): string {
   }
   if (heading) return heading.slice(0, 220);
   return text.replace(/\s+/g, ' ').trim().slice(0, 220);
-}
-
-
-// A global write is opt-in per role and exact catalog name. Discussion,
-// negation, a question or an embedded example must not authorize a write.
-export function globalAssignment(text:string,slotId:AnatomicalSlotId,model:ModelConfig) {
-  const slot=ANATOMICAL_SLOTS.find(s=>s.id===slotId);
-  if (!slot || /不要|禁止|不得|不许|勿|别|不改|不动|保留.{0,6}(?:全局|默认)|不要更改|never|do not|don't|[?？]/i.test(text)) return false;
-  const roles=[slot.id,slot.roleTitle,slot.shangyangRoleTitle,slot.anatomyLabel].filter(Boolean);
-  const names=[model.id,model.modelId,model.name].filter(Boolean);
-  return text.split(/[。；;\n]/).some(line=>{
-    const clause=line.trim().replace(/^(?:请)?(?:把|将|设置|调整)?\s*(?:全局(?:默认)?(?:阵容|分工)?|默认阵容)(?:中|的)?\s*/,'');
-    if (clause===line.trim()) return false;
-    return roles.some(role=>role && clause.startsWith(role) && names.some(name=>
-      /^(?:设为|换成|改为|指定为|用|使用|[:：=])/.test(clause.slice(role.length).trim()) &&
-      clause.slice(role.length).trim().replace(/^(?:设为|换成|改为|指定为|用|使用|[:：=])\s*/,'').toLowerCase()===name.toLowerCase()));
-  });
 }

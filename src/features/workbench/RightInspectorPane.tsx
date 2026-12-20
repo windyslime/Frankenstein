@@ -75,7 +75,8 @@ export function RightInspectorPane({ task }: RightInspectorPaneProps) {
       ),
       '',
       ...(task.delivery?.candidates.flatMap(c => [
-        '## 候选 '+c.id+(c.id===task.delivery?.selected ? '（已选用）' : ''),
+        '## 候选 '+c.id+(c.id===task.delivery?.selected ?
+          task.delivery.published === false ? '（仅预览，未写入工作区）' : '（已选用）' : ''),
         ['需求 v' + (c.requirementVersion ?? '未知'), c.workspaceRevision, c.verifiedAt].filter(Boolean).join(' · '),
         ...c.checks.map(r=>[r.text,checkLabel(r),r.evidence?.join('、'),r.reason].join(' ')),
         ...c.blockers,

@@ -102,8 +102,9 @@ async function execute(action: string, base: string, { id, dir }: ReturnType<Ret
       docker('cp', node, container + ':/tmp/frank/node');
       docker('cp', agent, container + ':/tmp/frank/agent.mjs');
       const result = await runEngine(container, imageId, rig, readFileSync(join(dir, 'instruction.md'), 'utf8'), out);
-      const diff = docker('exec', container, 'bash', '-c',
-        'cd /app 2>/dev/null || cd /testbed || exit 2; git add -A && git diff --cached --no-ext-diff');
+      const enter = result.gradingDraft === true
+        ? 'cd /tmp/frank/grading || exit 2' : 'cd /app 2>/dev/null || cd /testbed || exit 2';
+      const diff = docker('exec', container, 'bash', '-c', enter + '; git add -A && git diff --cached --no-ext-diff');
       writeFileSync(patch, diff);
       return result;
     });

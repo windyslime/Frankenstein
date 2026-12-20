@@ -1,10 +1,13 @@
+import { RunFailure, failure } from './failures';
+import { hasVerificationTargets } from '../src/types/verification';
+import { requirementIntegrityOk } from './requirementHistory';
 import { randomUUID } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import type { CandidateReport, DiffFileEvidence, Evidence, TaskRecord } from '../src/types/domain';
 import type { Checkpoint, RunBoard } from '../src/types/runtime';
 import { checkEvidence, qualifies } from './evidence';
 import { parsePreferences } from './budget';
-import { closePending, failure } from './lifecycle';
+import { closePending } from './lifecycle';
 import { digest, type RunStore } from './runStore';
 import { workspaceRevision, type ArchivedFile, type PublicationPlan, Snapshots } from './snapshots';
 import type { Candidate, Evaluated } from './tournament';
@@ -41,7 +44,8 @@ export interface ResumeRequest {
   additionalMs?: number;
 }
 
-export function interrupt(task: TaskRecord, runs: RunStore, reason: string) {
+export function interrupt(task: TaskRecord, runs: RunStore, reason: string,
+  cause: import('../src/types/runtime').FailureCause = 'unknown') {
   const board = task.runtime!;
   closePending(task, '执行中断，等待核对');
   const paused = board.state === 'Paused';
@@ -52,41 +56,43 @@ export function interrupt(task: TaskRecord, runs: RunStore, reason: string) {
     board.ownerPid = undefined;
   }
   board.recovering = false;
-  if (board.errors.at(-1)?.message !== reason) board.errors.push(failure(reason));
+  if (board.errors.at(-1)?.message !== reason) board.errors.push(failure(new RunFailure(cause,reason)));
   runs.record(task, 'TaskInterrupted', reason, paused ? {} : { next: 'Paused' });
 }
 
 export function checkResume(task: TaskRecord, runs: RunStore, input: ResumeRequest) {
   const board = task.runtime;
   if (!board?.recovery || task.running || board.state !== 'Paused' || board.runId !== input.runId ||
-      input.turnCount !== task.turnCount || input.seq !== board.seq) throw new Error('没有对应的中断任务或运行版本已变更');
-  if (!board.workspaceRevision || task.workspacePath !== board.workspace) throw new Error('旧任务无可靠基线，请重新确认');
+      input.turnCount !== task.turnCount || input.seq !== board.seq) throw new RunFailure('conflict', '没有对应的中断任务或运行版本已变更');
+  if (!board.workspaceRevision || task.workspacePath !== board.workspace) throw new RunFailure('conflict', '旧任务无可靠基线，请重新确认');
   if (board.requirement) {
+    if (!hasVerificationTargets(board.requirement))
+      throw new RunFailure('conflict', '旧任务缺少可恢复的检查目标和执行限制，请核对未决操作后停止旧任务并重新确认需求');
     const saved = runs.requirement(task.id, board.requirementVersion);
-    if (!saved || !task.alignment?.confirmed || digest(saved) !== digest(board.requirement) ||
+    if (!saved || !requirementIntegrityOk(saved) || !task.alignment?.confirmed || digest(saved) !== digest(board.requirement) ||
         board.originalRequest !== saved.request || task.alignment.version !== saved.version)
-      throw new Error('需求版本不一致，请重新核对');
-  } else if (board.recovery.previousState !== 'Understanding') throw new Error('待确认的需求已失效');
+      throw new RunFailure('conflict', '需求版本不一致，请重新核对');
+  } else if (board.recovery.previousState !== 'Understanding') throw new RunFailure('conflict', '待确认的需求已失效');
   const unresolved = runs.unknown(board.runId);
   if (unresolved.length > 1 || unresolved.some(op => !op.startsWith('publish/')))
-    throw new Error('先核对结果不明的外部操作，不能直接重试');
+    throw new RunFailure('conflict', '先核对结果不明的外部操作，不能直接重试');
   if (!unresolved.length && workspaceRevision(board.workspace) !== (board.publishedRevision ?? board.workspaceRevision))
-    throw new Error('工作区已变更，禁止恢复旧版证据');
+    throw new RunFailure('conflict', '工作区已变更，禁止恢复旧版证据');
   const { additionalTokens = 0, additionalMs = 0, additionalCny: additional = 0 } = input;
   const { tokenLimit, timeoutMs } = task.preferences ?? {};
   if (!Number.isSafeInteger(additionalTokens) || additionalTokens < 0 || (additionalTokens && !tokenLimit) ||
       !Number.isSafeInteger(additionalMs) || additionalMs < 0 || (additionalMs && !timeoutMs))
-    throw new Error('追加资源只允许增加已有的 Token 或时间上限');
+    throw new RunFailure('conflict', '追加资源只允许增加已有的 Token 或时间上限');
   const used = task.ledger.reduce((n, e) => n + (e.type === 'usage' ? e.tokens : 0), 0);
   if (tokenLimit && (tokenLimit + additionalTokens <= used || additionalTokens < (board.tokenShortfall ?? 0)))
-    throw new Error('请明确授权足够的追加 Token 预算');
+    throw new RunFailure('conflict', '请明确授权足够的追加 Token 预算');
   const preferences = (additionalTokens || additionalMs) ? parsePreferences({
     ...task.preferences,
     ...(tokenLimit ? { tokenLimit: tokenLimit + additionalTokens } : {}),
     ...(timeoutMs ? { timeoutMs: timeoutMs + additionalMs } : {}),
   }) : task.preferences;
   if (!Number.isFinite(additional) || additional < 0 || additional > 1_000_000 ||
-      additional + 1e-9 < (board.costShortfall ?? 0) || task.spentCny >= task.budgetCny + additional) throw new Error('请明确授权足够的追加费用预算');
+      additional + 1e-9 < (board.costShortfall ?? 0) || task.spentCny >= task.budgetCny + additional) throw new RunFailure('conflict', '请明确授权足够的追加费用预算');
   if (unresolved.length) new Recovery(task,runs).finishPublication(unresolved[0].slice('publish/'.length));
   return { additional, preferences };
 }
@@ -108,6 +114,12 @@ export class Recovery {
     return id;
   }
 
+  startedWave(wave:number) {
+    const {board,task} = this;
+    return board.recovering && (board.checkpoints.some(c=>c.wave===wave) ||
+      task.ledger.some(e=>e.runId===board.runId && e.type==='usage' && e.operation?.startsWith('execute/'+wave+'/')));
+  }
+
   closedWave(wave:number) {
     const {board,runs}=this;
     if (!board.recovering) return;
@@ -119,7 +131,7 @@ export class Recovery {
         closed.outcomes.some(c=>!c.lane || this.candidateId(wave,c.lane)!==c.id ||
           c.failure && (c.failure.id!==c.id || c.failure.wave!==wave || c.failure.passed ||
           c.failure.evidence.length || c.failure.lane!==c.lane)))
-      throw new Error('上一轮结果与冻结检查点不一致');
+      throw new RunFailure('conflict', '上一轮结果与冻结检查点不一致');
     return {...closed,parent:saved.parent};
   }
 
@@ -139,7 +151,7 @@ export class Recovery {
       }} satisfies ReplanInput);
       return feedback;
     }
-    if (saved.parent!==parent) throw new Error('重排检查点与上轮候选不一致');
+    if (saved.parent!==parent) throw new RunFailure('conflict', '重排检查点与上轮候选不一致');
     return saved.feedback;
   }
 
@@ -148,7 +160,7 @@ export class Recovery {
     const board = this.board;
     const revision = workspaceRevision(candidate.dir);
     const origin = board.checkpoints.find(c => c.stage === 'executed' && c.candidateId === candidateId);
-    if (origin && origin.workspaceRevision !== revision) throw new Error('验证期间产物已变更');
+    if (origin && origin.workspaceRevision !== revision) throw new RunFailure('conflict', '验证期间产物已变更');
     const { dir, document, authors, authorIds, operations, toolRecords, costCny, tokens, durationMs, confidence } = candidate;
     const metadata = { document, authors, authorIds, operations, toolRecords, costCny, tokens, durationMs, confidence };
     let inherited:ArchivedFile[] | undefined;
@@ -156,7 +168,7 @@ export class Recovery {
       const previous=board.checkpoints.filter(cp=>cp.stage==='executed' &&
         cp.workspaceRevision===pool.revision && board.checkpoints.some(p=>
           p.stage==='published' && p.candidateId===cp.candidateId && p.workspaceRevision===pool.revision)).at(-1);
-      if (!previous || !(inherited=this.read(previous).changes)) throw new Error('缺少已发布基线的原始检查点');
+      if (!previous || !(inherited=this.read(previous).changes)) throw new RunFailure('conflict', '缺少已发布基线的原始检查点');
     }
     const payload: Payload = {
       candidate: metadata, files, evidence, report, nodeInput,
@@ -175,11 +187,11 @@ export class Recovery {
 
   private read(cp: Checkpoint) {
     const value = this.runs.readCheckpoint(this.board.runId, cp.id);
-    if (!value) throw new Error('检查点缺失，禁止盲目重放');
+    if (!value) throw new RunFailure('conflict', '检查点缺失，禁止盲目重放');
     const payload: Payload = JSON.parse(gunzipSync(value, { maxOutputLength: 128 * 1024 * 1024 }).toString());
     if (digest(payload) !== cp.digest || payload.base !== this.board.workspaceRevision ||
         this.board.requirementVersion !== cp.requirementVersion ||
-        payload.requirement !== this.board.requirement?.digest) throw new Error('检查点与当前需求不一致');
+        payload.requirement !== this.board.requirement?.digest) throw new RunFailure('conflict', '检查点与当前需求不一致');
     return payload;
   }
 
@@ -187,9 +199,9 @@ export class Recovery {
   // or publish a checkpoint to the user's workspace to inspect an attempt.
   artifact(pool: Snapshots, id: string) {
     const cp = this.board.checkpoints.find(c => c.candidateId === id && c.stage === 'executed');
-    if (!cp) throw new Error('缺少指定候选的原始执行检查点');
+    if (!cp) throw new RunFailure('conflict', '缺少指定候选的原始执行检查点');
     const record = this.read(cp);
-    if (!record.changes || pool.revision !== record.base) throw new Error('候选基线与登记版本不符');
+    if (!record.changes || pool.revision !== record.base) throw new RunFailure('conflict', '候选基线与登记版本不符');
     return { dir: pool.restore(record.changes, cp.workspaceRevision), tools: record.candidate.toolRecords ?? [] };
   }
 
@@ -199,10 +211,10 @@ export class Recovery {
     if (cp.wave!==wave && this.board.checkpoints.some(c=>c.wave>=cp.wave && c.wave<wave && c.stage==='reviewed')) return;
     const data=this.read(cp);
     if (data.nodeInput!==nodeInput) {
-      if (cp.wave===wave) throw new Error('节点检查点输入已变化，拒绝重放');
+      if (cp.wave===wave) throw new RunFailure('conflict', '节点检查点输入已变化，拒绝重放');
       return;
     }
-    if (!data.changes) throw new Error('节点检查点缺少变更');
+    if (!data.changes) throw new RunFailure('conflict', '节点检查点缺少变更');
     return {wave:cp.wave,candidate:{...data.candidate,dir:pool.restore(data.changes,cp.workspaceRevision)}};
   }
 
@@ -213,9 +225,9 @@ export class Recovery {
     if (!cp) return;
     const payload = this.read(cp);
     const origin = payload.source && board.checkpoints.find(c => c.id === payload.source && c.candidateId === cp.candidateId);
-    if (payload.source && !origin) throw new Error('检查点缺少产物');
+    if (payload.source && !origin) throw new RunFailure('conflict', '检查点缺少产物');
     const files = origin ? this.read(origin).changes : payload.changes;
-    if (!files) throw new Error('检查点缺少文件变更');
+    if (!files) throw new RunFailure('conflict', '检查点缺少文件变更');
     const dir = pool.restore(files, cp.workspaceRevision);
     const parents = this.previous(payload.report);
     if (payload.report?.deferred && !this.closedWave(wave)) {
@@ -229,9 +241,9 @@ export class Recovery {
   previous(report: CandidateReport | undefined): Evaluated[] {
     return (report?.parents ?? []).map(id => {
       const cp = this.board.checkpoints.filter(c => c.candidateId === id && c.stage === 'reviewed').at(-1);
-      if (!cp) throw new Error('检查点缺少上轮记录');
+      if (!cp) throw new RunFailure('conflict', '检查点缺少上轮记录');
       const payload = this.read(cp);
-      if (!payload.report) throw new Error('检查点缺少历史缺陷');
+      if (!payload.report) throw new RunFailure('conflict', '检查点缺少历史缺陷');
       return { ...payload.candidate, dir: '', files: payload.files, report: payload.report };
     });
   }
@@ -241,7 +253,7 @@ export class Recovery {
     const {board,runs}=this;
     const cp=board.checkpoints.filter(c=>c.stage==='reviewed' && c.workspaceRevision===board.publishedRevision &&
       runs.operation(board.runId,'publish/'+c.candidateId)?.state==='done').at(-1);
-    if (!cp) throw new Error('缺少实际发布版本的检查点');
+    if (!cp) throw new RunFailure('conflict', '缺少实际发布版本的检查点');
     const through=runs.get<number>(board.runId,'published-through/'+cp.candidateId) ?? cp.wave;
     return {...cp,through};
   }
@@ -249,7 +261,7 @@ export class Recovery {
   finishPublication(id:string) {
     const {board,runs,task}=this;
     const reviewed=board.checkpoints.filter(c=>c.candidateId===id && c.stage==='reviewed').at(-1);
-    if (!reviewed || !board.requirement) throw new Error('缺少发布前的审查记录');
+    if (!reviewed || !board.requirement) throw new RunFailure('conflict', '缺少发布前的审查记录');
     const {report,source}=this.read(reviewed);
     const origin=board.checkpoints.find(c=>c.id===source && c.stage==='executed' && c.candidateId===id);
     const plan=runs.get<PublicationPlan>(board.runId,'publication/'+id);
@@ -258,14 +270,14 @@ export class Recovery {
         report.requirementVersion!==board.requirementVersion ||
         !checkEvidence(report.evidence, { candidateId:id, requirementVersion:board.requirementVersion,
           workspaceRevision:reviewed.workspaceRevision, verifiedAt:report.verifiedAt }) ||
-        (report.passed && !qualifies(report,board.requirement.acceptance,board.requirementVersion)))
-      throw new Error('待恢复发布的候选摘要不一致');
+        !qualifies(report,board.requirement.acceptance,board.requirementVersion))
+      throw new RunFailure('conflict', '待恢复发布的候选摘要不一致');
     const archive=this.read(origin).changes;
     runs.reconcilePublication(task, id, reviewed.workspaceRevision, () => {
       if (workspaceRevision(board.workspace)===reviewed.workspaceRevision) return;
       if (!plan || plan.revision!==reviewed.workspaceRevision || !archive ||
           plan.base!==(board.publishedRevision ?? board.workspaceRevision))
-        throw new Error('缺少可核对的逐文件记录，请保留现场');
+        throw new RunFailure('conflict', '缺少可核对的逐文件记录，请保留现场');
       Snapshots.finishPublication(board.workspace,plan,archive);
     });
   }
@@ -273,7 +285,9 @@ export class Recovery {
   publish(pool: Snapshots, best: Evaluated) {
     const { report, dir } = best;
     const { board, task, runs } = this;
-    if (workspaceRevision(dir) !== report.workspaceRevision) throw new Error('候选版本不一致');
+    if (!board.requirement || !qualifies(report, board.requirement.acceptance, board.requirementVersion))
+      throw new RunFailure('conflict', '候选未通过全部必验项，不能写入工作区');
+    if (workspaceRevision(dir) !== report.workspaceRevision) throw new RunFailure('conflict', '候选版本不一致');
     const key = 'publish/' + report.id;
     const plan=pool.publicationPlan(dir);
     if (!runs.operation(board.runId,key)) {
@@ -284,7 +298,7 @@ export class Recovery {
     const operation = runs.begin<string>(board.runId, key, [report.workspaceRevision, board.requirement!.digest]);
     if (workspaceRevision(board.workspace) !== pool.revision) {
       if (!operation.replay) runs.settle(board.runId, key, 'failed');
-      throw new Error('工作区已变更，保留用户修改');
+      throw new RunFailure('conflict', '工作区已变更，保留用户修改');
     }
     if (!operation.replay) {
       try {
@@ -295,7 +309,7 @@ export class Recovery {
       }
     }
     const current = workspaceRevision(board.workspace);
-    if (current !== report.workspaceRevision) throw new Error('工作区已变更，请重新核对');
+    if (current !== report.workspaceRevision) throw new RunFailure('conflict', '工作区已变更，请重新核对');
     board.publishedRevision = current;
     board.bestCandidateId = report.id;
     if (!operation.replay) runs.settle(board.runId, key, 'done', current, task);

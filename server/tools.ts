@@ -1,3 +1,5 @@
+import { safePath } from './snapshots';
+import { projectCheckName } from './projectVerifier';
 import { skipSnapshotEntry } from './fileScope';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -40,8 +42,8 @@ export interface PermissionPromptInput {
   approvalKey: string;
 }
 
-export type IsolatedCommand = (command: string, cwd: string, timeoutMs: number,
-  signal: AbortSignal) => Promise<CommandExecutionResult>;
+export type IsolatedCommand = ((command: string, cwd: string, timeoutMs: number,
+  signal: AbortSignal) => Promise<CommandExecutionResult>) & { readonly projectCheck?: string };
 
 export interface ToolExecutionContext {
   isolatedCommand?: IsolatedCommand;
@@ -54,10 +56,13 @@ export interface ToolExecutionContext {
   taskApprovedResources: Set<string>;
   vault: SecretVault;
   signal: AbortSignal;
-  allowHostRepoEdits: boolean;
   touchedFiles: Set<string>;
   independentFilesOnly?: boolean;
   isolateCommand?: boolean;
+  // The user-facing workspace path that a disposable snapshot was copied
+  // from. Commands and tools inside that snapshot must confine absolute
+  // references to the original workspace by resolving them into the copy.
+  originWorkspacePath?: string;
   publicationRoot?: string;
   beforeWrite?: (target: string) => void;
   requestPermission: (input: PermissionPromptInput) => Promise<boolean>;
@@ -75,12 +80,48 @@ export interface ToolExecutionContext {
   }) => Promise<ToolExecutionOutput>;
 }
 
+const escapeRegexp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Verification and execution commands are authored against the visible
+// workspace path (for example `/app`) while they actually run in a disposable
+// copy. Rewrite that alias inside the command so `cd /app`, `git -C /app` and
+// absolute arguments touch the copy instead of the original tree. The path
+// boundary check avoids changing unrelated paths such as `/application`.
+export function aliasWorkspaceCommand(
+  command: string,
+  originWorkspacePath: string | undefined,
+  snapshotRoot: string,
+): string {
+  if (!originWorkspacePath) return command;
+  const origins = new Set<string>([path.resolve(originWorkspacePath)]);
+  try {
+    const real = fs.realpathSync(originWorkspacePath);
+    if (real) origins.add(real);
+  } catch {
+    /* Keep the lexical path when the original workspace is unavailable. */
+  }
+  const target = path.resolve(snapshotRoot);
+  for (const origin of [...origins].sort((a, b) => b.length - a.length)) {
+    if (origin === target || origin === path.parse(origin).root) continue;
+    try {
+      if (fs.realpathSync(snapshotRoot) === origin) continue;
+    } catch {
+      /* The snapshot may not exist in a pure helper test. */
+    }
+    const pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRegexp(origin)}(?=$|[^A-Za-z0-9_.-])`, 'g');
+    command = command.replace(pattern, (_match, prefix: string) => prefix + target);
+  }
+  return command;
+}
+
 export interface ToolExecutionOutput {
+  outcomeUnknown?: boolean;
   status: 'done' | 'error' | 'blocked';
   label: string;
   detail: string;
   durationMs: number;
   outputForModel: string;
+  textRead?: { path: string; complete: boolean };
   commandResult?: CommandExecutionResult;
   screenshotAbsPath?: string;
 }
@@ -140,7 +181,7 @@ const READ_TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '要搜索的文本或正则表达式' },
-        path: { type: 'string', description: '限定搜索的相对子目录（可选）' },
+        path: { type: 'string', description: '相对文件路径或子目录（可选），默认整个项目' },
       },
       required: ['pattern'],
     },
@@ -162,7 +203,7 @@ const WRITE_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'edit_file',
-    description: '对工作区内已有文件进行精确文本替换（target 必须与现有内容完全一致）。',
+    description: '对工作区内已有文件进行精确文本替换（target 必须唯一匹配，必要时包含相邻行）。',
     parameters: {
       type: 'object',
       properties: {
@@ -477,9 +518,7 @@ function stripHtmlToText(raw: string): string {
 function isHostRepoProtectedOverwrite(
   absRoot: string,
   absTarget: string,
-  allowHostRepoEdits: boolean,
 ): boolean {
-  if (allowHostRepoEdits) return false;
   if (path.resolve(absRoot) !== FRANKENSTEIN_HOST_ROOT) return false;
   return fs.existsSync(absTarget);
 }
@@ -505,7 +544,7 @@ export async function executeAgentTool(
 ): Promise<ToolExecutionOutput> {
   const started = Date.now();
   const absRoot = path.resolve(ctx.workspacePath);
-  const normalizedCall = normalizeToolArguments(call, absRoot);
+  const normalizedCall = normalizeToolArguments(call, absRoot, ctx.originWorkspacePath);
   const args = normalizedCall.arguments ?? {};
 
   if (ctx.signal.aborted) {
@@ -696,6 +735,7 @@ export async function executeAgentTool(
       const endLine = Math.min(allLines.length, Math.max(startLine, Math.min(requestedEnd, startLine + 399)));
       const slice = allLines.slice(startLine - 1, endLine);
       let body = slice.map((line, i) => `${startLine + i}: ${line}`).join('\n');
+      const complete = startLine === 1 && endLine === allLines.length && body.length <= 32000;
       if (body.length > 32000) {
         body = `${body.slice(0, 32000)}\n... (内容超过 32KB 已截断)`;
       }
@@ -706,6 +746,7 @@ export async function executeAgentTool(
         detail: `${startLine}-${endLine} / ${allLines.length} 行`,
         durationMs: Math.max(1, Date.now() - started),
         outputForModel: ctx.vault.redact(header + body),
+        textRead: { path: path.relative(absRoot, absTarget).split(path.sep).join("/"), complete },
       };
     }
 
@@ -746,53 +787,53 @@ export async function executeAgentTool(
         regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       }
 
-      const startDir = path.resolve(absRoot, relInput);
+      const target = path.resolve(absRoot, relInput);
+      const relative = path.relative(absRoot, target).split(path.sep).join('/') || '.';
+      const failed = (detail:string, status:'error'|'blocked'='error'):ToolExecutionOutput=>({
+        status, label:'搜索：'+pattern, detail, durationMs:Date.now()-started, outputForModel:detail,
+      });
+      if (policy.verdict !== 'allow'||!safePath(absRoot,relative))
+        return failed('搜索范围仅限本项目中已允许读取的普通文件或目录。','blocked');
       const matches: string[] = [];
-      const walk = (dir: string, relBase: string, depth: number) => {
-        if (matches.length >= 80 || depth > 10) return;
-        let items: fs.Dirent[];
+      const inspect = (full:string, rel:string) => {
+        const filePol=evaluateFilePolicy(rel,'read',absRoot,ctx.activeTier,ctx.rules,ctx.taskApprovedResources);
+        if(filePol.verdict!=='allow')return '当前文件未获读取权限。';
         try {
-          items = fs.readdirSync(dir, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        for (const item of items) {
-          if (matches.length >= 80) break;
-          if (item.isSymbolicLink() || skipSnapshotEntry(item.name) || WALK_IGNORED_DIRS.has(item.name)) continue;
-          const rel = relBase ? `${relBase}/${item.name}` : item.name;
-          const full = path.join(dir, item.name);
-          if (item.isDirectory()) {
-            walk(full, rel, depth + 1);
-          } else if (item.isFile()) {
-            const filePol = evaluateFilePolicy(
-              rel,
-              'read',
-              absRoot,
-              ctx.activeTier,
-              ctx.rules,
-              ctx.taskApprovedResources,
-            );
-            if (filePol.verdict !== 'allow') continue;
-            try {
-              const stat = fs.statSync(full);
-              if (stat.size > 2 * 1024 * 1024) continue;
-              const buf = fs.readFileSync(full);
-              if (buf.subarray(0, 2048).includes(0)) continue;
-              const lines = buf.toString('utf8').split('\n');
-              for (let idx = 0; idx < lines.length && matches.length < 80; idx += 1) {
-                if (regex.test(lines[idx])) {
-                  matches.push(`${rel}:${idx + 1}: ${lines[idx].slice(0, 200)}`);
-                }
-              }
-            } catch {
-              // Skip unreadable file
-            }
+          const stat=fs.lstatSync(full);
+          if(!stat.isFile()||stat.nlink>1)return '仅搜索普通的独立文件。';
+          if(stat.size>2*1024*1024)return '文件超过搜索大小限制，请分段读取。';
+          const buf=fs.readFileSync(full);
+          if(buf.subarray(0,2048).includes(0))return '不能搜索二进制文件。';
+          const lines=buf.toString('utf8').split('\n');
+          for(let idx=0;idx<lines.length&&matches.length<80;idx++){
+            const match=regex.exec(lines[idx]);
+            if(!match)continue;
+            const line=ctx.vault.redact(lines[idx]);
+            const pos=Math.max(0,Math.min(match.index-64,line.length-200));
+            matches.push(rel+':'+(idx+1)+': '+(pos?'…':'')+line.slice(pos,pos+200)+(pos+200<line.length?'…':''));
           }
+        } catch {
+          return '文件无法读取。';
         }
       };
-      if (fs.existsSync(startDir) && fs.statSync(startDir).isDirectory()) {
-        walk(startDir, relInput === '.' ? '' : relInput.replace(/\/+$/, ''), 1);
-      }
+      const walk=(dir:string,relBase:string,depth:number)=>{
+        if(matches.length>=80||depth>10)return;
+        let entries:fs.Dirent[];
+        try {entries=fs.readdirSync(dir,{withFileTypes:true});}
+        catch {return '无法读取目录。';}
+        for(const item of entries){
+          if(matches.length>=80)break;
+          if(item.isSymbolicLink()||skipSnapshotEntry(item.name)||WALK_IGNORED_DIRS.has(item.name))continue;
+          const rel=relBase?relBase+'/'+item.name:item.name;
+          const full=path.join(dir,item.name);
+          if(item.isDirectory())walk(full,rel,depth+1);
+          else if(item.isFile())inspect(full,rel);
+        }
+      };
+      const stat=fs.lstatSync(target,{throwIfNoEntry:false});
+      if(!stat)return failed('搜索路径不存在，请核实相对路径。');
+      const problem=stat.isDirectory()?walk(target,relative==='.'?'':relative,1):inspect(target,relative);
+      if(problem)return failed(problem);
 
       return {
         status: 'done',
@@ -831,7 +872,6 @@ export async function executeAgentTool(
       const hostProtected = isHostRepoProtectedOverwrite(
         ctx.publicationRoot ?? absRoot,
         path.resolve(ctx.publicationRoot ?? absRoot, relInput),
-        ctx.allowHostRepoEdits,
       );
       if (
         hostProtected &&
@@ -916,7 +956,6 @@ export async function executeAgentTool(
       const hostProtected = isHostRepoProtectedOverwrite(
         ctx.publicationRoot ?? absRoot,
         path.resolve(ctx.publicationRoot ?? absRoot, relInput),
-        ctx.allowHostRepoEdits,
       );
       if (
         hostProtected &&
@@ -969,7 +1008,10 @@ export async function executeAgentTool(
       }
 
       const existing = fs.readFileSync(absTarget, 'utf8');
-      if (!existing.includes(target)) {
+      const crlf = existing.includes('\r\n') && !/(?<!\r)\n/.test(existing);
+      const match = crlf ? target.replace(/\r?\n/g, '\r\n') : target;
+      const first = existing.indexOf(match);
+      if (first < 0) {
         return {
           status: 'error',
           label: `修改文件：${relInput}`,
@@ -979,9 +1021,15 @@ export async function executeAgentTool(
         };
       }
 
-      const occurrences = existing.split(target).length - 1;
-      // A source snippet can contain literal replacement patterns like $& or $'.
-      const updated = existing.replace(target, () => replacement);
+      if (existing.indexOf(match, first + 1) !== -1) {
+        return {
+          status: 'error', label: '修改文件：' + relInput, detail: '原文有多处匹配',
+          durationMs: Date.now() - started,
+          outputForModel: '存在多处匹配，文件未修改。请读取相邻行，将唯一的上下文一起放入 target 和 replacement。',
+        };
+      }
+      const updated = existing.slice(0, first) + (crlf ? replacement.replace(/\r?\n/g, '\r\n') : replacement)
+        + existing.slice(first + match.length);
       ctx.beforeWrite?.(absTarget);
       fs.writeFileSync(absTarget, updated, 'utf8');
       const relNormalized = path.relative(absRoot, absTarget);
@@ -989,7 +1037,7 @@ export async function executeAgentTool(
       return {
         status: 'done',
         label: `修改文件：${relNormalized}`,
-        detail: `已替换${occurrences > 1 ? '首处匹配' : '匹配片段'}`,
+        detail: '已替换匹配片段',
         durationMs: Math.max(1, Date.now() - started),
         outputForModel: `已成功更新 ${relNormalized}（替换了 ${target.split('\n').length} 行 -> ${replacement.split('\n').length} 行）。`,
       };
@@ -1005,6 +1053,10 @@ export async function executeAgentTool(
           durationMs: Date.now() - started,
           outputForModel: '错误：run_command 必须提供非空的 command 字符串。',
         };
+      }
+      if(command===projectCheckName&&(!ctx.isolateCommand||!ctx.isolatedCommand?.projectCheck)){
+        return {status:'blocked',label:'项目检查不可用',detail:'缺少主机登记的隔离检查',
+          durationMs:0,outputForModel:'项目检查未登记，禁止通过本机终端替代。'};
       }
       const timeoutMs = commandTimeout(args.timeoutMs);
       const policy = evaluateCommandPolicy(
@@ -1040,9 +1092,14 @@ export async function executeAgentTool(
         }
       }
 
+      // Commands are written against the visible workspace path, but candidate
+      // and verification work happens in a disposable copy of it. Resolve the
+      // alias before execution so `cd /app` cannot leave the snapshot (and
+      // pollute the original tree with caches or other artifacts).
+      const executionCommand = aliasWorkspaceCommand(command, ctx.originWorkspacePath, absRoot);
       const cmdRes = ctx.isolateCommand && ctx.isolatedCommand
-        ? await ctx.isolatedCommand(command, absRoot, timeoutMs, ctx.signal)
-        : await executeWorkspaceCommand(command, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
+        ? await ctx.isolatedCommand(executionCommand, absRoot, timeoutMs, ctx.signal)
+        : await executeWorkspaceCommand(executionCommand, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
       ctx.onCommandResult?.(cmdRes);
       const outputSummary = cmdRes.lines.slice(0, 125).join('\n');
       return {
@@ -1118,6 +1175,10 @@ export async function executeAgentTool(
           durationMs: Math.max(1, Date.now() - started),
           outputForModel: ctx.vault.redact(`HTTP ${res.status} (${contentType})\n${body}`),
         };
+      } catch (error) {
+        const detail = ctx.vault.redact(error instanceof Error ? error.message : String(error));
+        return { status:'error', outcomeUnknown:true, label:'请求网页', detail,
+          outputForModel:detail, durationMs:Math.max(1,Date.now()-started) };
       } finally {
         clearTimeout(timer);
         ctx.signal.removeEventListener('abort', onParentAbort);
