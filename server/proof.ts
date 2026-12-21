@@ -19,13 +19,22 @@ export function boxRelation(left:unknown,right:unknown,relation:'above'|'contain
 type Page = Extract<VerificationCheck, { entry: string }>;
 export function samePageTarget(a: Page, b: Page) {
   return a.kind === b.kind && a.entry === b.entry && a.width === b.width && a.height === b.height &&
-    a.selector === b.selector && a.assert === b.assert && !!a.visualReview === !!b.visualReview;
+    a.fps === b.fps && a.selector === b.selector && a.assert === b.assert && !!a.visualReview === !!b.visualReview;
 }
 
 // Only structured observations enter these predicates. Labels, user prose,
 // reviewer rationales and redacted or translated logs are display data.
 export function matchesTarget(check: VerificationCheck, criterion: string, e: Evidence): boolean {
   return !!e.checkIds?.includes(check.id) && observesTarget(check,criterion,e);
+}
+
+/** A locator, not a verdict. Include failures and missing observations.
+ * The blind reviewer must still cite and interpret the actual evidence. */
+export function citationIndex(criteria:AcceptanceCheck[],evidence:Evidence[]) {
+  return criteria.map(c=>({
+    criterion:c.id,
+    targets:(c.checks??[]).map(check=>[check.id,evidence.filter(e=>matchesTarget(check,c.id,e)).map(e=>e.id)])
+  }));
 }
 
 export function observesTarget(check: VerificationCheck, criterion: string, e: Omit<Evidence,'id'>): boolean {
@@ -75,7 +84,8 @@ function measurement(check: VerificationCheck, e: Evidence): boolean | undefined
           ? undefined : Number.isSafeInteger(value.frames) && value.frames > 0 &&
             value.frame === Math.floor(value.frames * e.frameRatio);
       }
-      return all(viewport(check), !check.selector || value?.visible, validFrame);
+      const rate = !e.replay || check.fps === undefined || compare(value?.requestedFps,check.fps);
+      return all(viewport(check), !check.selector || value?.visible, validFrame, rate);
     }
     case 'assertion': {
       const p = check.probe;
@@ -111,6 +121,7 @@ function demonstrates(check: VerificationCheck, e: Evidence, all: Evidence[], vi
     case 'browser': return !!e.screenshot && !e.replay;
     case 'replay': return !!e.screenshot && [undefined, 0, 0.5, 0.95].every(ratio =>
       all.some(frame => matchesTarget(check, '', frame) && successful(frame) && frame.screenshot &&
+        (frame.observation?.segmentIndex??0)===0 &&
         frame.frameRatio === ratio && Boolean(frame.replay) === (ratio !== undefined) && measurement(check,frame)));
     case 'assertion': return !e.truncated && (!('width' in check.probe) || !!e.screenshot);
   }

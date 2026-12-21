@@ -88,6 +88,11 @@ beforeEach(async () => {
         prompt = messages[1].content;
       requests.push({ sys, prompt, model, tools: tools.map((t: { function: { name: string } }) => t.function.name) });
       const out = reply(sys, prompt, messages.length > 2);
+      if (out && typeof out==='object' && 'rejectWithStatus' in out) {
+        res.writeHead(Number(out.rejectWithStatus),{'content-type':'application/json'});
+        res.end(JSON.stringify({error:{message:'Please contact your provider'}}));
+        return;
+      }
       const delta =
         out && typeof out === 'object' && 'tool_calls' in out
           ? out
@@ -495,4 +500,35 @@ it('commits budget extension and TaskRecovered atomically and retries without do
   // Replaying the same authorization again is refused and cannot add funds.
   expect((await recover(interrupted, 2)).status).toBe(409);
   expect(server.db.getTask('task')?.budgetCny).toBeCloseTo(budgetBefore + 2);
+});
+
+it.each(['after write','blind review'])('preserves confirmed work on HTTP 402 during %s until explicit recovery', async (stage) => {
+  const original=reply;
+  let declines=0;
+  reply=(sys,prompt,afterTool)=>{
+    if(stage==='blind review'?sys.includes('独立盲审'):sys.includes('执行工程师')&&afterTool){
+      declines++;
+      return {rejectWithStatus:402};
+    }
+    return original(sys,prompt,afterTool);
+  };
+  const blocked=await start();
+  expect(blocked.runtime?.state).toBe('Paused');
+  expect(declines).toBe(1);
+  expect(blocked.runtime?.recovery).toBeDefined();
+  expect(blocked.runtime?.errors.at(-1)).toMatchObject({cause:'environment',retryable:true,message:expect.stringContaining('余额')});
+  expect(fs.readdirSync(workspace)).toEqual([]);
+  expect(attempts).toBe(1);
+  reply=original;
+  const resumed=await recover(blocked);
+  expect(resumed.status,resumed.error).toBe(200);
+  expect(resumed.task?.runtime?.state).toBe('Completed');
+  expect(resumed.task?.delivery?.published).toBe(true);
+  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = 1');
+  expect(attempts).toBe(1);
+  expect(reviews).toBe(1);
+  const types=countByType(server.db.runs.events('task'));
+  expect(types.ArtifactChanged).toBe(1);
+  expect(types.VerificationFinished).toBe(1);
+  expect(types.BudgetExtended).toBeUndefined();
 });

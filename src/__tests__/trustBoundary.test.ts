@@ -779,3 +779,36 @@ describe('per-model scheduling',()=>{
     } finally {held();h.run.finish();}
   });
 });
+
+it.each([402,503])('suspends queued calls to an unavailable provider on %s and only retries outstanding work after recovery',async status=>{
+  const h=slotHarness();
+  h.model.maxConcurrency=1;
+  let requests=0;
+  const ok=()=>new Response(openAiFrame({content:'ok',model:h.model.modelId,finish:'stop',usage:{prompt_tokens:20,completion_tokens:4}}));
+  vi.stubGlobal('fetch',async()=>{
+    requests++;
+    if(requests===2)return new Response(JSON.stringify({error:{type:'no_available_account'}}),{status});
+    return ok();
+  });
+  await completeSlot(h,'right_arm','existing');
+  const reserve=vi.spyOn(h.run.budget,'reserve');
+  const pending=await Promise.allSettled([completeSlot(h,'right_arm','first'),completeSlot(h,'torso','second')]);
+  expect(requests).toBe(2);
+  expect(reserve).toHaveBeenCalledTimes(1);
+  const declined={cause:'environment',retryable:true,message:expect.stringContaining(status===402?'余额':'账号')};
+  for(const result of pending)expect(result).toMatchObject({status:'rejected',reason:declined});
+  expect((await completeSlot(h,'right_arm','existing')).res.text).toBe('ok');
+  await expect(completeSlot(h,'right_arm','third')).rejects.toMatchObject(declined);
+  expect(requests).toBe(2);
+  expect(h.db.runs.unknown(h.task.runtime!.runId)).toEqual([]);
+  expect(h.db.runs.operation(h.task.runtime!.runId,'model/second/'+h.model.id)).toBeUndefined();
+  h.run.finish();
+  h.run=new TaskRun(h.task,()=>{});
+  h.runtime.activeRuns.set(h.task.id,h.run);
+  try{
+    for(const action of ['existing','first','second']){
+      expect((await completeSlot(h,action==='second'?'torso':'right_arm',action)).res.text).toBe('ok');
+    }
+    expect(requests).toBe(4);
+  }finally{h.run.finish()}
+});

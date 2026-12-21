@@ -60,6 +60,10 @@ it('persists unpriced, free and sub-cent calls separately across resyncs and pri
     expect(saved.ledger.reduce((sum, event) => sum + event.tokens, 0)).toBe(303);
     const events = saved.ledger.filter(event => event.type === 'usage');
     expect(events).toHaveLength(3);
+    // An unknown price is distinct from an unknown cache split.
+    for (const event of events) expect(event).toMatchObject({
+      tokens:101, inputTokens:100, cachedInputTokens:40, outputTokens:1,
+    });
     expect(events[0]).toMatchObject({ costCny: null, excluded: [expect.stringContaining('alpha')] });
     expect(events[1]).toMatchObject({ costCny: 0, free: true });
     expect(events[2].costCny).toBeCloseTo(0.0007, 9);

@@ -1,3 +1,5 @@
+import { exampleProbe } from './publicSurface';
+import { replaySession } from './replayChecks';
 import { isBeta } from '../src/data/beta';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -16,6 +18,10 @@ export interface WebpageInspectOptions {
   isolatedWorld?: boolean;
   /** Only for the host-defined, isolated interaction generator. */
   driveInput?: boolean;
+  /** A documented, zero-argument method, observed after actual input and capture. */
+  readout?: { method: string; allowed: string[] };
+  /** Host-built sequential playback. All shots in a segment share one page. */
+  replayCapture?: { index: number; ratios: number[]; requireEnd?: boolean; fps?: number };
   screenshotAbsPath?: string;
   reviewPreview?: boolean;
   timeoutMs?: number;
@@ -29,6 +35,8 @@ export interface WebpageInspectResult {
   entryPath: string;
   viewport?: { width: number; height: number };
   image?: { width: number; height: number };
+  loaded?:string[];
+  exports?:{blocked:true;file:string;mime:string;bytes:number;preview?:string;truncated?:boolean;json?:boolean;keys?:string[]}[];
   consoleErrors: string[];
   consoleWarnings: string[];
   notFoundPaths: string[];
@@ -50,9 +58,14 @@ export interface WebpageInspectResult {
     nonBlank: boolean;
   } | null;
   evalResult?: unknown;
+  readout?: unknown;
   evalError?: string | null;
   screenshotSaved?: string | null;
   reviewPreview?: true;
+  moments?: import('../src/types/domain').Evidence['moments'];
+  replayFrames?: Pick<WebpageInspectResult, 'image' | 'visualCheck' | 'evalResult' | 'screenshotSaved' |
+    'reviewPreview' | 'screenshotTiming'>[];
+  playback?: {frames: number; steps: number; ended: boolean; requestedFps: number};
   screenshotTiming?: 'after-eval' | 'after-eval-error' | 'after-load' | null;
 }
 
@@ -120,9 +133,31 @@ function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
   };
 }
 
+// Sequential export processes every frame, even after the last screenshot.
+// Keep a host ceiling for a stalled iterator. The task signal can end any
+// probe earlier, and ordinary interactions keep their existing timeout.
+export function inspectionTimeout(opts: Pick<WebpageInspectOptions,'timeoutMs'|'replayCapture'>) {
+  const segment=opts.replayCapture;
+  const fallback=segment?Math.max(60000,Math.ceil((segment.fps??3)*3000)):40000;
+  return Math.max(8000,Math.min(segment?300000:60000,opts.timeoutMs??fallback));
+}
+
 export async function inspectWorkspaceWebpage(
   opts: WebpageInspectOptions,
 ): Promise<WebpageInspectResult> {
+  const segment = opts.replayCapture;
+  if (opts.readout && !(opts.driveInput && opts.isolatedWorld && opts.evalScript && opts.screenshotAbsPath))
+    throw new Error('状态测量需要完整的页面操作与截图');
+  const afterInput = opts.readout && {
+    method: opts.readout.method,
+    script: exampleProbe([{method: opts.readout.method, args: []}], opts.readout.allowed, 'readout'),
+  };
+  if (segment && (opts.evalScript || opts.isolatedWorld || opts.driveInput || !opts.screenshotAbsPath))
+    throw new Error('回放采样需要独立页面和截图路径');
+  const replay = segment && {
+    iterator: replaySession(segment.ratios, segment.index, segment.requireEnd, segment.fps),
+    count: segment.ratios.length,
+  };
   const packaged = isBeta && !!process.versions.electron;
   const electronBin = packaged ? process.execPath : path.join(
     HOST_ROOT,
@@ -155,6 +190,8 @@ export async function inspectWorkspaceWebpage(
       evalScript: opts.evalScript,
       isolatedWorld: opts.isolatedWorld,
       driveInput: opts.driveInput===true&&opts.isolatedWorld===true,
+      afterInput,
+      replay,
       screenshotAbsPath: opts.screenshotAbsPath,
       reviewPreview: opts.reviewPreview,
     }),
@@ -167,7 +204,7 @@ export async function inspectWorkspaceWebpage(
 
     const child = spawn(electronBin, [packaged ? '--frankenstein-page-probe' : probeScript, '--', specFile], {
       cwd: packaged ? os.tmpdir() : HOST_ROOT,
-      env: cleanEnv,
+      env: { ...cleanEnv, FRANKENSTEIN_PROBE_OWNER: String(process.pid) },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });
@@ -187,16 +224,13 @@ export async function inspectWorkspaceWebpage(
       resolve(res);
     };
 
-    const timeoutMs = Math.max(8000, Math.min(60000, opts.timeoutMs ?? 40000));
+    const timeoutMs = inspectionTimeout(opts);
     let timedOut = false;
     bindChildLifetime(child, opts.signal, timeoutMs, () => { timedOut = true; });
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
+    // A pipe can split a UTF-8 code point between reads.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
 
     child.on('close', () => {
       if (opts.signal.aborted || timedOut) {
@@ -208,9 +242,11 @@ export async function inspectWorkspaceWebpage(
         return;
       }
       const marker = 'PROBE_RESULT_JSON:';
-      const idx = stdout.lastIndexOf(marker);
-      if (idx !== -1) {
-        const jsonLine = stdout.slice(idx + marker.length).trim().split('\n')[0];
+      // Treat the result as a line. Marker text inside the observed DOM
+      // is part of the JSON string and must not become a new frame.
+      const frame = stdout.split('\n').reverse().find(line => line.startsWith(marker));
+      if (frame) {
+        const jsonLine = frame.slice(marker.length);
         try {
           const parsed = JSON.parse(jsonLine) as Omit<WebpageInspectResult, 'mode'>;
           finish({ ...parsed, mode: 'electron-webgl' });

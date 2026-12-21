@@ -7,10 +7,14 @@ import { blockingFailures, decideChecks, supportsCheck } from './proof';
 /** Keep every frame and its citation order. Allow for base64 expansion and
  * the source tree in the same request. Old PNG-only receipts still replay. */
 export function reviewImages(evidence:Evidence[], binaryBudget=24*1024*1024) {
-  const frames=evidence.filter((e):e is Evidence&{screenshot:string}=>!!e.screenshot);
+  type Frame = { screenshot:string; reviewPreview?:true; image?:{width:number;height:number} };
+  const frames=evidence.flatMap((e):Frame[]=>[
+    ...(e.moments??[]),
+    ...(e.screenshot?[{screenshot:e.screenshot,reviewPreview:e.reviewPreview,image:e.observation?.image}]:[]),
+  ]);
   const total=frames.reduce((size,e)=>size+fs.statSync(e.screenshot).size,0);
   return frames.map(e=>{
-    const image=e.observation?.image;
+    const image=e.image;
     const large=image&&Math.max(image.width,image.height)>4096;
     const compact=e.reviewPreview&&(total>binaryBudget||large);
     const bytes=fs.readFileSync(e.screenshot+(compact?'.review.jpg':''));
@@ -23,6 +27,11 @@ function fingerprint(e: Evidence) {
   const hash = createHash('sha256').update(JSON.stringify(fields));
   if (e.screenshot) hash.update(fs.readFileSync(e.screenshot));
   if (e.screenshot&&e.reviewPreview) hash.update(fs.readFileSync(e.screenshot+'.review.jpg'));
+  for(const frame of e.moments??[]){
+    const include=(file:string)=>hash.update(createHash('sha256').update(fs.readFileSync(file)).digest());
+    include(frame.screenshot);
+    if(frame.reviewPreview)include(frame.screenshot+'.review.jpg');
+  }
   return hash.digest('hex');
 }
 

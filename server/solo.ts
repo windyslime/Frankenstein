@@ -1,3 +1,4 @@
+import { canOverlap } from './budget';
 import {
   checkRequest,
   defaultProjectCheck,
@@ -14,15 +15,24 @@ import type { FrozenRequirement } from '../src/types/runtime';
 import type { VerificationCheck } from '../src/types/verification';
 import type { AgentRuntime } from './agentRuntime';
 import type { TaskRun } from './taskRun';
-import { assertProjectRevision } from './context';
+import { assertProjectRevision, fitsLocalEdit } from './context';
+import { terminalWindow } from './textWindow';
+import { namesPath, unitFiles, type WorkspaceAction } from './workspaceAction';
 import type { WorkspaceInventory } from './workspace';
 import { safePath, Snapshots } from './snapshots';
 import { availableChecks, isolatedCheck } from './agentChecks';
 import type { ToolExecutionContext } from './tools';
-import { literalChange, substituteOnce, updatedJson } from './soloProof';
-import { documentedCases, exampleFile, type ModuleCase } from './moduleChecks';
+import { boundSubstitution, literalChange, substituteOnce, updatedJson } from './soloProof';
+import { citesField, fieldDocument } from './jsonField';
+import { findJointEdit } from './jointEdit';
+import { computeReference, prepareReference, verifyInferredValues, type ReferenceDraft } from './exampleReview';
+import { functionNames, immutableArgument, planUnitExamples, productConstraints, recheckReturns, resultConflict } from './unitContract';
+import type { ModelPair } from './deliveryEngine';
+import { executableModule, documentedCases, exampleFile, exampleCommand, runModuleCases, resultKind, type ExampleBaseline, type ModuleCase } from './moduleChecks';
 import {
   projectRules,
+  substitutionInstruction,
+  isGuide,
   isProjectRule,
   requestsGuideModules,
   onlyTestPaths,
@@ -35,6 +45,7 @@ import {
   routingRequest,
   readLocalInput,
   documentPath,
+  substantialGuide,
   asksForReference,
   testPath,
   mentionedPaths,
@@ -44,7 +55,6 @@ import { digest } from './runStore';
 import { blockingFailures, decideChecks, supportsCheck } from './proof';
 import { nowTimeStr } from './routing';
 
-const sourcePath = /\.(?:[cm]?js|ts|py)$/i;
 const complex =
   /全局|整个项目|重构|架构|迁移|跨模块|多文件|并行|协作|竞争|审查|审计|部署|发布|数据库|鉴权|支付|密码|密钥|安全策略|联网|浏览器|截图|安装|提交|推送|删除|移除|记住|永久|模型|主控|工作区外|深度思考|深度推理|仔细推理|\b(?:reasoning|think|migrate|auth|database|deploy|refactor|review|publish|install|delete|commit|push|security|agent|provider)\b/i;
 const action =
@@ -70,6 +80,7 @@ export function allowsAutomaticEdit(request: string) {
 
 interface Diagnosis {
   source: string;
+  command?: string;
   failedTest: string;
   log: string;
   durationMs: number;
@@ -77,10 +88,97 @@ interface Diagnosis {
 interface Scope {
   diagnosis?: Diagnosis;
   examples?: ModuleCase[];
+  inferred?: boolean;
+  reference?: ReferenceDraft;
+  baseline?: ExampleBaseline;
   inputs: LocalInput[];
   targets: string[];
   checks: VerificationCheck[];
   reason: string;
+}
+
+function diagnosticContext(runtime:AgentRuntime,run:TaskRun,roleTitle:string): ToolExecutionContext {
+  const task=run.task;
+  const board=task.runtime!;
+  return {
+    workspacePath: board.workspace,
+    mode: task.mode,
+    roleTitle,
+    modelName: '本地引擎',
+    activeTier: board.tier!,
+    rules: run.rules ?? [],
+    taskApprovedResources: new Set(),
+    vault: runtime.vault,
+    signal: run.controller.signal,
+    touchedFiles: new Set(),
+    isolatedCommand: runtime.isolatedCommand,
+    requestPermission: async () => false,
+  };
+}
+
+// Wait for both read-only operations to settle, even on cancellation. A
+// sibling must not continue running after the task has stopped.
+async function paired<A,B>(first: Promise<A>,second:Promise<B>):Promise<[A,B]> {
+  const [a,b]=await Promise.allSettled([first,second]);
+  if(a.status==='rejected')throw a.reason;
+  if(b.status==='rejected')throw b.reason;
+  return [a.value,b.value];
+}
+
+// A scope may use document examples as-is. Model-derived examples for an
+// existing function also need a control against the exact original bytes.
+// Inspect only after resolving access and project rules, with no new grants.
+async function checkOriginalInterface(runtime:AgentRuntime,run:TaskRun,head:ModelPair,request:string,scope:Scope) {
+  const {task}=run;
+  const board=task.runtime!;
+  const command=scope.checks.find(c=>c.kind==='command');
+  const rows=scope.examples;
+  if(!command||!scope.inferred||!rows)return true;
+  const creating=scope.checks.some(c=>c.kind==='diff'&&c.operation==='create');
+  const ctx=diagnosticContext(runtime,run,'原始接口核对');
+  if(!availableChecks([command.command],ctx).length)return true;
+  const observe=async (cases:ModuleCase[])=>{
+    const name=exampleCommand(cases);
+    if(!availableChecks([name],ctx).length || fs.existsSync(path.join(board.workspace,exampleFile(cases))))return;
+    await run.checkpoint();
+    const pool=new Snapshots(board.workspace,board.workspaceRevision);
+    try {
+      const result=await runModuleCases(cases,pool,undefined,ctx,'baseline');
+      await run.checkpoint();
+      assertProjectRevision(task);
+      return result.baseline;
+    } finally {
+      pool.close();
+    }
+  };
+  const [previous,computed]=await paired(
+    creating?Promise.resolve(undefined):observe(rows),
+    scope.reference?computeReference(rows,scope.reference,ctx):Promise.resolve(undefined),
+  );
+  assertProjectRevision(task);
+  const typeConflict = previous && resultConflict(rows, previous);
+  let reviewed: ModuleCase[] | undefined;
+  if (typeConflict) {
+    reviewed = await recheckReturns(runtime,run,head,request,scope.inputs,rows,previous);
+    if (reviewed && resultConflict(reviewed, previous)) {
+      // A confirmed API change says which type to return, not which values.
+      // Any disagreements between the two readings still need an independent vote.
+      const typed = reviewed;
+      reviewed = await verifyInferredValues(runtime, run, head, request, scope.inputs, rows, ctx, typed, computed);
+      if (reviewed?.some((r,i) => resultKind(r.equals) !== resultKind(typed[i].equals))) return false;
+    }
+  } else {
+    reviewed = await verifyInferredValues(runtime,run,head,request,scope.inputs,rows,ctx,undefined,computed);
+  }
+  if (!reviewed || (previous && !typeConflict && resultConflict(reviewed,previous))) return false;
+  const name = exampleCommand(reviewed);
+  if (!availableChecks([name],ctx).length || fs.existsSync(path.join(board.workspace,exampleFile(reviewed)))) return false;
+  const baseline = previous && previous.command !== name ? await observe(reviewed) : previous;
+  if (previous && (!baseline || digest(baseline.kinds)!==digest(previous.kinds))) return false;
+  command.command=name;
+  scope.examples=reviewed;
+  scope.baseline=baseline;
+  return true;
 }
 
 // An explicit failing suite can locate a single broken unit without a planning
@@ -95,20 +193,7 @@ async function diagnoseUnit(
   const task = run.task;
   const board = task.runtime!;
   const command = 'node --test';
-  const ctx: ToolExecutionContext = {
-    workspacePath: board.workspace,
-    mode: task.mode,
-    roleTitle: '故障复现',
-    modelName: '本地引擎',
-    activeTier: board.tier!,
-    rules: run.rules ?? [],
-    taskApprovedResources: new Set(),
-    vault: runtime.vault,
-    signal: run.controller.signal,
-    touchedFiles: new Set(),
-    isolatedCommand: runtime.isolatedCommand,
-    requestPermission: async () => false,
-  };
+  const ctx = diagnosticContext(runtime, run, '故障复现');
   if (!availableChecks([command], ctx).length) return;
   await run.checkpoint();
   const pool = new Snapshots(board.workspace, board.workspaceRevision);
@@ -131,7 +216,7 @@ async function diagnoseUnit(
     const matches = sources.filter((source) => pairedTests(source).includes(failedTest));
     if (matches.length !== 1) return;
     const safeLog = prefix ? log.replaceAll(prefix, '') : log;
-    return { source: matches[0], failedTest, log: safeLog.slice(0, 5000), durationMs: result.durationMs };
+    return { source: matches[0], failedTest, log: terminalWindow(safeLog.split('\n')).join('\n'), durationMs: result.durationMs };
   } finally {
     pool.close();
   }
@@ -145,9 +230,13 @@ async function jsonScope(runtime: AgentRuntime, run: TaskRun, request: string): 
       request,
     );
   if (!match) return;
-  const [, file, field, literal] = match;
+  return checkJsonField(runtime,run,request,match[1],match[2],match[3]);
+}
+
+async function checkJsonField(runtime:AgentRuntime,run:TaskRun,request:string,file:string,field:string,literal:string,evidence?:string):Promise<Scope|undefined>{
+  if(!/^[a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)*$/.test(field))return;
   if (
-    !/^(?:[\w-]+\/)*[\w-]+\.json$/.test(file) ||
+    !/^(?:[\p{L}\p{N}\p{M}_-]+\/)*[\p{L}\p{N}\p{M}_-]+\.json$/u.test(file) ||
     /package|lock|auth|key|secret|password|token|credential|\.env|__proto__|constructor|prototype/i.test(
       request,
     )
@@ -162,10 +251,12 @@ async function jsonScope(runtime: AgentRuntime, run: TaskRun, request: string): 
   )
     return;
   try {
-    const expected = JSON.parse(literal);
-    if (typeof expected === 'number' && !Number.isFinite(expected)) return;
+    const {value:expected} = fieldDocument(literal);
+    const {value:original,keys} = fieldDocument(text);
+    if (evidence !== undefined && !citesField(request,evidence,file,field,literal,keys)) return;
+    if (expected!==null&&typeof expected==='object'||typeof expected==='number'&&!Number.isFinite(expected))return;
     const probe = { kind: 'data' as const, file, pointer: '/' + field.replaceAll('.', '/'), expected };
-    if (digest(updatedJson(text, probe)) === digest(JSON.parse(text))) return;
+    if (digest(updatedJson(text, probe)) === digest(original)) return;
     return {
       inputs: [input],
       targets: [file],
@@ -178,6 +269,21 @@ async function jsonScope(runtime: AgentRuntime, run: TaskRun, request: string): 
   } catch {
     return;
   }
+}
+
+async function checkSubstitution(runtime:AgentRuntime,run:TaskRun,literal:NonNullable<ReturnType<typeof literalChange>>):Promise<Scope|undefined>{
+  const cwd=run.task.runtime!.workspace;
+  const { file, before, after } = literal;
+  const input = await readLocalInput(runtime, run, file);
+  if (!input) return;
+  const original = fs.readFileSync(path.join(cwd, file), 'utf8');
+  if (runtime.vault.redact(original) !== original || !substituteOnce(original, before, after)) return;
+  return {
+    inputs: [input],
+    targets: [file],
+    reason: '已定位唯一文本片段，替换后逐字核对整个文件。',
+    checks: [{ id: 'K1', kind: 'diff', target: file, operation: 'modify' }],
+  };
 }
 
 function selectGuide(docs: string[], request: string) {
@@ -212,8 +318,10 @@ export async function findSoloScope(
   run: TaskRun,
   request: string,
   index: WorkspaceInventory,
+  head:ModelPair,
+  choice?:WorkspaceAction,
 ): Promise<Scope | undefined> {
-  const scope = await inferScope(runtime, run, request, index);
+  const scope = await inferScope(runtime, run, request, index,head,choice);
   if (!scope || scope.targets.some(isProjectRule)) return;
   const cmd = scope.checks.find((check) => check.kind === 'command');
   const operand = cmd?.kind === 'command' ? cmd.command.split(' ').at(-1) : undefined;
@@ -236,9 +344,40 @@ export async function findSoloScope(
     )
       return;
   }
-  if (scope.inputs.reduce((total, i) => total + i.text.length, 0) > 18000) return;
+  if (scope.targets.length && !fitsLocalEdit(head.model,request,scope.inputs,scope.diagnosis?.log)) return;
   assertProjectRevision(run.task);
+  if (!await checkOriginalInterface(runtime,run,head,request,scope)) {
+    runtime.db.runs.put(run.task.runtime!.runId,'unitReturnConflict',true);
+    return;
+  }
   return scope;
+}
+
+async function exampleScope(runtime:AgentRuntime,run:TaskRun,head:ModelPair,
+  source:string,inputs:LocalInput[],request:string,allowInference:boolean,creating=false,missing=false):Promise<Scope|undefined> {
+  const guide=inputs.filter(i=>isGuide(i.path)).map(i=>i.text).join('\n');
+  const names=functionNames(request+'\n'+guide);
+  if(creating&&(!names.size||!namesPath(request,source)||fs.existsSync(path.join(run.task.runtime!.workspace,source))))return;
+  const scopeCheck=forbidsExecution.test(guide)||forbidsEdits.test(guide);
+  const supplied=scopeCheck?undefined:documentedCases(source,guide);
+  let examples=supplied;
+  let reference:ReferenceDraft|undefined;
+  if(!examples&&allowInference) {
+    const independent=!missing && !scopeCheck && names.size===1 && allowsAutomaticEdit(request) &&
+      head.model.capabilities.toolCalls && fitsLocalEdit(head.model,request,inputs) &&
+      canOverlap(run.task,head.model,head.model);
+    [examples,reference]=await paired(
+      planUnitExamples(runtime,run,head,source,inputs,request,creating,missing),
+      independent ? prepareReference({runtime,run,head,inputs,request},{file:source,fn:[...names][0]})
+        : Promise.resolve(undefined),
+    );
+  }
+  if(!examples||fs.existsSync(path.join(run.task.runtime!.workspace,exampleFile(examples))))return;
+  if((creating||!guide)&&examples.some(row=>!names.has(row.fn)))return;
+  return {inputs,targets:[source],examples,inferred:!supplied,reference,
+    reason:(supplied?'文档示例':'需求推导')+' · '+examples.length+' 个用例，仅在隔离副本核对'+(creating?'候选和新模块的加载情况。':'原始版本和候选版本。'),
+    checks:[{id:'K1',kind:'diff',target:source,operation:creating?'create':'modify'},
+      {id:'K2',kind:'command',command:exampleCommand(examples),exitCode:0}]};
 }
 
 async function inferScope(
@@ -246,6 +385,8 @@ async function inferScope(
   run: TaskRun,
   request: string,
   index: WorkspaceInventory,
+  head:ModelPair,
+  choice?:WorkspaceAction,
 ): Promise<Scope | undefined> {
   const task = run.task;
   const board = task.runtime!;
@@ -257,10 +398,83 @@ async function inferScope(
     board.coordinatorSwitched ||
     !['auto', 'fast'].includes(task.preferences?.mode ?? 'auto') ||
     task.preferences?.fusion ||
-    request.length > 480
+    !fitsLocalEdit(head.model,request,[])
   )
     return;
   const cwd = board.workspace;
+  // Verbose examples do not make a named function a project. For an
+  // otherwise unbounded request, require the host to identify the module
+  // and the native contract reader to confirm its standalone interface.
+  if (request.length > 480) {
+    const paths = mentionedPaths(request,index.files);
+    if (index.truncated || index.rules.length || paths.length !== 1 ||
+        !executableModule(paths[0]) || testPath.test(paths[0]) || !index.files.includes(paths[0]) ||
+        !namesPath(request,paths[0]) || functionNames(request).size !== 1 ||
+        asksForTests.test(request) || asksForReference.test(request) ||
+        pairedTests(paths[0]).some(name => index.files.includes(name))) return;
+  }
+  if(choice){
+    // An agent can propose a task using natural language in any language.
+    // It cannot supply the command, pick another module or edit the checks.
+    const restricted = forbidsEdits.test(request);
+    // A negative word may describe a transformation. Only a named argument
+    // with a second, independent scope decision can enter this exception.
+    let protectedArg = restricted ? immutableArgument(request) : undefined;
+    if (restricted && !protectedArg && choice.action==='edit' && choice.targets.length===1) {
+      const candidate=immutableArgument(request,true);
+      if (candidate && await productConstraints(runtime,run,head,[],request)) protectedArg=candidate;
+    }
+    if (restricted && (!protectedArg || choice.action !== 'edit' || choice.targets.length !== 1 ||
+      choice.inputs.length || choice.field || choice.substitution || choice.discoverGuide || index.rules.length)) return;
+    const bound = choice.substitution && boundSubstitution(request,choice);
+    const instruction = bound ? substitutionInstruction(request,bound.before,bound.after) : request;
+    if(choice.access==='named'&&index.rules.length||routingRequest.test(request)||
+      asksForTests.test(request)||
+      /[?？]|先别|暂缓|确认|先问|只看|删除|推送|部署|密钥|安装|\b(?:wait|before|approve|confirm|deploy|push|install|commit|delete)\b/i.test(instruction))return;
+    const joint=choice.action==='edit'||choice.action==='project'&&choice.targets.length>0&&!!choice.creates?.length;
+    if (!restricted && joint && !complex.test(request) && !/合作|分工|\b(?:parallel|cooperate|team)\b/i.test(request)) {
+      const group = await findJointEdit(runtime,run,head,request,index,diagnosticContext(runtime,run,'联合测试复现'),choice);
+      if (group || runtime.db.runs.get(board.runId,'unitPermissionConflict')) return group;
+    }
+    if(choice.substitution) return bound ? checkSubstitution(runtime,run,bound) : undefined;
+    if(choice.field){
+      const {name,value}=choice.field;
+      return checkJsonField(runtime,run,request,choice.targets[0],name,value,choice.evidence);
+    }
+    const files=unitFiles(choice,index,request);
+    if(!files||forbidsExecution.test(request)||protectedArg && (files.test || files.creating || files.guides.length))return;
+    const inputs:LocalInput[]=[];
+    for(const name of [...files.guides,...(files.creating?[]:[files.target]),...(files.test?[files.test]:[])]){
+      const input=await readLocalInput(runtime,run,name);
+      if(!input)return;
+      if(files.guides.includes(name)){
+        if(substantialGuide(input.text)||asksForTests.test(input.text))return;
+      }
+      inputs.push(input);
+      if(files.test&&files.guides.length===inputs.length&&
+        inputs.some(i=>forbidsExecution.test(i.text)||forbidsEdits.test(i.text))&&
+        !await productConstraints(runtime,run,head,inputs))return;
+    }
+    if(!files.test) {
+      const scope = await exampleScope(runtime,run,head,files.target,inputs,request,!index.rules.length,files.creating);
+      if(protectedArg) {
+        const {fn, position} = protectedArg;
+        const samples = scope?.examples;
+        if(!samples?.every(row => row.fn===fn && row.unchangedInputs) ||
+          !samples.some(row => row.args[position] !== null && typeof row.args[position] === 'object')) return;
+      }
+      return scope;
+    }
+    const command=testCommand(files.test,inputs.at(-1)!.text);
+    if(!command)return;
+    return {inputs,targets:[files.target],reason:'主控已选定现有模块，工作区提供对应的只读测试。',
+      checks:[{id:'K1',kind:'diff',target:files.target,operation:'modify'},
+        {id:'K2',kind:'command',command:isolatedRunner(command),exitCode:0}]};
+  }
+  if (allowsAutomaticEdit(request) && !/合作|分工|\b(?:parallel|cooperate|team)\b/i.test(request)) {
+    const group = await findJointEdit(runtime,run,head,request,index,diagnosticContext(runtime,run,'联合测试复现'));
+    if (group || runtime.db.runs.get(board.runId,'unitPermissionConflict')) return group;
+  }
   if (checkRequest(request)) {
     const selected = await projectCheck(runtime, run, request, index);
     if (!selected) return;
@@ -280,23 +494,11 @@ async function inferScope(
   )
     return;
   const literal = literalChange(request);
-  if (literal) {
-    const { file, before, after } = literal;
-    const input = await readLocalInput(runtime, run, file);
-    if (!input) return;
-    const original = fs.readFileSync(path.join(cwd, file), 'utf8');
-    if (runtime.vault.redact(original) !== original || !substituteOnce(original, before, after)) return;
-    return {
-      inputs: [input],
-      targets: [file],
-      reason: '已定位唯一文本片段，替换后逐字核对整个文件。',
-      checks: [{ id: 'K1', kind: 'diff', target: file, operation: 'modify' }],
-    };
-  }
+  if(literal)return checkSubstitution(runtime,run,literal);
   if (/\.json\b/i.test(request)) return jsonScope(runtime, run, request);
 
-  const mentioned = mentionedPaths(request);
-  const intended = mentioned.filter((f) => sourcePath.test(f) && !testPath.test(f));
+  const mentioned = mentionedPaths(request,index.files);
+  const intended = mentioned.filter((f) => executableModule(f) && !testPath.test(f));
   if (intended.length > 1 || onlyTestPaths(mentioned)) return;
   const exactFile = (f: string) =>
     safePath(cwd, f) && fs.statSync(path.join(cwd, f), { throwIfNoEntry: false })?.isFile();
@@ -324,9 +526,9 @@ async function inferScope(
   if (references.length > 1 || (asksForReference.test(request) && !references.length)) return;
   for (const file of references) if (!(await read(file))) return;
   const reference = inputs.map((i) => i.text).join('\n');
-  if (complex.test(reference) || forbidsExecution.test(reference)) return;
+  if (complex.test(reference) || substantialGuide(reference)) return;
 
-  const sources = inventory.filter((f) => sourcePath.test(f) && !testPath.test(f));
+  const sources = inventory.filter((f) => executableModule(f) && !testPath.test(f));
   const named = exact
     ? [exact]
     : sources.filter((f) => intended.includes(path.posix.basename(f)) || request.includes(f));
@@ -336,7 +538,18 @@ async function inferScope(
     intended.length === 1 &&
     safePath(cwd, intended[0]) &&
     !fs.existsSync(path.join(cwd, intended[0]));
-  const inGuide = mentionedPaths(reference).filter((f) => sourcePath.test(f) && !testPath.test(f));
+  // The user named a new interface but the action may assume an existing
+  // module. Bind that distinction and the examples together, before any
+  // execution. Never reuse this path for a guide, a suite or a command.
+  if(!creating&&!partial&&!references.length&&!named.length&&!packageRequest&&!index.rules.length&&
+    mentioned.length===1&&intended.length===1&&
+    functionNames(request).size&&!asksForTests.test(request)&&!forbidsExecution.test(request)&&
+    !/运行|执行|跑|测试|\b(?:node|python3?|pytest|vitest|test|run|check)\b/i.test(request)&&
+    safePath(cwd,intended[0])&&!fs.existsSync(path.join(cwd,intended[0]))&&
+    !pairedTests(intended[0]).some(f=>fs.existsSync(path.join(cwd,f)))) {
+    return exampleScope(runtime,run,head,intended[0],[],request,true,true,true);
+  }
+  const inGuide = mentionedPaths(reference,inventory).filter((f) => executableModule(f) && !testPath.test(f));
   const guideTarget = inGuide.length === 1 && exactFile(inGuide[0]) ? inGuide[0] : undefined;
   if (partial && !exact && (!guideTarget || intended.length)) return;
   const documented = guideTarget
@@ -378,30 +591,17 @@ async function inferScope(
   if (addTest && (preserveTests.test(reference) || preserveTests.test(request))) return;
   if (!existing.length && !addTest) {
     if (
-      creating ||
-      !reference ||
+      !reference&&(!functionNames(request).size||!namesPath(request,source)) ||
       packageRequest ||
-      forbidsEdits.test(reference) ||
       /运行|执行|跑|测试|\b(?:node|python3?|pytest|vitest|test|run|check)\b/i.test(request) ||
       mentioned.some((f) => ![source, ...references].some((p) => p === f || path.posix.basename(p) === f))
     )
       return;
-    const examples = documentedCases(source, reference);
-    if (!examples || fs.existsSync(path.join(cwd, exampleFile(examples))) || !(await read(source))) return;
-    return {
-      inputs,
-      targets: [source],
-      examples,
-      reason:
-        '文档中有 ' +
-        examples.length +
-        ' 个可直接核对的示例。仅在隔离副本中生成测试，同时核对修改前后的行为。',
-      checks: [
-        { id: 'K1', kind: 'diff', target: source, operation: 'modify' },
-        { id: 'K2', kind: 'command', command: 'node --test ' + exampleFile(examples), exitCode: 0 },
-      ],
-    };
+    if(!creating&&!(await read(source)))return;
+    return exampleScope(runtime,run,head,source,inputs,request,!index.rules.length&&namesPath(request,source),creating);
   }
+  if((forbidsExecution.test(reference)||forbidsEdits.test(reference))&&
+    (!existing.length||addTest||!await productConstraints(runtime,run,head,inputs.filter(i=>isGuide(i.path)))))return;
   const test = existing[0] ?? tests.find((f) => mentioned.includes(f)) ?? tests[0];
   for (const file of mentioned) {
     if (![source, test, ...references].some((f) => file === f || path.posix.basename(f) === file)) return;
@@ -439,7 +639,6 @@ async function inferScope(
   }
   if (!command) return;
   command = isolatedRunner(command);
-  if (inputs.some((i) => i.text.length > 5100 && [source, test].includes(i.path))) return;
   assertProjectRevision(task);
   const targets = addTest ? [source, test] : [source];
   const checks: VerificationCheck[] = targets.map((target, i) => ({
@@ -493,9 +692,16 @@ export function startSolo(runtime: AgentRuntime, task: TaskRecord, scope: Scope,
   };
   const references = scope.inputs.map((i) => ({ source: 'tool/read_file/' + i.path, text: i.text }));
   const tools = scope.inputs.map((i) => i.tool);
+  if (scope.baseline) {
+    const {kinds, durationMs}=scope.baseline;
+    tools.unshift({id:randomUUID(),label:'原始接口核对',detail:'实测返回类型 '+[...new Set(kinds)].join('、'),status:'done',durationMs});
+    const returns=scope.examples!.flatMap(r=>r.throws?[]:[resultKind(r.equals)]);
+    references.push({source:'verification/interface',text:'自测覆盖的返回类型如下。以原始需求和公开接口为准，保留结果的完整结构。'+
+      JSON.stringify({fn:scope.examples![0].fn,returnTypes:[...new Set(returns)]})});
+  }
   if (scope.diagnosis) {
     references.push({
-      source: 'tool/run_check/node --test',
+      source: 'tool/run_check/' + (scope.diagnosis.command ?? 'node --test'),
       text: '原始工作区的测试失败记录，仅供排错。\n' + scope.diagnosis.log,
     });
     tools.unshift({
@@ -533,6 +739,8 @@ export function startSolo(runtime: AgentRuntime, task: TaskRecord, scope: Scope,
           task.alignment = { ...snapshot, itemId, confirmed: true };
           runs.put(board.runId, 'automaticTargets', scope.targets);
           if (scope.examples) runs.put(board.runId, 'documentedCases', scope.examples);
+          if(scope.inferred)runs.put(board.runId,'inferredExamples',true);
+          if(scope.baseline)runs.put(board.runId,'exampleBaseline',scope.baseline);
           if (scope.targets.length) runs.put(board.runId, 'quickEdit', true);
           runs.put(board.runId, 'referenceFiles', references);
         },

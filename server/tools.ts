@@ -1,8 +1,10 @@
+import { applyTextEdits, textEdits } from './textEdits';
+import { type TextCursor, searchPageMatches, searchSnippet, terminalWindow, textPageBytes, textWindow } from './textWindow';
 import { safePath } from './snapshots';
 import { projectCheckName } from './projectVerifier';
 import { skipSnapshotEntry } from './fileScope';
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -43,7 +45,7 @@ export interface PermissionPromptInput {
 }
 
 export type IsolatedCommand = ((command: string, cwd: string, timeoutMs: number,
-  signal: AbortSignal) => Promise<CommandExecutionResult>) & { readonly projectCheck?: string };
+  signal: AbortSignal) => Promise<CommandExecutionResult>) & { readonly projectCheck?: string; readonly comparisonTimeoutMs?: number };
 
 export interface ToolExecutionContext {
   isolatedCommand?: IsolatedCommand;
@@ -121,7 +123,13 @@ export interface ToolExecutionOutput {
   detail: string;
   durationMs: number;
   outputForModel: string;
-  textRead?: { path: string; complete: boolean };
+  textRead?: {
+    path: string;
+    complete: boolean;
+    range?: { version: string; start: number; end: number };
+    // Offsets refer to the redacted output only. No model-generated text is parsed as a cursor.
+    page?: { offset: number; length: number; lines: number; next?: TextCursor };
+  };
   commandResult?: CommandExecutionResult;
   screenshotAbsPath?: string;
 }
@@ -163,12 +171,13 @@ const READ_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'read_file',
-    description: '读取工作区内的文本文件内容，带行号；适合查看现有源码或配置。',
+    description: '读取文本并显示行号。单次最多 2000 行或 50 KiB，未读完时按返回的行列位置继续。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '相对于工作区的文件路径' },
         startLine: { type: 'number', description: '起始行号（从 1 开始，可选）' },
+        startColumn: { type: 'number', description: '用于接续超长行，首行的起始列（Unicode 码点，从 1 开始）' },
         endLine: { type: 'number', description: '结束行号（包含，可选）' },
       },
       required: ['path'],
@@ -181,6 +190,8 @@ const READ_TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '要搜索的文本或正则表达式' },
+        limit: { type:'integer', description:'返回的最大匹配行数，默认 100，总计至多 50 KiB' },
+        offset: { type:'integer', description:'跳过前面已看过的匹配行数，默认 0' },
         path: { type: 'string', description: '相对文件路径或子目录（可选），默认整个项目' },
       },
       required: ['pattern'],
@@ -203,15 +214,25 @@ const WRITE_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'edit_file',
-    description: '对工作区内已有文件进行精确文本替换（target 必须唯一匹配，必要时包含相邻行）。',
+    description: '单次修改已有文件。优先使用 edits 数组，多个片段一次提交。每个 target 必须在同一版原文中唯一，片段不能重叠。单处也可用顶层 target、replacement，两种格式互斥。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '相对于工作区的文件路径' },
+        edits: {
+          type: 'array',
+          description: '同一文件的全部独立修改，均基于本次调用前的原文。相邻或重合的片段请合并。',
+          items: {
+            type: 'object',
+            properties: { target: {type:'string'}, replacement: {type:'string'} },
+            required: ['target','replacement'],
+            additionalProperties: false,
+          },
+        },
         target: { type: 'string', description: '待替换的精确原文片段' },
         replacement: { type: 'string', description: '替换后的新内容' },
       },
-      required: ['path', 'target', 'replacement'],
+      required: ['path'],
     },
   },
 ];
@@ -730,23 +751,37 @@ export async function executeAgentTool(
       }
 
       const allLines = buf.toString('utf8').split('\n');
-      const startLine = Math.max(1, Math.round(asNumber(args.startLine, 1)));
-      const requestedEnd = Math.round(asNumber(args.endLine, startLine + 399));
-      const endLine = Math.min(allLines.length, Math.max(startLine, Math.min(requestedEnd, startLine + 399)));
-      const slice = allLines.slice(startLine - 1, endLine);
-      let body = slice.map((line, i) => `${startLine + i}: ${line}`).join('\n');
-      const complete = startLine === 1 && endLine === allLines.length && body.length <= 32000;
-      if (body.length > 32000) {
-        body = `${body.slice(0, 32000)}\n... (内容超过 32KB 已截断)`;
+      const startLine = Math.round(asNumber(args.startLine, 1));
+      const startColumn = Math.round(asNumber(args.startColumn, 1));
+      const page = textWindow(allLines, {
+        startLine, startColumn, endLine: Math.round(asNumber(args.endLine, allLines.length)),
+      }, line => ctx.vault.redact(line));
+      const label = '读取文件：' + relInput;
+      if (!page) {
+        const detail = '范围无效。文件共 ' + allLines.length + ' 行，起始行和列从 1 开始，结束行不能早于起始行。';
+        return {status:'error', label, detail, durationMs: Date.now() - started, outputForModel:detail};
       }
-      const header = `文件 ${relInput}（显示第 ${startLine}-${endLine} 行，共 ${allLines.length} 行）：\n`;
+      const {endLine, complete, body, next} = page;
+      const column = startColumn > 1 ? '，首行从第 ' + startColumn + ' 列开始' : '';
+      const requestedEnd = endLine === args.endLine && !page.partialLastLine;
+      const continuation = requestedEnd ? '已到指定末行，按需续读 ' : '继续读取 ';
+      const header = ctx.vault.redact(`文件 ${relInput}（显示第 ${startLine}-${endLine} 行，共 ${allLines.length} 行${column}）：\n`);
+      const cursor = next && ('startLine=' + next.startLine + (next.startColumn > 1 ? ' startColumn=' + next.startColumn : ''));
       return {
         status: 'done',
-        label: `读取文件：${relInput}`,
+        label,
         detail: `${startLine}-${endLine} / ${allLines.length} 行`,
         durationMs: Math.max(1, Date.now() - started),
-        outputForModel: ctx.vault.redact(header + body),
-        textRead: { path: path.relative(absRoot, absTarget).split(path.sep).join("/"), complete },
+        outputForModel: header + body + (cursor ? '\n[' + continuation + cursor + ']' : ''),
+        textRead: {
+          path: path.relative(absRoot, absTarget).split(path.sep).join('/'), complete,
+          ...(!complete && { page: { offset: header.length, length: body.length, lines: allLines.length, next } }),
+          range: {
+            version: createHash('sha256').update(buf).digest('hex'),
+            start: startLine + (startColumn > 1 ? 1 : 0),
+            end: endLine - (page.partialLastLine ? 1 : 0),
+          },
+        },
       };
     }
 
@@ -795,6 +830,9 @@ export async function executeAgentTool(
       if (policy.verdict !== 'allow'||!safePath(absRoot,relative))
         return failed('搜索范围仅限本项目中已允许读取的普通文件或目录。','blocked');
       const matches: string[] = [];
+      const limit = Math.max(1, Math.floor(asNumber(args.limit, searchPageMatches)));
+      const offset = Math.max(0, Math.floor(asNumber(args.offset, 0)));
+      let seen = 0, bytes = 0, more = false;
       const inspect = (full:string, rel:string) => {
         const filePol=evaluateFilePolicy(rel,'read',absRoot,ctx.activeTier,ctx.rules,ctx.taskApprovedResources);
         if(filePol.verdict!=='allow')return '当前文件未获读取权限。';
@@ -805,24 +843,30 @@ export async function executeAgentTool(
           const buf=fs.readFileSync(full);
           if(buf.subarray(0,2048).includes(0))return '不能搜索二进制文件。';
           const lines=buf.toString('utf8').split('\n');
-          for(let idx=0;idx<lines.length&&matches.length<80;idx++){
+          for(let idx=0;idx<lines.length&&!more;idx++){
             const match=regex.exec(lines[idx]);
-            if(!match)continue;
-            const line=ctx.vault.redact(lines[idx]);
-            const pos=Math.max(0,Math.min(match.index-64,line.length-200));
-            matches.push(rel+':'+(idx+1)+': '+(pos?'…':'')+line.slice(pos,pos+200)+(pos+200<line.length?'…':''));
+            if (!match || seen++ < offset) continue;
+            const line = ctx.vault.redact(lines[idx]);
+            const item = rel + ':' + (idx+1) + ': ' + searchSnippet(line, match.index);
+            const size = Buffer.byteLength(item) + (matches.length ? 1 : 0);
+            if (matches.length >= limit || bytes + size > textPageBytes) {
+              more = true;
+              break;
+            }
+            bytes += size;
+            matches.push(item);
           }
         } catch {
           return '文件无法读取。';
         }
       };
       const walk=(dir:string,relBase:string,depth:number)=>{
-        if(matches.length>=80||depth>10)return;
+        if(more||depth>10)return;
         let entries:fs.Dirent[];
         try {entries=fs.readdirSync(dir,{withFileTypes:true});}
         catch {return '无法读取目录。';}
         for(const item of entries){
-          if(matches.length>=80)break;
+          if(more)break;
           if(item.isSymbolicLink()||skipSnapshotEntry(item.name)||WALK_IGNORED_DIRS.has(item.name))continue;
           const rel=relBase?relBase+'/'+item.name:item.name;
           const full=path.join(dir,item.name);
@@ -842,7 +886,7 @@ export async function executeAgentTool(
         durationMs: Math.max(1, Date.now() - started),
         outputForModel:
           matches.length > 0
-            ? ctx.vault.redact(matches.join('\n'))
+            ? ctx.vault.redact(matches.join('\n')) + (more ? '\n[继续搜索 offset=' + (offset + matches.length) + ']' : '')
             : `未找到与 "${pattern}" 匹配的内容。`,
       };
     }
@@ -932,15 +976,14 @@ export async function executeAgentTool(
 
     if (call.name === 'edit_file') {
       const relInput = asString(args.path).trim();
-      const target = typeof args.target === 'string' ? args.target : '';
-      const replacement = typeof args.replacement === 'string' ? args.replacement : '';
-      if (!relInput || !target) {
+      const edits = textEdits(args);
+      if (!edits) {
         return {
           status: 'error',
           label: `修改文件：${relInput || '(未指定)'}`,
-          detail: '缺少 path 或 target 参数',
+          detail: '片段替换参数无效',
           durationMs: Date.now() - started,
-          outputForModel: '错误：edit_file 必须提供非空的 path 和 target 参数。',
+          outputForModel: 'edit_file 需要 path 和非空 edits 数组，每项含非空 target 和字符串 replacement。单处也可只用顶层 target、replacement。',
         };
       }
 
@@ -1008,38 +1051,26 @@ export async function executeAgentTool(
       }
 
       const existing = fs.readFileSync(absTarget, 'utf8');
-      const crlf = existing.includes('\r\n') && !/(?<!\r)\n/.test(existing);
-      const match = crlf ? target.replace(/\r?\n/g, '\r\n') : target;
-      const first = existing.indexOf(match);
-      if (first < 0) {
+      const result = applyTextEdits(existing, edits);
+      if (!result.ok) {
         return {
           status: 'error',
-          label: `修改文件：${relInput}`,
-          detail: '未找到匹配的 target 文本',
+          label: '修改文件：' + relInput,
+          detail: result.reason,
           durationMs: Date.now() - started,
-          outputForModel: `错误：在 ${relInput} 中未找到精确匹配的 target 片段。请先调用 read_file 查看该文件最新内容后再编辑。`,
+          outputForModel: result.reason + '。文件未修改，请根据同一版原文重新提交本批修改。',
         };
       }
-
-      if (existing.indexOf(match, first + 1) !== -1) {
-        return {
-          status: 'error', label: '修改文件：' + relInput, detail: '原文有多处匹配',
-          durationMs: Date.now() - started,
-          outputForModel: '存在多处匹配，文件未修改。请读取相邻行，将唯一的上下文一起放入 target 和 replacement。',
-        };
-      }
-      const updated = existing.slice(0, first) + (crlf ? replacement.replace(/\r?\n/g, '\r\n') : replacement)
-        + existing.slice(first + match.length);
       ctx.beforeWrite?.(absTarget);
-      fs.writeFileSync(absTarget, updated, 'utf8');
+      fs.writeFileSync(absTarget, result.text, 'utf8');
       const relNormalized = path.relative(absRoot, absTarget);
       ctx.touchedFiles.add(relNormalized);
       return {
         status: 'done',
         label: `修改文件：${relNormalized}`,
-        detail: '已替换匹配片段',
+        detail: '已替换 ' + edits.length + ' 个片段',
         durationMs: Math.max(1, Date.now() - started),
-        outputForModel: `已成功更新 ${relNormalized}（替换了 ${target.split('\n').length} 行 -> ${replacement.split('\n').length} 行）。`,
+        outputForModel: '已成功更新 ' + relNormalized + '，替换了 ' + edits.length + ' 个片段。',
       };
     }
 
@@ -1097,11 +1128,18 @@ export async function executeAgentTool(
       // alias before execution so `cd /app` cannot leave the snapshot (and
       // pollute the original tree with caches or other artifacts).
       const executionCommand = aliasWorkspaceCommand(command, ctx.originWorkspacePath, absRoot);
-      const cmdRes = ctx.isolateCommand && ctx.isolatedCommand
+      const rawResult = ctx.isolateCommand && ctx.isolatedCommand
         ? await ctx.isolatedCommand(executionCommand, absRoot, timeoutMs, ctx.signal)
         : await executeWorkspaceCommand(executionCommand, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
+      const sanitized = rawResult.lines.map(line => ctx.vault.redact(line));
+      const lines = rawResult.truncated ? sanitized : terminalWindow(sanitized);
+      const cmdRes = { ...rawResult, lines, ...(lines !== sanitized && {truncated:true}) };
       ctx.onCommandResult?.(cmdRes);
-      const outputSummary = cmdRes.lines.slice(0, 125).join('\n');
+      const outputSummary = [
+        ...(cmdRes.reused?['复用同一版本、同一检查环境的通过记录，耗时为原始测量。']:[]),
+        ...(cmdRes.measurement?['登记指标 '+JSON.stringify(cmdRes.measurement)]:[]),
+        ...cmdRes.lines,
+      ].join('\n');
       return {
         status: cmdRes.exitCode === 0 ? 'done' : 'error',
         label: `运行本地命令：${command}`,

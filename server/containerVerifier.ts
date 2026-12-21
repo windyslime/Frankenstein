@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { IsolatedCommand } from './tools';
 import type { SecretVault } from './keychain';
-import { formatCommandOutputLines } from './policy';
+import { commandOutput } from './policy';
 
 const exec = promisify(execFile);
 export function localImage(tag: string) {
@@ -26,6 +26,7 @@ export function containerVerifier(
     conda?: boolean;
     shell?: '/bin/sh' | '/bin/bash';
     platform?: 'linux/amd64';
+    cpus?: number;
     /** Optional trusted, read-only public build tools, outside the workspace. */
     toolDir?: string;
   } = {},
@@ -33,11 +34,13 @@ export function containerVerifier(
   const id = localImage(image);
   const target = options.workdir ?? '/testbed';
   const tools = options.toolDir && realpathSync(options.toolDir);
+  const cpus=options.cpus??2;
+  if(!Number.isSafeInteger(cpus)||cpus<1||cpus>256)throw new Error('检查 CPU 配额无效');
   if (tools?.includes(',')) throw new Error('检查工具路径不合法');
   return async (command, cwd, timeoutMs, signal) => {
     signal.throwIfAborted();
     const folder = realpathSync(cwd);
-    if (folder.includes(',') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000)
+    if (folder.includes(',') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > (tools?600_000:300_000))
       throw new Error('无法创建隔离测试环境');
     const name = 'frank-check-' + randomUUID();
     const start = Date.now();
@@ -54,7 +57,7 @@ export function containerVerifier(
       '--cap-drop=ALL',
       '--security-opt=no-new-privileges',
       '--memory=4g',
-      '--cpus=2',
+      '--cpus='+cpus,
       '--pids-limit=512',
       '--init',
       ...(tools ? ['--mount','type=bind,src='+tools+',dst=/opt/project-check,readonly',
@@ -94,7 +97,7 @@ export function containerVerifier(
       command,
       exitCode,
       durationMs: Date.now() - start,
-      lines: formatCommandOutputLines(text.trimEnd(), exitCode === 124),
+      ...commandOutput(text.trimEnd(), exitCode === 124),
     };
   };
 }

@@ -47,3 +47,13 @@ it('defers an exhausted account pool without interpreting arbitrary error text',
   expect(providerIssue(503,'{"error":{"message":"no_available_account"}}')).toMatchObject({retryable:true});
   expect(providerIssue(504,'{"error":{"type":"no_available_account"}}')).toMatchObject({outcomeUnknown:true,retryable:false});
 });
+
+it('pauses on a refused payment without retrying the same provider or interpreting error prose',()=>{
+  for(const body of ['', 'unsupported tools','{"error":{"param":"max_tokens"}}']){
+    expect(providerIssue(402,body)).toMatchObject({
+      deferred:true, retryable:false, outcomeUnknown:false, failureCause:'environment',
+      accessDenied:false, lowerTokens:false, withoutTools:false,
+    });
+  }
+  expect(providerIssue(400,'{"error":{"message":"402 余额不足"}}').deferred).toBeFalsy();
+});

@@ -29,12 +29,14 @@ interface Trial {
   userMessages?: number;
   published?: boolean;
   models?: string[];
+  roles?: Record<string, string>;
   unknownModel?: boolean;
   selected?: string;
   nodes?: { owner: string; status: string; dependencies: number }[];
   toolNames?: string[];
 }
 interface Batch {
+  directOnly?: boolean;
   versions: Partial<Record<Client, string>>;
   started: string;
   model: string;
@@ -58,19 +60,37 @@ function stats(rows: Trial[]) {
 export function summarize(rows: Trial[]) {
   const byClient = (c: Client) => rows.filter((r) => r.client === c);
   const ours = byClient('frank');
-  const beats = (row: Trial, c: Client) => {
-    const peer = rows.find((r) => r.client === c && r.name === row.name && r.round === row.round);
-    if (!peer) throw Error('Missing matched trial ' + row.name + ' ' + c);
-    return row.correct && peer.correct && row.ms < peer.ms;
+  const peers = (row: Trial) => {
+    const group = rows.filter((r) => r.name === row.name && r.round === row.round);
+    if (group.length !== clients.length || clients.some(c => !group.some(r => r.client === c)))
+      throw Error('Missing matched trial ' + row.name);
+    return group;
   };
+  const matches = ours.map(peers);
+  const passed = matches.filter(group => group.every(r => r.correct));
+  const fastest = { frank: 0, open: 0, pi: 0 };
+  let ties = 0;
+  for (const group of passed) {
+    const minimum = Math.min(...group.map(r => r.ms));
+    const winners = group.filter(r => r.ms === minimum);
+    if (winners.length === 1) fastest[winners[0].client]++;
+    else ties++;
+  }
+  const medianMs = passed.length ? Object.fromEntries(clients.map(c => [
+    c, stats(passed.flat().filter(r => r.client === c)).medianMs,
+  ])) : null;
+  const beats = (c: Client) => matches.filter((group, i) =>
+    ours[i].correct && group.some(peer => peer.client === c && peer.correct && ours[i].ms < peer.ms),
+  ).length;
   return {
+    paired: { n: passed.length, fastest, ties, medianMs },
     frank: stats(ours),
     open: stats(byClient('open')),
     pi: stats(byClient('pi')),
     fasterWhenBothPass: {
-      open: ours.filter((r) => beats(r, 'open')).length,
-      pi: ours.filter((r) => beats(r, 'pi')).length,
-      both: ours.filter((r) => beats(r, 'open') && beats(r, 'pi')).length,
+      open: beats('open'),
+      pi: beats('pi'),
+      both: fastest.frank,
     },
   };
 }
@@ -157,10 +177,16 @@ export function report(batches: Batch[], retests: Batch[] = []) {
             !Number.isSafeInteger(r.ms) ||
             r.ms < 0 ||
             r.count !== cases[name].count ||
+            !Number.isSafeInteger(r.passed) || r.passed < 0 || r.passed > r.count ||
             !Number.isSafeInteger(r.calls) ||
             r.calls < 0
           )
             throw Error('Missing or invalid result ' + name + ' ' + round + ' ' + client);
+          if (client === 'frank' && batch.directOnly &&
+            (r.userMessages !== 1 || r.models?.some(id => id !== flashId) ||
+             (r.calls > 0 && (r.models?.length !== 1 || r.unknownModel !== false)) ||
+             Object.values(r.roles ?? {}).some(id => id !== flashId)))
+            throw Error('Invalid direct-only run ' + name + ' ' + round);
           const scenario = cases[name];
           if (r.correct && scenario.addTests) {
             const testsOriginal = scenario.expected.every((file) => Object.hasOwn(scenario.files, file));
@@ -189,7 +215,7 @@ export function report(batches: Batch[], retests: Batch[] = []) {
           if (ok !== r.correct) throw Error('Inconsistent outcome ' + name);
         }
     }
-    return { versions, model, started, repeats, cases: batch.cases };
+    return { versions, model, started, repeats, cases: batch.cases, directOnly: batch.directOnly };
   };
   const meta = batches.map((batch) => validate(batch, false));
   const followups = retests.map((batch) => ({

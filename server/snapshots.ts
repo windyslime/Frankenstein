@@ -157,6 +157,11 @@ export class Snapshots {
     return dir;
   }
 
+  preserves(dir:string,name:string) {
+    return safePath(this.base,name)&&safePath(dir,name)&&this.wasPresent(name)&&
+      equal(path.join(this.base,name),path.join(dir,name));
+  }
+
   changedPaths(dir: string, base = this.base) { return changes(base, dir); }
 
   archive(dir: string, previous:ArchivedFile[]=[]): ArchivedFile[] {

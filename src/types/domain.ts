@@ -274,6 +274,8 @@ export interface CompetitionMeasurement {
 }
 
 export interface Evidence extends Partial<EvidenceBinding> {
+  /** Comparison to a protected input. Never qualifies an edit or test. */
+  inputSnapshot?: true;
   /** Issued by the registered verifier and covered by the command evidence digest. */
   measurement?: CompetitionMeasurement;
   digest?: string;
@@ -299,6 +301,8 @@ export interface Evidence extends Partial<EvidenceBinding> {
   ok: boolean;
   screenshot?: string;
   reviewPreview?: true;
+  /** Intermediate frames from the same isolated input path, in capture order. */
+  moments?: { step: number; screenshot: string; reviewPreview?: true; image?: { width:number; height:number } }[];
   replay?: boolean;
   frameRatio?: number;
   historyOf?: { revision: string; candidate: string; failedCommands: string[] };
@@ -512,6 +516,9 @@ export interface LedgerEvent {
   estimatedInput?: number;
   estimatedOutput?: boolean;
   inputTokens?: number;
+  /** Provider-reported parts of inputTokens. Omitted when not reported. */
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
   outputTokens?: number;
   modelId?: string;
   runId?: string;

@@ -1,3 +1,4 @@
+import type { WorkspaceAction } from './workspaceAction';
 import { RunFailure } from './failures';
 import type { ChatMessage } from './adapters';
 import type { ToolDefinition } from './tools';
@@ -86,9 +87,15 @@ export function retrieve(index: Index, query: string, count = 20) {
 
 // Tokens are estimates until the provider reports usage. Never silently
 // discard mandatory text in order to fit the estimated context window.
+const asciiTokens = 0.35;
+
+// A UTF-8 scalar occupies at most four bytes and costs 1.5 tokens unless
+// ASCII. This is a coarse I/O preflight. Count numbered, redacted text too.
+export const referenceByteLimit = (tokens: number) => Math.ceil(tokens / asciiTokens);
+
 export function estimatedTokens(value: string) {
   let tokens = 0;
-  for (const ch of value) tokens += ch.codePointAt(0)! < 128 ? 0.35 : 1.5;
+  for (const ch of value) tokens += ch.codePointAt(0)! < 128 ? asciiTokens : 1.5;
   return Math.ceil(tokens);
 }
 
@@ -105,6 +112,14 @@ export function estimateRequest(messages: ChatMessage[], tools?: ToolDefinition[
 
 export function contextWindow(model: ModelConfig) {
   return modelContext(model);
+}
+
+/** A local edit needs all its sources at once. Allow for a response as
+ * large as the input plus the tool protocol, and some space to retry.
+ * This is a routing check only. It never lowers the provider output limit. */
+export function fitsLocalEdit(model:ModelConfig,request:string,inputs:{path:string;text:string}[],log='') {
+  const material=estimatedTokens(JSON.stringify([request,inputs.map(i=>[i.path,i.text]),log]));
+  return 2*material+4096<=contextWindow(model)*0.72;
 }
 
 export function fitContext(model: ModelConfig, required: string[], optional: { source: string; text: string }[]) {
@@ -145,7 +160,9 @@ export function projectPrompt(task: TaskRecord, role: AnatomicalSlotId, model: M
   // A scoped edit already has full target files. Building a global index would
   // also send unrelated project symbols with every small request.
   const solo = board.executionPath==='solo';
-  let index = solo ? {revision:board.workspaceRevision,files:[],limited:false} : journal.get<Index>(board.runId, 'index');
+  const access=journal.get<WorkspaceAction>(board.runId,'workspaceAction')?.access;
+  let index = solo||access==='none'||access==='named'
+    ? {revision:board.workspaceRevision,files:[],limited:false} : journal.get<Index>(board.runId, 'index');
   if (!index) {
     index = projectIndex(task, rules);
     journal.put(board.runId, 'index', index);
@@ -227,26 +244,147 @@ export function sliceToTokens(value: string, maxTokens: number): { text: string;
   return { text: value, truncated: false };
 }
 
+function commandProjection(log:string, maxTokens:number) {
+  if(estimatedTokens(log)<=maxTokens)return {text:log,truncated:false};
+  // The command, timing and exit code are structured fields. Retain the
+  // final diagnostic and test counts in the portion of text still available.
+  const reversed=Array.from(log).reverse().join('');
+  const suffix=sliceToTokens(reversed,maxTokens);
+  return {text:Array.from(suffix.text).reverse().join(''),truncated:true};
+}
+
+// For a dense screen, share the most common ordered set of field names.
+// Rows with optional fields or a different key order stay as full objects.
+// A table always stands on its own, including when a delta won't fit.
+function controlTable(controls: Record<string,unknown>[]) {
+  const counts = new Map<string,number>();
+  let shape = '', best = 0;
+  const shapes = controls.map(c => {
+    const key = JSON.stringify(Object.keys(c));
+    const count = (counts.get(key) ?? 0) + 1;
+    counts.set(key,count);
+    if (count > best) { shape = key; best = count; }
+    return key;
+  });
+  return {columns:JSON.parse(shape),rows:controls.map((c,i) => shapes[i]===shape ? Object.values(c) : c)};
+}
+
+// Keep the first complete screen in the same review packet. Only a
+// control that is identical at the same position can reference that screen.
+// Changed controls are full objects. Only exact text prefixes can share
+// a base. Traces, errors, omission counts and readings stay per observation.
+function reviewLogs(visible: Evidence[], capacity: number) {
+  const screens = new Map<string,{id:string;at:number;controls:string[];body?:string}>();
+  const references = new Map<number,number>();
+  const deferred = new Map<number,{at:number;log:string;size:number}[]>();
+  const standalone = visible.map(e=>e.log);
+  const rawSizes = visible.map(e=>estimatedTokens(e.log));
+  const sizes = [...rawSizes];
+  const logs = visible.map((e,i) => {
+    if (e.kind !== 'browser' || !e.entry || e.truncated || e.blocked || e.replay || !e.ok) return e.log;
+    try {
+      const data = JSON.parse(e.log);
+      const result = data?.evalResult;
+      if (data?.omittedControls !== 0 || !Array.isArray(result?.viewport) || result.viewport.length !== 2 ||
+        !result.viewport.every(Number.isSafeInteger) || !Array.isArray(result.controls) || !result.controls.length ||
+        !result.controls.every((c:{index:string},i:number) => c?.index === '@'+i) || JSON.stringify(data)!==e.log)
+        return e.log;
+      const controls = result.controls;
+      // Small screens are easier to read as objects. Only change the
+      // representation when it saves a substantial block of context.
+      if (rawSizes[i]>2048) {
+        result.controls=controlTable(controls);
+        const table=JSON.stringify(data);
+        const size=estimatedTokens(table);
+        if (rawSizes[i]-size>=2048) {
+          standalone[i]=table;
+          sizes[i]=rawSizes[i]=size;
+        }
+      }
+      const key = JSON.stringify([e.entry,e.candidateId,e.workspaceRevision,result.viewport]);
+      const base = screens.get(key);
+      if (!base) {
+        if (result.complete)
+          screens.set(key,{id:e.id,at:i,controls:controls.map((c:unknown)=>JSON.stringify(c)),
+            body: typeof result.body==='string' ? result.body : undefined});
+        return standalone[i];
+      }
+      const replaceAt = controls.flatMap((c:unknown,i:number) =>
+        base.controls[i]===JSON.stringify(c) ? [] : [[i,c]]);
+      result.controls={sameAs:base.id,count:controls.length,replaceAt};
+      const body=result.body;
+      if (typeof body==='string' && base.body?.startsWith(body) && !/[\uD800-\uDBFF]$/.test(body)) {
+        const prefix={prefixOf:base.id,characters:Array.from(body).length};
+        if (JSON.stringify(prefix).length<body.length)result.body=prefix;
+      }
+      const compact=JSON.stringify(data);
+      const size=estimatedTokens(compact);
+      if (size>=rawSizes[i])return standalone[i];
+      references.set(i,base.at);
+      sizes[i]=size;
+      return compact;
+    } catch {
+      return e.log;
+    }
+  });
+  // A full screen may fit only after repeated controls have been removed.
+  // Restoring an unusable delta can reduce the common allowance. Recheck
+  // the surviving references until both ends fit, in original citation order.
+  for (;;) {
+    let remaining = capacity;
+    let perItemTokens = 0;
+    for (const [i,size] of [...sizes].sort((a,b)=>a-b).entries()) {
+      perItemTokens = Math.max(80, Math.floor(remaining / (sizes.length - i)));
+      if (size > perItemTokens) break;
+      remaining -= size;
+    }
+    let restored = false;
+    for (const [i,anchor] of references) {
+      if (sizes[i]<=perItemTokens && sizes[anchor]<=perItemTokens)continue;
+      if (sizes[i]<perItemTokens) {
+        const group=deferred.get(anchor)??[];
+        group.push({at:i,log:logs[i],size:sizes[i]});
+        deferred.set(anchor,group);
+      }
+      logs[i]=standalone[i];
+      sizes[i]=rawSizes[i];
+      references.delete(i);
+      restored=true;
+    }
+    if (restored)continue;
+    // A large opening can still fit using only the shares of its own
+    // repeated observations. No other receipt loses a token in this pass.
+    const limits=sizes.map(()=>perItemTokens);
+    for (const [anchor,group] of deferred) {
+      const useful=group.filter(d=>d.size<perItemTokens);
+      const saved=useful.reduce((total,d)=>total+Math.min(rawSizes[d.at],perItemTokens)-d.size,0);
+      if (rawSizes[anchor]>perItemTokens+saved)continue;
+      limits[anchor]=rawSizes[anchor];
+      for (const d of useful)logs[d.at]=d.log;
+    }
+    return {logs,limits};
+  }
+}
+
+export const screenKey = 'screenshotNumber 为附件从 1 开始的序号，moments 为同次操作的中间截图和步骤序号。controls.rows 中数组按 columns 顺序对应字段，对象保留完整字段。controls.sameAs 指向同页同尺寸的控件列表，长度按 count，replaceAt 按从 0 开始的位置给出完整替换项。body.prefixOf 表示仅显示所引正文的前 characters 个 Unicode 码点。每份记录的操作、读数、省略量和错误独立核实。';
+
 // An allowlist projection, deliberately independent of the conversation stream.
-export function reviewProjection(evidence: Evidence[], criteria: AcceptanceCheck[], window: number) {
+export function reviewProjection(evidence: Evidence[], criteria: AcceptanceCheck[], window: number, images=false) {
   const visible = evidence.filter(e => e.kind !== 'history' &&
-    (e.kind !== 'workflow' || (criteria.some(c => c.requires === 'workflow' || c.checks?.some(k => k.kind === 'workflow')) && e.rule === 'noCommands')));
+    (e.kind !== 'workflow' || e.inputSnapshot || (criteria.some(c => c.requires === 'workflow' || c.checks?.some(k => k.kind === 'workflow')) && e.rule === 'noCommands')));
   // Short receipts release their unused shares to longer files. Compute a
   // common cutoff first, then project in the original citation order.
-  const sizes = visible.map(e => estimatedTokens(e.log)).sort((a,b) => a-b);
-  let remaining = Math.floor(window * 0.4);
-  let perItemTokens = 0;
-  for (const [i,size] of sizes.entries()) {
-    perItemTokens = Math.max(80, Math.floor(remaining / (sizes.length - i)));
-    if (size > perItemTokens) break;
-    remaining -= size;
-  }
-  const shown = visible.map(({ id, kind, label, ok, log, exitCode, truncated, validator, criterion, checkIds,
-    entry, operation, expectedExitCode, target, command, probe, observation, rule, blocked, frameRatio }) => {
-    const sliced = sliceToTokens(log, perItemTokens);
+  const {logs,limits} = reviewLogs(visible,Math.floor(window*0.4));
+  let frame=0;
+  const shown = visible.map(({ id, kind, label, ok, screenshot, moments, exitCode, truncated, validator, criterion, checkIds,
+    entry, operation, expectedExitCode, target, command, probe, observation, rule, blocked, frameRatio },i) => {
+    const log=logs[i];
+    const sliced = kind==='command'?commandProjection(log,limits[i]):sliceToTokens(log, limits[i]);
     return {
       id, kind, label, ok, exitCode, validator, criterion, checkIds, entry, operation, expectedExitCode,
       target, command, probe, observation, rule, blocked, frameRatio,
+      moments:images?moments?.map(({step,image})=>({step,image,screenshotNumber:++frame})):undefined,
+      screenshotNumber:images&&screenshot?++frame:undefined,
       log: sliced.text,
       truncated: truncated || sliced.truncated,
     };

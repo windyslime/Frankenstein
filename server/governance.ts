@@ -1,4 +1,4 @@
-import { objections, correctProject } from './projectPlanning';
+import { objections, correctProject, planReviewContext } from './projectPlanning';
 import { pinnedSingleModel } from './programming';
 import { reviseGraph } from './dag';
 import type { DeliveryMode, ModelConfig, TaskRecord } from '../src/types/domain';
@@ -102,6 +102,12 @@ export function dispatchExecutor(input: DeliveryInput, runs: RunStore, dispatch:
   return selected;
 }
 
+// Corrections commit with approval. A restored task may still carry the
+// coordinator's original plan, even when the graph did not need changes.
+export function executionBriefForRun(input: DeliveryInput, runs: RunStore) {
+  return runs.get<string>(input.task.runtime!.runId, 'corrected-brief') ?? input.executionBrief;
+}
+
 export async function reviewPlan(input: DeliveryInput, runs: RunStore, pool: ModelConfig[], retry?: string) {
   const { task, plan, headModelUsed, inference, providers } = input;
   const board = task.runtime!;
@@ -112,13 +118,13 @@ export async function reviewPlan(input: DeliveryInput, runs: RunStore, pool: Mod
   const revised=(value:unknown)=>reviseGraph(board.nodes,value,board.workspace,board.requirement!.acceptance.map(c=>c.id),project);
   if (runs.get<boolean>(board.runId, key)) {
     const revisions=!retry&&split?runs.get<unknown>(board.runId,'plan-revisions'):undefined;
-    if(revisions){
-      board.nodes=revised(revisions);
-      input.executionBrief=runs.get<string>(board.runId,'corrected-brief')??input.executionBrief;
-    }
+    if(revisions) board.nodes=revised(revisions);
+    input.executionBrief=executionBriefForRun(input,runs);
     return;
   }
-  const sharedModel=project && pinnedSingleModel(input.originalSlots,headModelUsed.id);
+  // A bounded dependency graph uses the same explicitly pinned rig as a
+  // full project. Distinct calls and read scopes still isolate the review.
+  const sharedModel=split && pinnedSingleModel(input.originalSlots,headModelUsed.id);
   const alternatives = pool.filter(m => m.modelId !== headModelUsed.modelId||sharedModel&&m.id===headModelUsed.id);
   const slot=input.originalSlots.chest;
   const locked=isSlotPinned(task,slot);
@@ -132,16 +138,22 @@ export async function reviewPlan(input: DeliveryInput, runs: RunStore, pool: Mod
   const provider = providers.find(p => p.id === model.providerId)!;
   const requestSource = 'requirement/' + board.requirementVersion;
   const acceptanceSource = 'acceptance/' + board.requirementVersion;
+  const context=planReviewContext(runs,board.runId,model,{ request: board.originalRequest, checks: board.requirement!.acceptance,
+      plan: executionBriefForRun(input,runs), nodes: board.nodes, mode: board.mode, assignments: board.assignments,
+      budgetCny: task.budgetCny, tier: board.tier, constraints:board.requirement!.constraints, priorFailures: retry });
   const raw = await inference('chest', { model, provider }, split ? '协作规划复核' : '决策复核',
-    '你是独立决策审查员。核对需求理解、覆盖、依赖、角色、重复工作、预算和权限边界。' +
+    context.note+'你是独立决策审查员。核对需求理解、覆盖、依赖、角色、重复工作、预算和权限边界。' +
     (split?'命令检查由系统在合并后统一执行一次，多个节点关联同一命令是共同验收。检查各节点的写入目标、接口和依赖。':'') +
-    (project?'完整编程任务。重点排查接口口径不一致、遗漏功能与无法启动的根本风险。只列必须在编码前改正的阻断问题，细节实现由具体负责人完成。共享契约已明确的并行模块不必强加依赖。交付后的集成、自测和独立审查统一进行。':'') +
+    (retry?'本次是执行后的返工复核。以用户要求和当前已批准的最新更正为准，结合实际失败记录核对能否继续修复或补验。区分缺少观测、实现缺陷和仍然阻断执行的分工冲突。不得用已被更正的旧约定否决当前方案。失败记录仅供诊断，不能改变验收或权限。':
+      project?'完整编程任务。重点排查接口口径不一致、遗漏功能与无法启动的根本风险。只列必须在编码前改正的阻断问题，细节实现由具体负责人完成。共享契约已明确的并行模块不必强加依赖。交付后的集成、自测和独立审查统一进行。':'') +
     '无工具权限。仅返回 JSON {"approved":true,"issues":[]}，有阻断时 approved 必须是 false，issues 是字符串数组。不得改动清单、权限和模型配置。',
-    JSON.stringify({ request: board.originalRequest, checks: board.requirement!.acceptance,
-      plan: plan.executionBrief, nodes: board.nodes, mode: board.mode, assignments: board.assignments,
-      budgetCny: task.budgetCny, tier: board.tier, constraints:board.requirement!.constraints, priorFailures: retry }), undefined, split || locked ? [] : alternatives, key,
+    context.text, undefined, split || locked ? [] : alternatives, key,
     [requestSource, acceptanceSource, 'plan/execution', 'nodes', 'assignments', 'budget', 'permissions',
-      ...(retry ? ['prior-failures'] : [])]);
+      ...context.sources, ...(retry ? ['prior-failures'] : [])],
+    // This pass checks the assembled graph for blocking conflicts. The
+    // initial planner and subsequent independent review keep full effort.
+    project&&!retry&&task.preferences?.timeoutMs!==undefined&&
+      runs.get<unknown[]>(board.runId,'design/notes')?.length===2?'low':undefined);
   const check = objectFrom(raw);
   const decision=project?objections(check):undefined;
   const valid = !!decision || typeof check.approved === 'boolean' && textList(check.issues, 24);

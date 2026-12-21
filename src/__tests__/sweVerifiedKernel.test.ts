@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 describe('SWE-bench Verified kernel upgrades', () => {
-  it('resolves .git/frankenstein-container.json from nested dirs and preserves head+tail tracebacks', () => {
+  it('resolves .git/frankenstein-container.json from nested dirs and keeps complete ordinary command results', () => {
     const repo = makeTempDir('frank-binding-');
     const nested = path.join(repo, 'pkg', 'sub', 'deep');
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
@@ -60,11 +60,24 @@ describe('SWE-bench Verified kernel upgrades', () => {
 
     const longLines = Array.from({ length: 200 }, (_, i) => `line-${i + 1}`);
     const formatted = formatCommandOutputLines(longLines.join('\n'), false);
-    expect(formatted.length).toBe(121);
-    expect(formatted[0]).toBe('line-1');
-    expect(formatted[34]).toBe('line-35');
-    expect(formatted[35]).toContain('省略中间 80 行');
-    expect(formatted[formatted.length - 1]).toBe('line-200');
+    expect(formatted).toEqual(longLines);
+  });
+
+  it('shows up to 2000 final command lines or 50 KiB, preserving UTF-8 and the end of long diagnostics',()=>{
+    const many=Array.from({length:2138},(_,i)=>'a'+i);
+    const output=formatCommandOutputLines(many.join('\n'),false);
+    expect(output.slice(-2000)).toEqual(many.slice(-2000));
+    expect(output).not.toContain('a137');
+    expect(output[0]).toContain('138');
+    const long='💻'.repeat(16517)+' failure reason';
+    const terminal=formatCommandOutputLines('noise\n'+long,false);
+    const last=terminal.at(-1)!;
+    expect(terminal).not.toContain('noise');
+    expect(last).not.toContain('�');
+    expect(last.endsWith(' failure reason')).toBe(true);
+    expect(Buffer.byteLength(last)).toBeLessThanOrEqual(51200);
+    expect(Buffer.byteLength(last)).toBeGreaterThan(51194);
+    expect(formatCommandOutputLines('',true).join('')).toContain('超时');
   });
 
   it('finds matches in deep paths (depth > 5) and large text files (> 256KB)', async () => {

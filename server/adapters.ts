@@ -59,9 +59,12 @@ export interface StreamCompletionOptions {
 }
 
 export interface StreamCompletionResult {
+  httpStatus?: number;
   deferred?: boolean;
   accessDenied?: boolean;
   invalidResponse?: boolean;
+  /** A closed, rejected advisory form. No raw arguments are retained. */
+  rejectedReportDigest?: string;
   failureCause?: import('../src/types/runtime').FailureCause;
   outcomeUnknown?: boolean;
   responseModels?: string[];
@@ -815,6 +818,12 @@ async function runLocalCliCompletion(
 // Transport status and structured provider fields are the only retry
 // signals. Messages are retained for diagnosis and never parsed as commands.
 export function providerIssue(status: number, body: string) {
+  // Payment was rejected before inference. This needs operator action even
+  // when the body is HTML or contains a conflicting compatibility hint.
+  if (status===402) return {
+    deferred:true, failureCause:'environment' as const, retryable:false, outcomeUnknown:false,
+    accessDenied:false, lowerTokens:false, withoutTools:false,
+  };
   let code:unknown, param:unknown, type:unknown;
   try {
     const value = JSON.parse(body);
@@ -971,7 +980,7 @@ export async function streamModelCompletion(
               usedRealApi:false, source:'local-engine', text:'', reasoning:'', toolCalls:[],
               tokens:0, latencyMs:Date.now() - started, error:`HTTP ${res.status}: ${body.slice(0,220)}`,
               accessDenied:issue.accessDenied, failureCause:issue.failureCause,
-              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred,
+              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred, httpStatus:res.status,
             },
           };
         }
@@ -1127,7 +1136,7 @@ export async function streamModelCompletion(
               usedRealApi:false, source:'local-engine', text:'', reasoning:'', toolCalls:[],
               tokens:0, latencyMs:Date.now() - started, error:`HTTP ${res.status}: ${body.slice(0,220)}`,
               accessDenied:issue.accessDenied, failureCause:issue.failureCause,
-              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred,
+              outcomeUnknown:issue.outcomeUnknown, retryable:issue.retryable, deferred:issue.deferred, httpStatus:res.status,
             },
           };
         }

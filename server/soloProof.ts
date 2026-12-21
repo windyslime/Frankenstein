@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import type { Evidence } from '../src/types/domain';
 import type { VerificationCheck } from '../src/types/verification';
 import type { ToolExecutionContext } from './tools';
+import { failedSuite, placeWitness, suiteReportedFailure } from './jointEdit';
 import { isolatedCheck } from './agentChecks';
 import { commandBlocker } from './failures';
-import { exampleFile, parseModuleCases, runModuleCases, type ModuleCase } from './moduleChecks';
-import { testPath } from './localInputs';
+import { exampleCommand, parseModuleCases, runModuleCases, validBaseline, type ExampleBaseline, type ModuleCase } from './moduleChecks';
+import { isGuide, quotedValues, testPath } from './localInputs';
+import type { WorkspaceAction } from './workspaceAction';
+import { fieldDocument } from './jsonField';
 import { atPointer } from './probes';
 import { safePath, type Snapshots } from './snapshots';
 
@@ -16,7 +18,8 @@ type Result = Omit<Evidence, 'id'>;
 type Data = Extract<VerificationCheck, { kind: 'assertion' }>['probe'] & { kind: 'data' };
 export type SoloGuard =
   | { kind: 'test-run'; command: string }
-  | { kind: 'examples'; command: string; cases: ModuleCase[] }
+  | { kind: 'examples'; command: string; cases: ModuleCase[]; derived?:boolean; created?:string; baseline?:ExampleBaseline }
+  | { kind: 'joint'; sources: string[]; command: string; created?:string[] }
   | { kind: 'tests'; source: string; test?: string; command: string; existing: boolean }
   | { kind: 'fields'; probe: Data }
   | { kind: 'literal'; file: string; before: string; after: string };
@@ -41,24 +44,55 @@ export function substituteOnce(text: string, before: string, after: string) {
   return text.slice(0, at) + after + text.slice(at + before.length);
 }
 
-// Rebuild exclusively from the frozen checks, including on recovery.
-export function soloGuard(checks: VerificationCheck[], request: string, examples?: unknown): SoloGuard {
+// Both operands must appear as entire quoted passages in the original
+// request. Recheck even on resume. A quoted substring is not sufficient.
+export function boundSubstitution(request:string,choice?:WorkspaceAction) {
+  if(!choice?.substitution||choice.targets.length!==1||choice.action!=='edit')return;
+  const file=choice.targets[0];
+  if(!isGuide(file)||/(?:^|\/)(?:CLAUDE|GEMINI)\.md$/i.test(file)||!request.includes(choice.evidence))return;
+  const {before,after}=choice.substitution;
+  if(!before.trim()||!after.trim()||before===after)return;
+  const quoted=quotedValues(request,file);
+  if(quoted.length!==2||!quoted.includes(before)||!quoted.includes(after))return;
+  return {kind:'literal' as const,file,before,after};
+}
+
+// Rebuild from the frozen checks and request, including on recovery.
+export function soloGuard(checks: VerificationCheck[], request: string, examples?: unknown,choice?:WorkspaceAction,derived=false,baseline?:ExampleBaseline): SoloGuard {
   const source = checks.find((k) => k.kind === 'diff' && !testPath.test(k.target));
-  const literal = literalChange(request);
+  const literal = boundSubstitution(request,choice)??literalChange(request);
   if (literal && source?.kind === 'diff' && source.target === literal.file) return literal;
   const test = checks.find((k) => k.kind === 'diff' && testPath.test(k.target));
   const command = checks.find((k) => k.kind === 'command');
   const data = checks.find((k) => k.kind === 'assertion');
   if (data?.kind === 'assertion' && data.probe.kind === 'data') return { kind: 'fields', probe: data.probe };
   if (source?.kind !== 'diff' || !command) throw new Error('单 Agent 缺少可验证的目标');
+  const sources = checks.flatMap(c=>c.kind==='diff'&&!testPath.test(c.target)?[c.target]:[]);
+  if(sources.length>1){
+    const fresh=checks.flatMap(c=>c.kind==='diff'&&c.operation==='create'?[c.target]:[]);
+    const existing=sources.filter(f=>!fresh.includes(f));
+    if(fresh.length&&(!existing.length||sources.length>8||choice?.action!=='project'||choice.access!=='project'||
+      choice.creates?.length!==fresh.length||!fresh.every(f=>choice.creates!.includes(f))||
+      choice.targets.length!==existing.length||!existing.every(f=>choice.targets.includes(f))||
+      choice.verify!=='command_literal'))
+      throw new Error('联合交付路径不一致');
+    if(test || examples !== undefined || checks.length!==sources.length+1 ||
+      new Set(sources).size!==sources.length ||
+      checks.some(c=>c.kind==='diff'&&c.operation!==(fresh.includes(c.target)?'create':'modify')) ||
+      !['node --test','python3 -m unittest'].includes(command.command)) throw new Error('联合验证范围不一致');
+    return {kind:'joint',sources,command:command.command,...(fresh.length?{created:fresh}:{})};
+  }
   if (
     examples !== undefined ||
+    /^python3 -m unittest test_frank_examples_[a-f0-9]{24}\.py$/.test(command.command)||
     /^node --test frank-examples-[a-f0-9]{24}\.test\.cjs$/.test(command.command)
   ) {
     const cases = parseModuleCases(examples, [source.target]);
-    if (!cases || cases.length < 2 || command.command !== 'node --test ' + exampleFile(cases))
+    if (!cases || cases.length < 2 || command.command !== exampleCommand(cases))
       throw new Error('文档示例与验收命令不一致');
-    return { kind: 'examples', cases, command: command.command };
+    if(baseline&&(!derived||source.operation==='create'||baseline.command!==command.command))throw new Error('原始接口记录与临时检查不一致');
+    return { kind: 'examples', cases, command: command.command,...(derived?{derived}:{} ),...(baseline&&{baseline}),
+      ...(source.operation==='create'?{created:source.target}:{}) };
   }
   return {
     kind: 'tests',
@@ -88,7 +122,7 @@ function ranTests(log: string): boolean | undefined {
 }
 
 export function updatedJson(text: string, probe: Data) {
-  const original = JSON.parse(text);
+  const { value: original } = fieldDocument(text);
   const at = probe.pointer.lastIndexOf('/');
   const key = probe.pointer.slice(at + 1);
   const container = atPointer(original, probe.pointer.slice(0, at));
@@ -114,7 +148,7 @@ export async function checkSoloGuard(
   evidence: Evidence[],
 ): Promise<Result> {
   const label =
-    guard.kind === 'literal'
+    guard.kind === 'joint' ? '联合测试覆盖' : guard.kind === 'literal'
       ? '逐字核对替换结果'
       : guard.kind === 'fields'
         ? '其他 JSON 字段保持不变'
@@ -146,7 +180,7 @@ export async function checkSoloGuard(
       if (!safePath(base, probe.file) || !safePath(dir, probe.file))
         return finish(false, '文件路径不符合要求');
       const expected = updatedJson(fs.readFileSync(path.join(base, probe.file), 'utf8'), probe);
-      const actual = JSON.parse(fs.readFileSync(path.join(dir, probe.file), 'utf8'));
+      const { value: actual } = fieldDocument(fs.readFileSync(path.join(dir, probe.file), 'utf8'));
       const ok = isDeepStrictEqual(actual, expected);
       return finish(ok, ok ? '已逐项核对其他字段。' : '仅可修改指定字段，必须保留原有其他字段和值。');
     } catch {
@@ -161,45 +195,23 @@ export async function checkSoloGuard(
     return finish(true, passed ? '已执行并通过测试。' : '命令成功退出，未识别到用例统计。');
   }
   if (!green?.ok) return finish(false, '候选测试未通过，请按命令日志修复。', green?.blockedBy);
-  if (guard.kind === 'examples') {
-    const previous = await runModuleCases(guard.cases, pool, undefined, ctx, true);
-    if (previous.blocked) return finish(false, '无法在旧实现上核对文档示例。', previous.blockedBy);
-    const red =
-      previous.exitCode === 1 &&
-      !!previous.target &&
-      /AssertionError|ERR_ASSERTION/.test(previous.log) &&
-      !previous.log.includes('missing export');
-    return finish(
-      red,
-      red
-        ? '文档示例在旧实现触发断言，当前候选全部通过。'
-        : '文档示例未在旧实现触发有效的断言失败，无法据此证明修复。',
-    );
-  }
-  if (!ranTests(green.log)) return finish(false, '未检测到实际通过的测试，请确认测试发现和断言。');
-  if (!guard.test) return finish(true, '原有测试已执行并通过。');
-  const testFile = path.join(dir, guard.test);
-  if (!safePath(dir, guard.test) || !fs.statSync(testFile, { throwIfNoEntry: false })?.isFile())
-    return finish(false, '未提交要求的测试文件。');
-  const text = fs.readFileSync(testFile, 'utf8');
-  if (!/(?:\bassert\w*\b|\bexpect\s*\(|\b(?:fail|throws|deepStrictEqual|strictEqual|equal)\s*\()/.test(text))
-    return finish(false, '请为边界情况添加实际测试断言。');
-  if (!guard.existing) {
+  const loadsModule=async (source:string,examples?:ModuleCase[]):Promise<Result>=> {
+    if(guard.kind!=='joint' && pool.wasPresent(source))return finish(false,'新模块与原文件冲突。');
     // A passing assertion can be completely unrelated to the new module.
     // Mutate a separate copy and prove the suite loads the requested source.
     const mutant = pool.fork(dir);
     if (
-      !safePath(mutant, guard.source) ||
-      !fs.statSync(path.join(mutant, guard.source), { throwIfNoEntry: false })?.isFile()
+      !safePath(mutant, source) ||
+      !fs.statSync(path.join(mutant, source), { throwIfNoEntry: false })?.isFile()
     )
       return finish(false, '未找到新模块。');
-    const marker = 'mutation-' + randomUUID();
-    fs.writeFileSync(
-      path.join(mutant, guard.source),
-      guard.source.endsWith('.py')
-        ? 'raise RuntimeError("' + marker + '")\n'
-        : 'throw new Error("' + marker + '");\n',
-    );
+    const marker = placeWitness(mutant,source);
+    if(examples){
+      const probe=await runModuleCases(examples,pool,mutant,ctx,'derived');
+      if(probe.blocked)return finish(false,'无法核对新模块。',probe.blockedBy);
+      const linked=probe.exitCode===1&&probe.log.includes(marker);
+      return finish(linked,linked?'临时用例加载了新模块，候选通过且替换模块后试验失败。':'未验证临时用例加载了新模块。');
+    }
     const out = await isolatedCheck(guard.command, mutant, { ...ctx, onCommandResult: undefined });
     const code = out.commandResult?.exitCode;
     const blocker = commandBlocker(code, out.status === 'blocked');
@@ -209,7 +221,70 @@ export async function checkSoloGuard(
       linked,
       linked ? '测试包含断言并加载了新模块。' : '测试没有验证新模块，请直接导入目标文件并断言其行为。',
     );
+  };
+  if (guard.kind === 'examples') {
+    if(guard.created)return loadsModule(guard.created,guard.cases);
+    if(guard.baseline) {
+      if(!guard.derived||!validBaseline(guard.baseline,guard.cases,pool.revision))
+        return finish(false,'原始接口与验证版本不一致。');
+      return finish(guard.baseline.differs,guard.baseline.differs
+        ? '临时示例在旧实现触发断言，当前候选全部通过。'
+        : '全部示例在原有版本也通过，无法据此证明修复。');
+    }
+    const previous = await runModuleCases(guard.cases, pool, undefined, ctx, guard.derived?'derived':true);
+    if (previous.blocked) return finish(false, '无法在旧实现上核对临时示例。', previous.blockedBy);
+    const red =
+      previous.exitCode === 1 &&
+      !!previous.target &&
+      /AssertionError|ERR_ASSERTION/.test(previous.log) &&
+      !previous.log.includes('missing export');
+    return finish(
+      red,
+      red
+        ? '临时示例在旧实现触发断言，当前候选全部通过。'
+        : '临时示例未在旧实现触发有效的断言失败，无法据此证明修复。',
+    );
   }
+  if (!ranTests(green.log)) return finish(false, '未检测到实际通过的测试，请确认测试发现和断言。');
+  if (guard.kind === 'joint') {
+    // Restore one original file at a time. The unmodified user suite must
+    // distinguish the candidate from every partial combination we restore.
+    const original = pool.fork();
+    for (const source of guard.sources) {
+      ctx.signal.throwIfAborted();
+      if(guard.created?.includes(source)){
+        if(pool.wasPresent(source))return finish(false,'新模块与原文件冲突。');
+        const witness=await loadsModule(source);
+        if(!witness.ok)return finish(false,'未确认测试实际加载 '+source+'。',witness.blockedBy);
+        continue;
+      }
+      const copy = pool.fork(dir);
+      if (!pool.wasPresent(source) || !safePath(original,source) || !safePath(copy,source)) return finish(false,'联合验证路径异常');
+      fs.copyFileSync(path.join(original,source),path.join(copy,source));
+      const result=await isolatedCheck(guard.command,copy,{...ctx,onCommandResult:undefined});
+      const out=result.commandResult;
+      const blocker=commandBlocker(out?.exitCode,result.status==='blocked');
+      if(blocker)return finish(false,'无法核对各模块的实际作用。',blocker);
+      if(out?.exitCode!==1 || out.truncated || !suiteReportedFailure(guard.command,out.lines))
+        return finish(false,'还原 '+source+' 后未复现测试失败，现有测试不足以验证该处改动。');
+      if (!failedSuite(guard.command,out.lines)) {
+        // Old implementations may raise before an assertion. Require a
+        // separate import witness to distinguish this from runner failure.
+        const witness=await loadsModule(source);
+        if (!witness.ok) return finish(false,'未确认测试实际加载 '+source+'。',witness.blockedBy);
+      }
+    }
+    return finish(true,guard.created?'还原旧模块和替换新模块均使原测试失败，完整候选通过。':
+      '已分别还原 '+guard.sources.length+' 个模块，原有测试逐项复现失败，完整候选通过。');
+  }
+  if (!guard.test) return finish(true, '原有测试已执行并通过。');
+  const testFile = path.join(dir, guard.test);
+  if (!safePath(dir, guard.test) || !fs.statSync(testFile, { throwIfNoEntry: false })?.isFile())
+    return finish(false, '未提交要求的测试文件。');
+  const text = fs.readFileSync(testFile, 'utf8');
+  if (!/(?:\bassert\w*\b|\bexpect\s*\(|\b(?:fail|throws|deepStrictEqual|strictEqual|equal)\s*\()/.test(text))
+    return finish(false, '请为边界情况添加实际测试断言。');
+  if (!guard.existing) return loadsModule(guard.source);
   const base = pool.fork();
   if (!safePath(base, guard.test)) return finish(false, '回归测试路径异常。');
   const target = path.join(base, guard.test);

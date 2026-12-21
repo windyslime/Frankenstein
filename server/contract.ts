@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AcceptanceCheck } from '../src/types/domain';
 import type { CheckSpec, Constraint, DecisionContract, ExecutionConstraints, RoutingChoices } from '../src/types/verification';
 import {
+  validPlaybackRate, VIEWPORT_LIMITS,
   CHECK_FIELDS, CHECK_KINDS, CONSTRAINT_LABELS, CONSTRAINT_NAMES, CONSTRAINT_VALUES,
   DIFF_OPERATIONS, PROBE_KINDS, ROUTING_MODES, ROUTING_SCOPES, READING_FIELDS, ROUTING_FIELDS,
 } from '../src/types/verification';
@@ -117,10 +118,13 @@ function parseCheck(raw: unknown, root: string, ids: Set<string>, at: string): D
         if (!string(v.entry, 2048)) bad(at + '.entry', '页面入口为空');
         try { pageFile(root, v.entry as string); } catch (error) { bad(at + '.entry', (error as Error).message); }
       }
+      if (k === 'replay' && v.fps !== undefined && !validPlaybackRate(v.fps))
+        bad(at + '.fps', '回放 fps 必须是正的有限数值');
       if (v.width !== undefined || v.height !== undefined) {
+        const {minWidth,maxWidth,minHeight,maxHeight} = VIEWPORT_LIMITS;
         if (!Number.isSafeInteger(v.width) || !Number.isSafeInteger(v.height) ||
-            Number(v.width) < 320 || Number(v.width) > 3000 || Number(v.height) < 300 || Number(v.height) > 2160)
-          bad(at + '.width', '页面视口需同时提供 320-3000 的 width 与 300-2160 的 height');
+            Number(v.width) < minWidth || Number(v.width) > maxWidth || Number(v.height) < minHeight || Number(v.height) > maxHeight)
+          bad(at + '.width', `页面视口需同时提供 ${minWidth}-${maxWidth} 的 width 与 ${minHeight}-${maxHeight} 的 height`);
       }
       if (v.selector !== undefined || v.assert !== undefined) {
         if (k === 'replay' || !string(v.selector, 120) || v.assert !== 'visible')

@@ -148,3 +148,32 @@ it('rejects a successful fixture that lacks the regression control measurement',
   delete sample.results[0].catchesOriginal;
   expect(() => report([sample])).toThrow(/control/);
 });
+
+it('distinguishes simultaneous fastest from overall speed and keeps ties explicit', () => {
+  const sample=batch();
+  const first=report([sample]).suites.simple;
+  expect(first.paired).toMatchObject({n:1,fastest:{frank:1,open:0,pi:0},ties:0,medianMs:{frank:100,open:200,pi:300}});
+  sample.results[2].ms=100;
+  expect(report([sample]).suites.simple.paired).toMatchObject({n:1,fastest:{frank:0,open:0,pi:0},ties:1});
+  Object.assign(sample.results[2],{code:1,correct:false});
+  expect(report([sample]).suites.simple.paired).toEqual({n:0,fastest:{frank:0,open:0,pi:0},ties:0,medianMs:null});
+});
+
+it('validates direct-only trials including failed attempts and separate role assignments',()=>{
+  const b=batch();
+  const direct={...b,directOnly:true,results:b.results.map(row=>({...row,userMessages:1,roles:{head:'deepseek:deepseek-flash'}}))};
+  expect(report([direct]).batches[0]).toMatchObject({directOnly:true});
+  for(const patch of [{userMessages:2},{roles:{head:'workbuddy-gateway:glm-5.4'}},{models:['deepseek:deepseek-flash','workbuddy-gateway:minimax-m4']}]){
+    const changed=structuredClone(direct);
+    Object.assign(changed.results[3],patch);
+    expect(()=>report([changed])).toThrow(/direct/i);
+  }
+});
+
+it('rejects impossible hidden-test counts even for an otherwise failed submission',()=>{
+  for(const n of [-1,1.5,NaN,Number.MAX_SAFE_INTEGER]){
+    const sample=batch();
+    sample.results[3].passed=n;
+    expect(()=>report([sample])).toThrow(/invalid/i);
+  }
+});

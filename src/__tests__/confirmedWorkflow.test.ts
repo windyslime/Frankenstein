@@ -1943,12 +1943,13 @@ it.each([
   ['修复金额计算的小数误差', 'auto', true],
   ['按本地文档解释怎么改，别动代码', 'turbo', false],
   ['按本地文档修改计算', 'review', false],
-  ['按长文档修改计算', 'auto', false],
+  ['按长文档修改计算', 'auto', true],
+  ['按超长文档修改计算', 'auto', false],
   ['按本地文档修改计算和其他模块', 'auto', false],
 ] as const)('explores local instructions before both readings: %s / %s', async (prompt, policy, proceed) => {
   const docs = prompt.includes('文档');
   if (docs) fs.writeFileSync(path.join(workspace, 'rules.md'),
-    'use integer units' + (prompt.includes('长文档') ? '\nline'.repeat(401) : ''));
+    'use integer units' + (prompt.includes('长文档') ? '\nline'.repeat(prompt.includes('超长')?2000:401)+'\nfinal_rule' : ''));
   fs.writeFileSync(path.join(workspace, 'app.js'), 'const n = 0');
   const observation = docs ? 'use integer units' : 'const n = 0';
   const extra = prompt.includes('其他模块');
@@ -1968,6 +1969,10 @@ it.each([
     })) };
   };
   const t = await server.orchestrator.runTaskTurn('task', prompt, { policy });
+  if (prompt.includes('长文档')) {
+    const fullReads = requests.filter(r => r.sys.includes('需求助手') && r.prompt.includes('final_rule'));
+    expect(fullReads).toHaveLength(proceed ? 2 : 0);
+  }
   expect(requests.filter(r => r.sys.includes('需求助手') && r.prompt.includes(observation))).toHaveLength(2);
   expect(t?.alignment?.confirmed).toBe(proceed);
   if (proceed) {

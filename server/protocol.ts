@@ -1,9 +1,18 @@
+import { textEdits } from './textEdits';
 import type { AnatomicalSlotId, TaskRecord } from '../src/types/domain';
 import type { ModelToolCall, ToolDefinition } from './tools';
 import type { ChatMessage, StreamCompletionResult } from './adapters';
 import { safePath } from './snapshots';
 import { digest } from './runStore';
 import path from 'node:path';
+
+/** A response-only form carries data and grants no execution capability. */
+export interface ResponseForm {
+  tool: ToolDefinition;
+  /** Only advisory reports can be missing. A missing report is never an approval. */
+  advisory?: true;
+  read: (calls: ModelToolCall[], text: string, root: string) => string;
+}
 
 type Status = 'requested' | 'returned' | 'rejected';
 export interface AgentEnvelope {
@@ -94,8 +103,27 @@ export function confidenceOf(text: string) {
   return null;
 }
 
+// Explicit opt-in for non-executable JSON data. Never treat a schema
+// without a type, or a generic object, as unconstrained tool arguments.
+export const exampleValueSchema = Object.freeze({
+  anyOf: ['string', 'boolean', 'number', 'array', 'object', 'null'].map(type => ({ type })),
+});
+
+export function exampleValue(value: unknown): boolean {
+  const visit = (v: unknown, depth: number): boolean => {
+    if (depth > 16) return false;
+    if (v === null || typeof v === 'boolean') return true;
+    if (typeof v === 'string') return v.length <= 4000;
+    if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER;
+    if (Array.isArray(v)) return v.length <= 4000 && v.every(x => visit(x,depth+1));
+    return plain(v) && Object.values(v).every(x => visit(x,depth+1));
+  };
+  return visit(value,0) && JSON.stringify(value).length <= 4000;
+}
+
 function conforms(value: unknown, schema: unknown, depth = 0): boolean {
   if (!plain(schema) || depth > 6) return false;
+  if (schema === exampleValueSchema) return exampleValue(value);
   if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false;
   if (schema.type === 'string') return typeof value === 'string' && value.length <= 2_000_000 && !value.includes('\0');
   if (schema.type === 'number') return typeof value === 'number' && Number.isFinite(value);
@@ -158,7 +186,7 @@ export function allowedCall(
     if (writing && allowedFiles && !allowedFiles.includes(value.trim())) return false;
   }
   if (normalized.name === 'search_files' && (typeof args.pattern !== 'string' || args.pattern.length > 300)) return false;
-  if (normalized.name === 'edit_file' && !args.target) return false;
+  if (normalized.name === 'edit_file' && !textEdits(args)) return false;
   return true;
 }
 

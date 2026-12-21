@@ -111,7 +111,7 @@ export async function tryCheck(command: string, ctx: ToolExecutionContext): Prom
       durationMs: result.durationMs,
       status: result.status,
       detail: ctx.vault.redact(result.detail),
-      outputForModel: ctx.vault.redact(result.outputForModel).slice(0, 8000),
+      outputForModel: ctx.vault.redact(result.outputForModel),
     };
   } finally {
     pool.close();
@@ -166,7 +166,7 @@ export async function tryPage(
       durationMs: Math.round(performance.now() - start),
       status: measurement.ok ? 'done' : measurement.blockedBy === 'permission' ? 'blocked' : 'error',
       detail: measurement.ok ? '页面检查通过' : measurement.blocked ? '页面检查不可用' : '页面检查未通过',
-      outputForModel: ctx.vault.redact(measurement.log).slice(0, 8000),
+      outputForModel: ctx.vault.redact(measurement.log),
       screenshotAbsPath: measurement.screenshot,
     };
   } finally {

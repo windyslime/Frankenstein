@@ -1,6 +1,8 @@
+import { designInputs } from './projectDesign';
 import path from 'node:path';
 import {
   projectRules,
+  requiresReadChoice,
   isProjectRule,
   forbidsEdits,
   onlyTestPaths,
@@ -19,6 +21,7 @@ import {
   requestsGuideModules,
   guideModules,
 } from './localInputs';
+import type { WorkspaceAction } from './workspaceAction';
 import type { WorkspaceInventory } from './workspace';
 import { randomUUID } from 'node:crypto';
 import type { TaskRecord, AgentToolCallItem } from '../src/types/domain';
@@ -27,7 +30,8 @@ import { assistantTurn } from './modelLimits';
 import type { AgentRuntime } from './agentRuntime';
 import type { ModelPair } from './deliveryEngine';
 import type { TaskRun } from './taskRun';
-import { assertProjectRevision } from './context';
+import { assertProjectRevision, contextWindow, estimatedTokens } from './context';
+import { textPageBytes } from './textWindow';
 import { modelFailure } from './failures';
 import { allowedCall } from './protocol';
 import { nowTimeStr } from './routing';
@@ -37,8 +41,7 @@ const edit =
   /修改|改一下|改成|改下|改为|修复|修好|修一下|实现|补齐|更新|优化|调整|重构|完善|\b(edit|fix|update|implement|refactor|change)\b/i;
 
 export function needsExploration(prompt: string) {
-  if (/(不要|禁止|无需|别|不许).{0,8}(读|查看|访问|搜索|扫描)|do not read|don't read/i.test(prompt))
-    return false;
+  if(requiresReadChoice(prompt))return false;
   return (
     reference.test(prompt) ||
     edit.test(prompt) ||
@@ -59,7 +62,7 @@ export function codeReading(request: string, files: string[], modules?: string[]
     )
   )
     return;
-  const named = mentionedPaths(request);
+  const named = mentionedPaths(request,files);
   if (!named.every((f) => files.includes(f))) return;
   const targets = modules ?? named.filter((f) => !testPath.test(f) && /\.(?:[cm]?js|ts|py)$/i.test(f));
   if (
@@ -125,7 +128,7 @@ export function canContinue(
     projectRulePaths.some((rule) => !files.includes(rule))
   )
     return false;
-  const mentioned = mentionedPaths(draft?.request ?? '');
+  const mentioned = mentionedPaths(draft?.request ?? '',files);
   const matches = (target: string) =>
     mentioned.some((file) => file === target || file === path.posix.basename(target));
   if (onlyTestPaths(mentioned)) return false;
@@ -203,6 +206,8 @@ export function canContinue(
 }
 
 // Only pass actual tool observations to the two independent readers.
+const referenceTokens = (head: ModelPair) => Math.floor(contextWindow(head.model) * 0.4);
+
 export async function explore(
   runtime: AgentRuntime,
   task: TaskRecord,
@@ -211,7 +216,13 @@ export async function explore(
   prompt: string,
   index: WorkspaceInventory,
 ) {
-  const local = await locate(runtime, task, head, run, prompt, index);
+  const choice=runtime.db.runs.get<WorkspaceAction>(task.runtime!.runId,'workspaceAction');
+  if(choice?.access==='none')return {files:[],observations:[],modules:undefined,complete:false};
+  const local = await locate(runtime, task, head, run, prompt, index,choice);
+  if(choice?.access==='named'){
+    if(index.rules.length)local.complete=false;
+    return local;
+  }
   const scope = /\b(?:node --test|python3 -m unittest)(?:[。.！!，,]|$)/.test(prompt)
     ? [...local.files, ...index.rules]
     : local.files;
@@ -233,7 +244,7 @@ export async function explore(
       local.files.push(input.path);
       local.observations.push(input.text);
     }
-    if (local.observations.reduce((n, text) => n + text.length, 0) > 48000) local.complete = false;
+    if (local.observations.reduce((n, text) => n + estimatedTokens(text), 0) > referenceTokens(head)) local.complete = false;
   }
   return local;
 }
@@ -254,6 +265,7 @@ async function locate(
   run: TaskRun,
   prompt: string,
   index: WorkspaceInventory,
+  choice?:WorkspaceAction,
 ) {
   const cwd = task.workspacePath!;
   const signal = run.controller.signal;
@@ -263,8 +275,30 @@ async function locate(
   // Explicit local paths can be resolved exactly before either independent
   // reading. A model ending exploration early must not drop a named target.
   const inventory = index.files;
-  const names = mentionedPaths(prompt);
+  // Tool results already carry a bounded window and continuation position.
+  // Budget the aggregate for the model instead of slicing each result again.
+  const referenceBudget = referenceTokens(head);
+  const names = mentionedPaths(prompt, inventory);
   const named = !index.truncated && names.length <= 8 ? names.map(name => readPath(name, inventory)) : names;
+  if(choice&&(choice.access==='named'||choice.inputs.length||choice.targets.length)){
+    const paths=[...choice.inputs,...choice.targets];
+    const inputs=[];
+    let remaining=referenceBudget;
+    for(const file of paths){
+      if(remaining<=0)break;
+      const item = await readLocalInput(runtime, run, file, cwd, signal, { referenceTokens: remaining });
+      if (!item) continue;
+      inputs.push(item);
+      remaining -= estimatedTokens(item.text);
+    }
+    assertProjectRevision(task);
+    if(inputs.length)task.stream.push({id:randomUUID(),seq:task.stream.length+1,kind:'agent',
+      roleTitle:'本地定位',executionSource:'local-engine',timestamp:nowTimeStr(),
+      content:'已读取指定的本地资料',toolCalls:inputs.map(i=>i.tool)});
+    const files=inputs.map(i=>i.path);
+    return {files,observations:inputs.map(i=>i.text),modules:undefined,
+      complete:!index.truncated&&files.length>0&&paths.every(f=>files.includes(f))};
+  }
   const docs = inventory.filter(isGuide);
   const all = requestsGuideModules(prompt);
   const guide =
@@ -281,7 +315,12 @@ async function locate(
         newFiles.add(match[1]);
     }
   }
-  const mentioned = all ? targets : named.filter(name => !newFiles.has(name));
+  const project=runtime.db.runs.get(task.runtime!.runId,'projectProtocol')===1;
+  // A new entry may be missing by design. When every visible input is
+  // explicitly referenced, the directory contains nothing else to discover.
+  const inputs=project&&!all&&!index.truncated?designInputs(prompt,inventory):[];
+  const supplied=inputs.length>0&&inventory.every(file=>inputs.includes(file)||isProjectRule(file));
+  const mentioned = all ? targets : supplied ? inputs : named.filter(name => !newFiles.has(name));
   if (
     mentioned.length &&
     mentioned.length <= 8 &&
@@ -307,12 +346,15 @@ async function locate(
       files.every((file) => !file.startsWith('.') && !file.includes('/.'))
     ) {
       const inputs = [];
+      let remaining = referenceBudget;
       for (const file of files) {
-        const input = file === guide?.path ? guide : await readLocalInput(runtime, run, file, cwd, signal, 32_000);
+        const limit = supplied ? { referenceTokens: remaining } : textPageBytes;
+        const input = file === guide?.path ? guide : await readLocalInput(runtime, run, file, cwd, signal, limit);
         if (!input) break;
         inputs.push(input);
+        remaining -= estimatedTokens(input.text);
       }
-      if (inputs.length === files.length && inputs.reduce((n, i) => n + i.text.length, 0) <= 48000) {
+      if (inputs.length === files.length && remaining >= 0) {
         assertProjectRevision(task);
         task.stream.push({
           id: randomUUID(),
@@ -327,7 +369,9 @@ async function locate(
         return {
           files,
           observations: inputs.map((i) => i.text),
-          complete: !newFiles.size && named.every((name,i) => name === names[i]),
+          complete: !newFiles.size && (supplied
+            ? named.length>0 && named.every(name=>files.includes(name))
+            : named.every((name,i) => name === names[i])),
           modules: guide ? targets : undefined,
         };
       }
@@ -355,7 +399,7 @@ async function locate(
   const observations: string[] = [];
   const files: string[] = [];
   let complete = true;
-  let remaining = 48000;
+  let remaining = referenceBudget;
   for (let i = 0; i < 6 && remaining > 0; i++) {
     await run.checkpoint();
     assertProjectRevision(task);
@@ -394,7 +438,7 @@ async function locate(
       await run.checkpoint();
       assertProjectRevision(task);
       let content = '只允许读取工作区内非敏感文件';
-      if (!remaining || toolCalls.length >= 20 || !allowedCall(tc, tools, cwd)) complete = false;
+      if (remaining <= 0 || toolCalls.length >= 20 || !allowedCall(tc, tools, cwd)) complete = false;
       else {
         const out = await executeAgentTool(tc, {
           workspacePath: cwd,
@@ -417,10 +461,13 @@ async function locate(
           status: out.status,
           durationMs: out.durationMs,
         });
-        content = runtime.vault
-          .redact(out.outputForModel)
-          .slice(0, Math.min(remaining, tc.name === 'read_file' ? 32000 : 6000));
-        remaining -= content.length;
+        content = runtime.vault.redact(out.outputForModel);
+        remaining -= estimatedTokens(content);
+        if(remaining < 0){
+          complete=false;
+          messages.push({role:'tool',toolCallId:tc.id,name:tc.name,content:'当前上下文余量不足以保留完整结果，该资料未作已读处理。'});
+          continue;
+        }
         if (tc.name === 'read_file') {
           if (!out.textRead?.complete || content.length < out.outputForModel.length) complete = false;
           if (!out.textRead) {
@@ -434,6 +481,8 @@ async function locate(
       messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content });
     }
     runtime.persistAndPushTask(task);
+    // No consumer reads a prose summary from the explorer.
+    if(project&&complete&&!index.truncated&&inventory.every(file=>files.includes(file)))break;
   }
   return { files, observations, complete, modules: undefined };
 }

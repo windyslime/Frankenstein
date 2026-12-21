@@ -1,3 +1,15 @@
+import { reserveCodingCases } from './reserveCodingCases';
+import { mixedModuleCases } from './mixedModuleCases';
+import { linkedModuleCases } from './linkedModuleCases';
+import { transferCodingCases } from './transferCodingCases';
+import { workflowCases } from './workflowCases';
+import { collaborationCases } from './collaborationCases';
+import { behaviorCases } from './behaviorCases';
+import { variedCases } from './variedCases';
+import { contractCases } from './contractCases';
+import { readingCases } from './readingCases';
+import { transferCases } from './transferCases';
+import { intentCases } from './intentCases';
 // Tasks, fixtures and private checks are distinct. Only files enter each agent's cwd.
 export interface Scenario {
   prompt: string;
@@ -12,6 +24,18 @@ export interface Scenario {
 }
 
 export const cases: Record<string, Scenario> = {
+  ...intentCases,
+  ...transferCases,
+  ...readingCases,
+  ...contractCases,
+  ...variedCases,
+  ...behaviorCases,
+  ...collaborationCases,
+  ...workflowCases,
+  ...transferCodingCases,
+  ...reserveCodingCases,
+  ...mixedModuleCases,
+  ...linkedModuleCases,
   shipping: {
     prompt: '按本地文档改一下运费计算。',
     files: {

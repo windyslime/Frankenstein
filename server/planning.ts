@@ -1,5 +1,8 @@
+import { modulePlan, modulePlanner } from './modulePlan';
+import { digest } from './runStore';
+import { readablePaths, scopedReadTools, type WorkspaceAction } from './workspaceAction';
 import { planPerspectives } from './projectDesign';
-import { checkProjectFiles, codingPlan, engineeringPlanner, sizeCodingNodes, type CodingProject } from './programming';
+import { checkProjectFiles, codingPlan, engineeringPlanner, projectPlanTool, sizeCodingNodes, type CodingProject } from './programming';
 import { RunFailure, modelFailure } from './failures';
 import { randomUUID } from 'node:crypto';
 import type { AcceptanceCheck, AgentToolCallItem, StreamItem } from '../src/types/domain';
@@ -63,6 +66,8 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   task.branchOrCollection = wsInfo.branch;
   task.worktreeCount = wsInfo.worktreeCount;
   const activeTier = task.runtime!.tier ?? runtime.db.getSettings().activePermissionTier;
+  const access=readablePaths(runtime.db.runs.get<WorkspaceAction>(task.runtime!.runId,'workspaceAction'));
+  if(access)wsInfo.topFiles=wsInfo.topFiles.filter(f=>access.includes(f));
   const headToolRecords: ExecutedToolTelemetry[] = [];
   const headToolCtxBase = (): ToolExecutionContext => ({
     workspacePath, mode: task.mode, roleTitle: '主控', modelName: head.model.name, activeTier,
@@ -90,7 +95,7 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     };
     return {plan, headItem, headToolRecords, headToolCtxBase, wsInfo};
   }
-  const tools = getCoordinatorTools().filter(t => ['list_files', 'read_file', 'search_files'].includes(t.name));
+  const tools = scopedReadTools(getCoordinatorTools().filter(t => ['list_files', 'read_file', 'search_files'].includes(t.name)),access);
   const toolCalls: AgentToolCallItem[] = [];
   const headItem: StreamItem = {
     id: randomUUID(), seq: task.stream.length + 1, kind: 'agent', timestamp: nowTimeStr(),
@@ -123,7 +128,7 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   const requested = task.preferences?.mode && task.preferences.mode!=='auto'
     ? task.preferences.mode : task.runtime!.requirement!.routing?.mode;
   const split = modules.length>=2 && (!requested || requested==='cooperate');
-  if(project && journal.get(runId,'projectProtocol')===1 &&
+  if(project && !project.shortCycle && journal.get(runId,'projectProtocol')===1 &&
       !journal.get(runId,'planningContext')&&!journal.get(runId,'design/notes')){
     const pair=(slot:'right_arm'|'left_arm')=>runtime.getSlotModelAndProvider(slot,head.model.id,task);
     const arms={right_arm:pair('right_arm'),left_arm:pair('left_arm')};
@@ -135,7 +140,16 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
         task.runtime!.requirement!.constraints?.browser==='permitted');
     }
   }
-  const context = projectPrompt(task, 'head', head.model, journal, run.rules ?? [], [
+  // Persist the protocol choice so a restored legacy planner replays with
+  // the same schema, even if it predates native module submissions.
+  const scoped = !project && split && automatic && head.model.capabilities.toolCalls &&
+    journal.get<boolean>(runId,'boundedReading') &&
+    (!journal.get(runId,'planningContext') || journal.get(runId,'modulePlanning')===true)
+    ? modulePlan(automatic) : undefined;
+  if (scoped) journal.put(runId,'modulePlanning',true);
+  const context = projectPrompt(task, 'head', head.model, journal, run.rules ?? [], scoped ? [
+    '已完成读取。仅可写入 '+JSON.stringify(automatic)+'。每个源码模块均需提交，已有配套测试由主机绑定。',
+  ] : [
     ...(project ? [codingPlan(project)] : []),
     ...(journal.get<{text:string}[]>(runId,'design/notes')?.length?
       ['参照 design/ 下的两份独立建议，核对其关键假设与接口，比较取舍，选择高质量且可验证的方案。建议可能有误，不能授权或覆盖用户原文。把采纳的关键机制和测试依据明确写入共享设计。']:[]),
@@ -155,18 +169,31 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
   const sources = journal.get<string[]>(runId,'planningSources') ?? context.sources;
   journal.put(runId,'planningSources',sources);
   const messages = journal.get<ChatMessage[]>(runId, 'planningContext') ??
-    [{ role: 'system', content: systemPrompt }, { role: 'user', content: context.text }] as ChatMessage[];
+    [{ role: 'system', content: scoped ? modulePlanner : systemPrompt }, { role: 'user', content: context.text }] as ChatMessage[];
   journal.put(runId, 'planningContext', messages);
   const before = task.spentCny;
   // Locked roles still need enough read-only inspection to produce a grounded
   // plan (especially in benchmark containers where every slot is locked).
-  const maxSteps = 6;
+  const submission=project&&head.model.capabilities.toolCalls
+    ? projectPlanTool(task.runtime!.requirement!.acceptance.map(c=>c.id)) : scoped?.tool;
+  const maxSteps = submission ? 7 : 6;
+  const readKeys=new Set<string>();
   let repairedGraph=false;
+  let finishOnly=false;
   for (let step = 0; step < maxSteps; step++) {
+    // Preserve five optional read turns and a chance to correct the graph
+    // even when all of those turns are used. Never silently drop the tools.
+    if(submission&&!finishOnly&&(step>=maxSteps-2||repairedGraph)){
+      finishOnly=true;
+      if (!scoped || !repairedGraph) messages.push({role:'user',content:'只读阶段已结束。请依据现有证据只调用一次 '+submission.name+' 提交完整分工。把不影响接口的未决细节交给实际实现者核对。'});
+    }
+    const available=submission?(finishOnly?[submission]:[submission,...tools]):
+      step+1===maxSteps?undefined:tools;
     const { res } = await runtime.completeForSlot(task, 'head', head, {
       itemId: headItem.id, roleTitle: '主控', sources, operation: 'plan/' + step, requireResponse: true,
+      iterationEffort: project?.shortCycle && step===0 ? 'low' : undefined,
       systemPrompt: messages[0].content, messages,
-      tools: step + 1 === maxSteps ? undefined : tools, cwd: workspacePath, signal,
+      tools: available, cwd: workspacePath, signal,
       onDelta: () => {},
     }, false);
     assertProjectRevision(task);
@@ -174,8 +201,23 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     headItem.tokens = (headItem.tokens ?? 0) + res.tokens;
     headItem.latencyMs = (headItem.latencyMs ?? 0) + res.latencyMs;
     headItem.executionSource = res.source;
-    if (res.toolCalls.length) {
+    const submitting=submission&&res.toolCalls.some(tc=>tc.name===submission.name);
+    const correct=(detail:string)=>{
+      repairedGraph=true;
       messages.push(assistantTurn(res));
+      if(res.toolCalls.length){
+        for(const tc of res.toolCalls)messages.push({role:'tool',name:tc.name,toolCallId:tc.id,content:detail});
+      }else messages.push({role:'user',content:detail});
+    };
+    if(submitting&&(res.toolCalls.length!==1||!allowedCall(res.toolCalls[0],[submission],workspacePath))){
+      const problem=scoped?'提交无效。单独调用 submit_module_plan，只填 executionBrief、modules，使用完整的源码路径。':'本轮未执行。请单独提交一次 submit_project_plan，仅填写 message、executionBrief、nodes，验收编号按清单填写。';
+      if(repairedGraph||step+1===maxSteps)throw new RunFailure('planning',problem);
+      correct(problem);
+      continue;
+    }
+    if (res.toolCalls.length&&!submitting) {
+      messages.push(assistantTurn(res));
+      let novel=false;
       for (const tc of res.toolCalls) {
         await run.checkpoint();
         assertProjectRevision(task);
@@ -183,10 +225,16 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
           throw new RunFailure('permission', '主控只允许使用已开放的只读工具');
         // A denied read has no side effect. Keep it out of the source list,
         // and let the bounded planning loop finish with the available files.
-        const out = allowedCall(tc, tools, workspacePath)
+        const key=digest([tc.name,tc.arguments]);
+        const permitted=!finishOnly&&(!submission||!readKeys.has(key))&&allowedCall(tc, tools, workspacePath);
+        if(permitted){
+          readKeys.add(key);
+          novel=true;
+        }
+        const out = permitted
           ? await executeAgentTool(tc, headToolCtxBase())
           : { status: 'blocked' as const, label: tc.name, durationMs: 0,
-              detail: '读取范围或工具参数不符合限制，未执行',
+              detail: readKeys.has(key)?'之前已读取相同内容':'读取阶段、范围或工具参数不符合限制，未执行',
               outputForModel: '此读取未执行。只能使用项目快照内的非敏感资料。不要重试同一请求，依据已有资料继续规划。' };
         assertProjectRevision(task);
         if (out.status==='done') sources.push('tool/'+tc.name+'/'+String(tc.arguments.path ?? '.'));
@@ -195,15 +243,31 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
         messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content: out.outputForModel });
         runtime.persistAndPushTask(task);
       }
+      if(submission&&!novel&&!finishOnly){
+        finishOnly=true;
+        messages.push({role:'user',content:'没有新的可读证据。请只调用 '+submission.name+' 提交分工。'});
+      }
       continue;
     }
     // parseCoordinatorPlan already handles a bare object, fenced JSON and a
     // short intro/outro around the object; parsing raw text avoids losing a
     // valid plan to the stricter whole-body objectFrom helper.
-    const plan = parseCoordinatorPlan(res.text);
-    if (project && !plan && step+1<maxSteps && !repairedGraph) {
-      repairedGraph=true;
-      messages.push(assistantTurn(res),{role:'user',content:'没有读到完整的规划 JSON。保留原方案并按系统指定结构返回完整 JSON。'});
+    let submitted = submitting ? res.toolCalls[0].arguments : undefined;
+    if (submitted && scoped) {
+      try {
+        submitted = scoped.bind(submitted,task.budgetCny-task.spentCny,run.budget.timeLeft());
+      } catch (error) {
+        if (!(error instanceof RunFailure) || repairedGraph || step+1===maxSteps) throw error;
+        correct(error.message+'。用 submit_module_plan 重新提交全部模块。');
+        continue;
+      }
+    }
+    const plan = parseCoordinatorPlan(submitted?JSON.stringify({
+      ...submitted,adjustmentRequested:false,assignments:[],continueTask:true,
+      executionMode:'cooperate',verificationCommands:[],
+    }):res.text);
+    if ((project||scoped) && !plan && step+1<maxSteps && !repairedGraph) {
+      correct(submission?'没有收到完整分工。请用 '+submission.name+' 提交原方案。':'没有读到完整的规划 JSON。保留原方案并按系统指定结构返回完整 JSON。');
       continue;
     }
     if (plan?.verificationCommands !== undefined) {
@@ -266,10 +330,10 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
       // planning stage. The new graph must pass the exact same validator.
       if (!project && (!automatic || !split) || repairedGraph || step+1===maxSteps || !(error instanceof RunFailure) ||
           error.cause!=='planning'||!plan.continueTask) throw error;
-      repairedGraph=true;
-      messages.push(assistantTurn(res),{role:'user',content:
-        '当前分工不能执行。'+runtime.vault.redact(error.message).slice(0,600)+
-        '。按原要求重新返回完整 JSON，每个目标只安排一个节点负责，依赖引用节点 id，覆盖所有验收编号，保持原权限和分工范围。'});
+      correct('当前分工不能执行。'+runtime.vault.redact(error.message).slice(0,600)+
+        (scoped ? '。通过 submit_module_plan 重新提交每个源码文件和依赖的路径。' :
+          (submission?'。通过 submit_project_plan 重新提交完整分工。':'。按原要求重新返回完整 JSON。')+
+          '每个目标只安排一个节点负责，依赖引用节点 id，覆盖所有验收编号，保持原权限和分工范围。'));
       continue;
     }
     headItem.content = plan.message;

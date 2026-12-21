@@ -24,7 +24,7 @@ function fixture(outputs:unknown[]){
       return JSON.stringify(outputs.shift()??{approved:false,issues:['unresolved']});
     }
   } as unknown as DeliveryInput;
-  const review=()=>reviewPlan(input,runs,models);
+  const review=(failure?:string)=>reviewPlan(input,runs,models,failure);
   return {review,input,issued,board,nodes,saved};
 }
 const ok={approved:true,issues:[]};
@@ -64,4 +64,64 @@ it('does not allow a correction to change ownership or authorized files',async()
   await expect(f.review()).rejects.toThrow();
   expect(f.saved.has('review-plan')).toBe(false);
   expect(f.board.nodes).toEqual(f.nodes());
+});
+
+it.each(['project','named','none'])('carries authorized local facts through plan review and correction, access %s',async access=>{
+  const f=fixture([concern,correction,ok]);
+  f.saved.set('nativeIntake',true);
+  f.saved.set('workspaceAction',{access,inputs:access==='named'?['guide.md']:[],targets:[]});
+  f.saved.set('referenceFiles',[
+    {source:'tool/read_file/guide.md',text:'Headers must include the weekday'},
+    {source:'tool/read_file/list.json',text:'fixture value 702133'},
+    {source:'wrong',text:'anonymous assertion'},
+    {source:'tool/read_file/large.md',text:'do not clip a line. '.repeat(500000)},
+  ]);
+  await f.review();
+  expect(f.issued).toHaveLength(3);
+  for(const {payload} of f.issued){
+    expect(payload.includes('weekday')).toBe(access!=='none');
+    expect(payload.includes('702133')).toBe(access==='project');
+    expect(payload).not.toContain('anonymous assertion');
+    expect(payload).not.toContain('do not clip');
+    expect(JSON.parse(payload)).toHaveProperty('checks');
+  }
+});
+
+it('reconsiders the approved brief with its matching graph after a failed integration, even after restoration',async()=>{
+  const f=fixture([concern,correction,ok,ok]);
+  await f.review();
+  const accepted=f.input.executionBrief;
+  expect(accepted).toContain('use an event');
+  f.input.executionBrief='API';
+  await f.review('Need a live navigation trace');
+  const last=f.issued.at(-1)!;
+  expect(last.op).toBe('review-after-failure');
+  const current=JSON.parse(last.payload);
+  expect(current.plan).toBe(accepted);
+  expect(current.nodes[0].contract).toBe('open(event)');
+  expect(current.priorFailures).toBe('Need a live navigation trace');
+  expect(f.input.plan.executionBrief).toBe('API');
+  await f.review('Need a live navigation trace');
+  expect(f.issued).toHaveLength(4);
+});
+
+it('restores an accepted replacement even when the review changed no graph fields',async()=>{
+  const f=fixture([{approved:false,issues:['clarify API']},{instruction:'replace API with local events'},ok]);
+  f.saved.delete('codingProject');
+  f.input.task.runtime!.coordinatorSwitched=true;
+  f.input.task.runtime!.assignments.torso=INITIAL_MODELS[1].id;
+  await f.review();
+  f.input.executionBrief='API';
+  await f.review();
+  expect(f.input.executionBrief).toBe('replace API with local events');
+  expect(f.issued).toHaveLength(3);
+});
+
+it('still stops on an unresolved hazard in the approved plan and does not overwrite the accepted correction',async()=>{
+  const f=fixture([concern,correction,ok,{approved:false,issues:['unresolved public API conflict']}]);
+  await f.review();
+  const before=f.saved.get('corrected-brief');
+  await expect(f.review('A public call still throws')).rejects.toThrow('unresolved public API conflict');
+  expect(f.saved.get('corrected-brief')).toBe(before);
+  expect(f.saved.get('review-after-failure')).toBeUndefined();
 });

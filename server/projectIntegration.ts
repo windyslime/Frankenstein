@@ -1,41 +1,50 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { objectFrom } from './delivery';
 import { RunFailure } from './failures';
 import { type Snapshots, workspaceRevision } from './snapshots';
+import type { RepairGroup } from './projectRepair';
 import type { Candidate } from './tournament';
+import type { CandidateReport, CompetitionMeasurement, Evidence, LedgerEvent } from '../src/types/domain';
 
-type Finding = {
-  files:string[];
-  level:'blocking'|'important'|'polish';
-  evidence:string;
-  action:string;
-  test:string;
-};
-export function readFindings(text:string, files:string[]):Finding[] {
-  const {issues}=objectFrom(text);
-  if(!Array.isArray(issues))return [];
-  const valid=(s:unknown)=>typeof s==='string'&&s.trim()&&s.length<=1800;
-  return issues.flatMap((issue):Finding[]=>{
-    if(!issue || !['blocking','important','polish'].includes(issue.level) ||
-       !Array.isArray(issue.files)||!issue.files.length||!issue.files.every((f:unknown)=>typeof f==='string'&&files.includes(f))||
-       ![issue.evidence,issue.action,issue.test].every(valid))return [];
-    const {files:targets,level,evidence,action,test}=issue;
-    return [{files:targets,level,evidence,action,test}];
-  }).slice(0,8);
-}
+export { readFindings, type Finding } from './developmentFindings';
 
 export type DevelopmentCosts=Partial<Record<'check'|'inspect'|'edit'|'walk',number>>;
 
+// Keep blind latency attributable to its reviewer. Process and regression
+// checks run afterwards, so they also consume the next wave's deadline.
+export function reviewTime(
+  ledger: readonly Pick<LedgerEvent,'type'|'runId'|'operation'|'latencyMs'>[],
+  runId: string,
+  report?: Pick<CandidateReport,'id'|'reviewDurationMs'>,
+) {
+  if (!report) return 0;
+  const followups = ['history/'+report.id, 'regression/'+report.id];
+  return ledger.reduce((ms, event) =>
+    event.type === 'usage' && event.runId === runId && followups.includes(event.operation ?? '')
+      ? ms + (event.latencyMs ?? 0) : ms, report.reviewDurationMs ?? 0);
+}
+
+/** A second wave is useful only if it can gather new evidence and finish
+ * another blind review. Do not require the cost of a rewrite for a missing
+ * observation. Cache hits can make a CLI verification nearly free. */
+export function minimumReworkTime(browser:boolean,costs:DevelopmentCosts,reviewMs=0) {
+  return Math.max(browser?25000:3000,costs.check??0)+
+    Math.max(browser?45000:20000,reviewMs)+Math.max(10000,costs.walk??0);
+}
+
 /** Admission estimates only. Do not cap a provider response or interrupt a
  * write. Reserve another real check and an independent blind decision. */
-export function developmentTime(total:number|undefined,browser:boolean,costs:DevelopmentCosts) {
+export function developmentTime(total:number|undefined,browser:boolean,costs:DevelopmentCosts,priorReviewMs=0) {
   const check=Math.max(browser?25000:5000,costs.check??0);
   const inspect=Math.max(browser?75000:40000,costs.inspect??0);
   const walk=Math.max(18000,costs.walk??0);
   const edit=Math.max(browser?90000:60000,costs.edit??0);
-  const finish=check+Math.max(inspect*1.3,Math.min(360000,(total??900000)*.1))+10000;
-  return {check:finish+check,walk:finish+walk+inspect,inspect:finish+inspect,edit:finish+edit+check+inspect};
+  const finish=check+Math.max(inspect*1.3,priorReviewMs,Math.min(360000,(total??900000)*.1))+10000;
+  // A failing runtime check already tells us what to investigate. A polish
+  // still needs room for another internal check before the final handoff.
+  // Both routes reserve a full verification and independent review.
+  return {check:finish+check,walk:finish+walk+inspect,inspect:finish+inspect,
+    repair:finish+edit, reviewAndRepair:finish+inspect+edit, edit:finish+edit+check+inspect};
 }
 
 export interface Inspection {
@@ -43,16 +52,31 @@ export interface Inspection {
   failures:number;
   blocking:number;
   feedback:string;
+  measurement?:CompetitionMeasurement;
+  groups?:RepairGroup[];
+  views?:Evidence[];
+}
+
+function preferInspection(current:Inspection,prior:Inspection) {
+  if(current.failures!==prior.failures)return current.failures<prior.failures;
+  if(prior.reviewed&&current.reviewed===false&&!prior.blocking)return false;
+  if(current.reviewed&&prior.reviewed===false&&!current.blocking)return true;
+  if(current.blocking!==prior.blocking)return current.blocking<prior.blocking;
+  const a=current.measurement,b=prior.measurement;
+  if(!b)return true;
+  if(!a||a.id!==b.id||a.samples!==b.samples||a.direction!==b.direction||a.label!==b.label)return false;
+  return a.direction==='max'?a.value>b.value:a.value<b.value;
 }
 interface BuildOptions {
   initial:Candidate;
+  priorFailure?:{revision:string;check:Inspection};
   pool:Snapshots;
   files:string[];
   rounds:number;
   ready():Promise<void>;
-  admit(stage:'check'|'edit',pass:number,revision:string):boolean;
-  observe(candidate:Candidate,pass:number,revision:string,final:boolean):Promise<Inspection>;
-  edit(dir:string,feedback:string,pass:number):Promise<Candidate>;
+  admit(stage:'check'|'edit'|'repair',pass:number,revision:string):boolean;
+  observe(candidate:Candidate,pass:number,revision:string,final:boolean,changed:string[]):Promise<Inspection>;
+  edit(dir:string,feedback:string,pass:number,groups?:RepairGroup[],views?:Evidence[]):Promise<Candidate>;
 }
 
 /** Work on the merged tree. A trial edit is isolated from the working
@@ -61,6 +85,7 @@ interface BuildOptions {
 export async function refineBuild(opts:BuildOptions) {
   const {pool,initial,files}=opts;
   let current=initial;
+  let changed:string[]=[];
   let safest: {build:Candidate;check:Inspection}|undefined;
   const seen=new Set<string>();
   for(let i=0;i<=opts.rounds;i++){
@@ -69,29 +94,37 @@ export async function refineBuild(opts:BuildOptions) {
     const revision=workspaceRevision(current.dir,file=>tracked.push(file));
     if(seen.has(revision))break;
     seen.add(revision);
-    if(!opts.admit('check',i,revision)){
+    const prior=i===0&&opts.priorFailure?.revision===revision&&opts.priorFailure.check.failures>0
+      ?opts.priorFailure.check:undefined;
+    if(!prior&&!opts.admit('check',i,revision)){
       // With no working checkpoint the latest edit still gets a real final
       // check. An optional polish must never displace a clean earlier build
       // solely because the development time ran out.
       return safest?.check.failures===0&&!safest.check.blocking?safest.build:current;
     }
-    const check=await opts.observe(current,i,revision,i===opts.rounds);
+    const check=prior??await opts.observe(current,i,revision,i===opts.rounds,changed);
     if(workspaceRevision(current.dir)!==revision)
       throw new RunFailure('conflict','集成检查改变了工作副本');
     const best:Inspection|undefined=safest?.check;
     // A skipped inspection has no opinion. Never treat missing feedback as
     // evidence that an optional edit improved a clean, reviewed build.
-    if(!best||check.failures<best.failures||check.failures===best.failures&&
-        !(best.reviewed&&check.reviewed===false&&!best.blocking)&&check.blocking<=best.blocking)
-      safest={build:current,check};
-    if(!check.feedback.trim()||i===opts.rounds||!opts.admit('edit',i+1,revision))break;
+    if(!best||preferInspection(check,best))safest={build:current,check};
+    const stage=check.failures>0?'repair':'edit';
+    if(!check.feedback.trim()||i===opts.rounds||!opts.admit(stage,i+1,revision))break;
     const draft=pool.fork(current.dir);
-    const next=await opts.edit(draft,check.feedback,i+1);
+    const reference=safest?.check.measurement;
+    const feedback=reference?[
+      '以满足功能和约束为先。当前保留版本的实测指标 '+JSON.stringify(reference),
+      safest?.build!==current?'这次修改尚未优于保留版本。核实退步原因，避免再做相同试验。':'',
+      check.feedback
+    ].filter(Boolean).join('\n'):check.feedback;
+    const next=await opts.edit(draft,feedback,i+1,check.groups,check.views);
     const changes=pool.changedPaths(next.dir,current.dir);
     if(next.document!==undefined||changes.some(f=>!files.includes(f))||tracked.some(f=>
       !fs.lstatSync(path.join(next.dir,f),{throwIfNoEntry:false})?.isFile()))
       throw new RunFailure('permission','集成修复超出文件范围或删除了文件');
     if(!changes.length)break;
+    changed=changes.sort();
     current={
       ...next,
       authors:[...new Set([...current.authors,...next.authors])],

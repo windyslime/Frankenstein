@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { WorkspaceChanges } from '../../server/workspace';
 import { SecretVault } from '../../server/keychain';
-import { executeAgentTool } from '../../server/tools';
+import { allowedCall } from '../../server/protocol';
+import { executeAgentTool, getToolsForRole } from '../../server/tools';
 
 it('sends deeply nested command edits and subsequent repairs to verification in clean repositories', () => {
   const root = mkdtempSync(join(tmpdir(), 'frank-command-'));
@@ -90,4 +91,48 @@ it('requires a workspace approval for host edits even with a stale plan override
     expect((await executeAgentTool(call, ctx)).status).toBe('done');
     expect(readFileSync(join(root, 'package.json'), 'utf8')).toBe('Frankenstein');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('applies one batch against original bytes, preserving CRLF and a single permission and recovery boundary',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'frank-batch-'));
+  try{
+    const name='palette.js';
+    const file=join(root,name);
+    const original='\ufeffa\r\nα\r\nb\r\nc\r\n';
+    writeFileSync(file,original);
+    const writes:string[]=[];
+    const touchedFiles=new Set<string>();
+    const ctx={
+      workspacePath:root,mode:'frankenstein' as const,roleTitle:'执行',modelName:'mock',
+      activeTier:'turbo' as const,rules:[],taskApprovedResources:new Set<string>(),touchedFiles,
+      vault:new SecretVault(root),signal:new AbortController().signal,
+      requestPermission:async()=>false,beforeWrite:(path:string)=>writes.push(readFileSync(path,'utf8')),
+    };
+    const tools=getToolsForRole('frankenstein','executor');
+    const call=(edits:unknown,extra:Record<string,unknown>={})=>({id:'batch',name:'edit_file',
+      arguments:{path:name,edits,...extra}});
+    const a={target:'a\nα',replacement:'b\nc'};
+    const b={target:'b\nc',replacement:'a\nα$&'};
+    expect(allowedCall(call([a,b]),tools,root,[name])).toBe(true);
+    expect(allowedCall(call([a,b]),tools,root,['other.js'])).toBe(false);
+    expect(allowedCall(call([a,b]),getToolsForRole('frankenstein','verifier'),root)).toBe(false);
+    for(const bad of [call([]),call([{target:'a'}]),call([a,{...b,target:''}]),call([a,b],a),
+        call([a,{...b,path:'other.js'}]),call([{target:'a',replacement:2}]),call([a,null])]){
+      expect(allowedCall(bad,tools,root)).toBe(false);
+      expect((await executeAgentTool(bad,ctx)).status).toBe('error');
+    }
+    for(const edits of [[a,{...b,target:'not present'}],[a,a],[a,{...b,target:'α\nb'}],[a,{...b,target:'\n'}]]){
+      const failed=await executeAgentTool(call(edits),ctx);
+      expect(failed.status).toBe('error');
+      expect(failed.outputForModel).toContain('2');
+      expect(readFileSync(file,'utf8')).toBe(original);
+    }
+    expect(writes).toHaveLength(0);
+    expect(touchedFiles.size).toBe(0);
+    const done=await executeAgentTool(call([b,a]),ctx);
+    expect(done.status).toBe('done');
+    expect(readFileSync(file,'utf8')).toBe('\ufeffb\r\nc\r\na\r\nα$&\r\n');
+    expect([...touchedFiles]).toEqual([name]);
+    expect(writes).toEqual([original]);
+  }finally{rmSync(root,{recursive:true,force:true});}
 });

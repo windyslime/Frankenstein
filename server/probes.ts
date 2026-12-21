@@ -10,7 +10,7 @@ export { boxRelation } from './proof';
 import { evaluateFilePolicy } from './policy';
 import { executeAgentTool, type ToolExecutionContext } from './tools';
 import { inspectWorkspaceWebpage, renderedPage } from './headlessInspect';
-import { API_METHODS, PROBE_FIELDS, PROBE_KINDS, PROBE_RELATIONS, TIMING_COMPARISONS } from '../src/types/verification';
+import { API_METHODS, PROBE_FIELDS, PROBE_KINDS, PROBE_RELATIONS, TIMING_COMPARISONS, VIEWPORT_LIMITS } from '../src/types/verification';
 
 export type Probe = import('../src/types/verification').ProbeSpec & { criterion: string };
 const string=(v:unknown,n=300):v is string=>typeof v==='string' && !!v.trim() && !v.includes('\0') && v.length<=n;
@@ -69,10 +69,11 @@ export function probeProblem(p: unknown, workspace: string, criteria?: string[])
       if (!string(raw.command, 1000) || raw.command !== raw.command.trim()) return bad('command', '需要不含首尾空格的命令');
       if (!('maxMs' in raw)) return bad('maxMs', '需要耗时上限（毫秒）');
       break;
-    case 'viewport': case 'interaction': case 'desktop':
+    case 'viewport': case 'interaction': case 'desktop': {
       if (!/\.html?$/.test(raw.file)) return bad('file', '需要 HTML 文件');
-      if (!integer(raw.width, 320, 3000)) return bad('width', '需要 320-3000 的整数');
-      if (!integer(raw.height, 300, 2160)) return bad('height', '需要 300-2160 的整数');
+      const {minWidth,maxWidth,minHeight,maxHeight} = VIEWPORT_LIMITS;
+      if (!integer(raw.width, minWidth, maxWidth)) return bad('width', `需要 ${minWidth}-${maxWidth} 的整数`);
+      if (!integer(raw.height, minHeight, maxHeight)) return bad('height', `需要 ${minHeight}-${maxHeight} 的整数`);
       if (!string(raw.target, 120)) return bad('target', '需要目标选择器');
       for (const key of ['click', 'input', 'separateFrom'])
         if (!selector(raw[key])) return bad(key, '需要 120 字以内的选择器');
@@ -83,6 +84,7 @@ export function probeProblem(p: unknown, workspace: string, criteria?: string[])
         return bad('value', '必须与 input 配对，最多 500 字');
       if (kind !== 'viewport' && !(raw.click || raw.input)) return bad('click', '需要 click 或 input+value');
       if (kind !== 'viewport' && !raw.text) return bad('text', '需要操作后的目标文字');
+    }
   }
 }
 

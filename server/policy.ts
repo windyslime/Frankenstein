@@ -1,9 +1,11 @@
+import { terminalWindow } from './textWindow';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import path from 'node:path';
 import type {
   ApprovalAction,
+  CompetitionMeasurement,
   PermissionTierId,
   PolicyRuleItem,
 } from '../src/types/domain';
@@ -300,6 +302,11 @@ export interface CommandExecutionResult {
   exitCode: number;
   durationMs: number;
   lines: string[];
+  /** Set at the point where output was actually clipped, never from log text. */
+  truncated?: boolean;
+  /** Set only by a host-registered verifier, never inferred from the log. */
+  measurement?: CompetitionMeasurement;
+  reused?: boolean;
 }
 
 export interface WorkspaceContainerBinding {
@@ -354,19 +361,14 @@ export function formatCommandOutputLines(
   sanitized: string,
   timedOut: boolean,
 ): string[] {
-  if (!sanitized) {
-    return [timedOut ? '命令执行超时已中止。' : '(命令已完成，无标准输出)'];
-  }
-  const allLines = sanitized.split('\n');
-  if (allLines.length <= 120) {
-    return allLines;
-  }
-  const omitted = allLines.length - 120;
-  return [
-    ...allLines.slice(0, 35),
-    `... (省略中间 ${omitted} 行，已保留首部与尾部关键输出) ...`,
-    ...allLines.slice(-85),
-  ];
+  return commandOutput(sanitized, timedOut).lines;
+}
+
+export function commandOutput(sanitized: string, timedOut: boolean) {
+  const all = sanitized ? sanitized.split('\n')
+    : [timedOut ? '命令执行超时已中止。' : '(命令已完成，无标准输出)'];
+  const lines = terminalWindow(all);
+  return {lines, ...(lines !== all && {truncated:true})};
 }
 
 export function commandShell(platform = process.platform, exists: (file: string) => boolean = fs.existsSync) {
@@ -475,8 +477,7 @@ export function executeWorkspaceCommand(
     let overflowed = false;
     let timedOut = false;
 
-    const append = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    const append = (text: string) => {
       if (!overflowed) {
         headBuf += text;
         if (headBuf.length > HEAD_MAX + TAIL_MAX) {
@@ -492,8 +493,8 @@ export function executeWorkspaceCommand(
       }
     };
 
-    child.stdout.on('data', append);
-    child.stderr.on('data', append);
+    child.stdout.setEncoding('utf8').on('data', append);
+    child.stderr.setEncoding('utf8').on('data', append);
 
     bindChildLifetime(child, signal, timeoutMs, () => { timedOut = true; });
 
@@ -503,13 +504,14 @@ export function executeWorkspaceCommand(
         ? `${headBuf}\n... (中间输出超过 96KB 已截断，以下为尾部关键输出) ...\n${tailBuf.slice(-TAIL_MAX)}`
         : headBuf;
       const sanitized = vault.redact(combined).trimEnd();
-      const lines = formatCommandOutputLines(sanitized, timedOut);
+      const output = commandOutput(sanitized, timedOut);
 
       resolve({
         command,
         exitCode: signal?.aborted ? 130 : timedOut ? 124 : (code ?? 1),
         durationMs,
-        lines,
+        ...output,
+        ...(overflowed && {truncated:true}),
       });
     });
 

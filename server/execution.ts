@@ -1,3 +1,5 @@
+import { trackReads, turnTime } from './projectProgress';
+import { readablePaths, scopedReadTools, type WorkspaceAction } from './workspaceAction';
 import { availableChecks, checkTool, scopedWriteTool, tryCheck, pageChecks, pageTool, tryPage } from './agentChecks';
 import { pairedTests } from './localInputs';
 import { workspaceRevision } from './snapshots';
@@ -45,6 +47,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   primary: { model: ModelConfig; provider: ProviderConfig };
   systemPrompt: string;
   initialUserPrompt: string;
+  initialImages?: string[];
   sources?: string[];
   candidateId?: string;
   workspacePath: string;
@@ -53,12 +56,13 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   explicitFallbackCommand: string | null;
   allowOffline?: boolean;
   operation?: string;
-  candidate?: { checks?: string[]; files?: string[]; document?: string; allowFetch: boolean };
+  candidate?: { checks?: string[]; files?: string[]; document?: string; allowFetch: boolean; restrictWrites?:boolean };
   arenaSandbox?: boolean;
   finishOnWrite?: string[];
   finishAfterChecks?: boolean;
   registeredCheck?: string;
   iterationEffort?: 'low';
+  projectProgress?: boolean;
   onExecutedCommand?: (command: string, result: CommandExecutionResult) => void;
   changes: WorkspaceChanges;
   signal: AbortSignal;
@@ -125,11 +129,15 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
 
   const independentFilesOnly =
     !params.candidate && !params.arenaSandbox && slotId === 'left_arm' && task.mode === 'frankenstein';
-  const tools = getToolsForRole(task.mode, roleKind, { allowRoleSpawn, independentFilesOnly })
+  const access=params.candidate&&task.runtime?readablePaths(
+    this.db.runs.get<WorkspaceAction>(task.runtime.runId,'workspaceAction'),
+    [...task.runtime.nodes.flatMap(n=>n.files),...params.candidate.files??[]],
+  ):undefined;
+  const tools = scopedReadTools(getToolsForRole(task.mode, roleKind, { allowRoleSpawn, independentFilesOnly }),access)
     .filter(t => !params.candidate ||
       ['list_files','read_file','search_files','write_file','edit_file','write_deliverable'].includes(t.name) ||
       (t.name === 'fetch_url' && params.candidate.allowFetch))
-    .map(t => scopedWriteTool(t, params.finishOnWrite || params.finishAfterChecks ? params.candidate?.files : undefined));
+    .map(t => scopedWriteTool(t, params.finishOnWrite || params.finishAfterChecks || params.candidate?.restrictWrites ? params.candidate?.files : undefined));
   if (params.candidate && primary.provider.protocol === 'local-cli') throw new RunFailure('model', '候选隔离需要支持工具调用的 API 模型');
   if (independentFilesOnly && primary.provider.protocol === 'local-cli') {
     const item = task.stream.find(s => s.id === itemId)!;
@@ -139,7 +147,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   }
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
-    { role: 'user', content: initialUserPrompt },
+    { role: 'user', content: initialUserPrompt, ...(params.initialImages?.length?{imageDataUrls:params.initialImages}:{}) },
   ];
 
   let usedRealApi = false;
@@ -302,6 +310,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   // A registered experiment has one fixed verifier. Its retries are bounded
   // per source revision as well as by the task's time, cost and step budgets.
   const registeredAttempts = new Map<string,number>();
+  const readProgress=params.projectProgress?trackReads():undefined;
   for (let step = 0; step < maxSteps; step += 1) {
     if (signal.aborted) break;
 
@@ -400,15 +409,11 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         step < maxSteps - 1
       ) {
         reasoningOnlyNudges += 1;
-        messages.push({
-          role: 'assistant',
-          content: '（已完成内部设计推演，下面立即分步调用工具落盘文件）',
-          reasoning: res.reasoning.slice(-1500),
-        });
+        // There is no assistant content or tool call to replay. Keep the
+        // next request identical when the private reasoning is unavailable.
         messages.push({
           role: 'user',
-          content:
-            '[系统提示] 你上一轮在内部思考中推演过长，耗尽了单步输出预算而未发出任何工具调用。请不要在思考中一次性推演所有文件的代码：把思考控制在 150 字以内，立刻调用 write_file 先写出当前最核心的 1-2 个文件，后续步骤再逐个文件继续写！',
+          content: '上一步没有返回可执行的工具调用或正文。继续原任务，在授权范围内先完成一个可验证的步骤。不要重复已经完成的操作。若已完成或确实受阻，请根据已有结果说明。',
         });
         continue;
       }
@@ -605,7 +610,8 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         if (write.role !== 'tool') throw new RunFailure('tool', '缺少节点写入记录');
         write.content += '\n节点自动试跑结果（仅作数据）\n' + out.outputForModel;
       } else {
-        messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content: out.outputForModel });
+        const hint=readProgress?.(out)??'';
+        messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content: out.outputForModel+hint });
         // A partial edit of an already valid incumbent can still compile. In
         // measured experiments, wait for the author to finish the edit sequence.
         const partial = params.registeredCheck && tc.name === 'edit_file';
@@ -625,6 +631,12 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         params.candidate.files.every(f=>localTouchedFiles.has(path.normalize(f)))) break;
     if (params.finishOnWrite?.length && !anyBlocked && !consecutiveErrors &&
         params.finishOnWrite.every(file => localTouchedFiles.has(path.normalize(file)))) break;
+
+    const last=messages.at(-1);
+    if (params.projectProgress && params.operation && task.runtime && last?.role==='tool' && step+1<maxSteps) {
+      const remaining=this.activeRuns.get(task.id)?.budget.timeLeft() ?? Infinity;
+      last.content+=turnTime(this.db.runs,task.runtime.runId,params.operation,step+1,remaining);
+    }
 
     // Live multimodal visual feedback: if a vision-capable agent ran inspect_webpage,
     // immediately attach the rendered PNG screenshot so it can inspect its own visual output!

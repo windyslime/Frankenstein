@@ -1,4 +1,5 @@
-import { buildProjectVerifier, projectCheckName } from '../../server/projectVerifier';
+import { buildProjectVerifier, projectCheckName, type ProjectObjective } from '../../server/projectVerifier';
+import { verifiedReport, submissionDelta } from './projectReport';
 import { containerVerifier } from '../../server/containerVerifier';
 import { buildAssignmentsFromPreset, FLASH_RIG } from '../../src/data/anatomicalSlots';
 /** A first-run recorder. The only contestant interface is runTaskTurn.
@@ -8,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EvaluationEngine,usage } from './engine';
+import { checkFreeChannel, freeModel, freeRig, freeTransport, localFreeRate } from '../autonomy/workBuddyFree';
 import { readBenchmarkConfig,teamIds } from '../autonomy/config';
 import { FrankensteinDatabase } from '../../server/db';
 import { SecretVault } from '../../server/keychain';
@@ -22,22 +24,30 @@ export interface Trial {
   prompt:string;
   material:Record<string,string>;
   version?:string;
-  check?:{image:string;manifest:Record<string,string>};
+  editOnly?:string[];
+  requiredCreations?:string[];
+  check?:{image:string;manifest:Record<string,string>;platform?:'linux/amd64';cpus?:number;
+    timeoutMs?:number;reuse?:boolean;objective?:ProjectObjective};
   directOnly?:boolean;
+  freeOnly?:boolean;
 }
 export function checkFor(local:string,check:NonNullable<Trial['check']>){
   const root=path.join(local,'tools');
+  check=structuredClone(check);
   const verify=()=>{
+    if((check.platform!==undefined&&check.platform!=='linux/amd64')||
+       (check.timeoutMs!==undefined&&(!Number.isSafeInteger(check.timeoutMs)||check.timeoutMs<1000||check.timeoutMs>600_000)))
+      throw Error('Invalid project check settings');
     if(!/^sha256:[a-f0-9]{64}$/.test(check.image)||!check.manifest['check.sh']||
       JSON.stringify(manifest(root))!==JSON.stringify(check.manifest))throw Error('Project verifier changed');
   };
   verify();
-  const run=containerVerifier(check.image,{shell:'/bin/sh',workdir:'/app',toolDir:root});
+  const run=containerVerifier(check.image,{shell:'/bin/sh',workdir:'/app',toolDir:root,platform:check.platform,cpus:check.cpus});
   return buildProjectVerifier(JSON.stringify(check),async(command,cwd,ms,signal)=>{
+    const result=await run('/bin/sh -eu /opt/project-check/check.sh',cwd,check.timeoutMs??ms,signal);
     verify();
-    const result=await run('/bin/sh -eu /opt/project-check/check.sh',cwd,ms,signal);
-    return {...result,command};
-  });
+    return {...(check.objective?verifiedReport(result,check.objective):result),command};
+  },{assertReady:verify,reuse:check.reuse,objective:check.objective,timeoutMs:check.timeoutMs});
 }
 
 export async function firstRun(local:string,record:string,trial:Trial) {
@@ -45,23 +55,39 @@ export async function firstRun(local:string,record:string,trial:Trial) {
   const data=path.join(local,'private');
   if(!trial.prompt.trim()||!Number.isInteger(trial.minutes)||trial.minutes<1||trial.minutes>1440||
     fs.existsSync(data)||fs.existsSync(record))throw Error('Invalid or already admitted trial');
+  submissionDelta(trial.material,trial.material,trial.editOnly,trial.requiredCreations);
   if(JSON.stringify(manifest(ws))!==JSON.stringify(trial.material))throw Error('Unexpected input files');
-  const config=readBenchmarkConfig();
+  const free=trial.freeOnly===true;
+  if(trial.freeOnly!==undefined && (!free||trial.directOnly!==false))throw Error('Conflicting provider selection');
+  const pinned=free||trial.directOnly;
+  const config=readBenchmarkConfig(undefined,free?'workbuddy-free-only':'default');
   const vault=new SecretVault(config.dataDir);
-  const [flash]=teamIds;
-  const allowed=trial.directOnly?[flash]:teamIds;
-  const slots=trial.directOnly?buildAssignmentsFromPreset(FLASH_RIG):structuredClone(config.slots);
-  const rig=trial.directOnly?Object.fromEntries(Object.values(slots).map(s=>[s.slotId,s.modelId])):models;
-  if(trial.directOnly&&Object.values(slots).some(s=>s.modelId!==flash||!s.locked||s.backupModelId))
-    throw Error('Invalid direct Flash preset');
+  const flash=free?freeModel:teamIds[0];
+  const allowed=pinned?[flash]:teamIds;
+  const slots=free?freeRig():trial.directOnly?buildAssignmentsFromPreset(FLASH_RIG):structuredClone(config.slots);
+  const rig=pinned?Object.fromEntries(Object.values(slots).map(s=>[s.slotId,s.modelId])):models;
+  if(pinned&&Object.values(slots).some(s=>s.modelId!==flash||!s.locked||s.backupModelId))
+    throw Error('Invalid pinned preset');
   config.models=config.models.filter(m=>allowed.includes(m.id));
   config.providers=config.providers.filter(p=>config.models.some(m=>m.providerId===p.id));
-  if(!isDirectDeepSeek(config.providers.find(p=>p.id==='deepseek'))||config.models.length!==allowed.length||
+  if((free ? config.providers.length!==1 : !isDirectDeepSeek(config.providers.find(p=>p.id==='deepseek')))||config.models.length!==allowed.length||
     !allowed.every(id=>config.models.some(m=>m.id===id&&m.capabilities.toolCalls))||
     !config.providers.every(p=>vault.getSecret(p.apiKeyRef))) throw Error('Missing direct or auxiliary channel');
+  if(free){
+    const p=config.providers[0];
+    config.models=[await checkFreeChannel(p,config.models[0],vault.getSecret(p.apiKeyRef)!)];
+    p.allowedModelIds=[config.models[0].modelId];
+    const file = path.join(path.dirname(path.dirname(record)),'registrations','free-vision.json');
+    if (fs.existsSync(file)) {
+      const {visionForTest}=await import('../autonomy/freeVision');
+      config.models=[visionForTest(config.models[0],p,localFreeRate(),JSON.parse(read(file)))];
+    } else {
+      config.models[0].capabilities={...config.models[0].capabilities, vision:false};
+    }
+  }
   fs.mkdirSync(path.dirname(record),{recursive:true,mode:0o700});
   fs.mkdirSync(record,{mode:0o700});
-  if(!trial.directOnly)for(const slot of Object.values(slots)){
+  if(!pinned)for(const slot of Object.values(slots)){
     slot.modelId=rig[slot.slotId as keyof typeof models]??flash;
     slot.locked=true;
   }
@@ -86,6 +112,11 @@ export async function firstRun(local:string,record:string,trial:Trial) {
     console.log(line);
   };
   const send=globalThis.fetch;
+  let freeCalls=0, freeReceipts=0;
+  const dispatch=free?freeTransport(config.providers[0],send,localFreeRate,event=>{
+    freeReceipts++;
+    log({...event,event:'free-receipt'});
+  }):send;
   globalThis.fetch=async(input,init)=>{
     const body=typeof init?.body==='string'?JSON.parse(init.body):undefined;
     if(init?.method!=='POST'||!config.models.some(m=>m.modelId===body?.model))throw Error('Unregistered transport');
@@ -93,7 +124,8 @@ export async function firstRun(local:string,record:string,trial:Trial) {
       Array.isArray(m.content)?m.content.filter(c=>c.type==='image_url').length:0),0);
     const entry={event:'model',model:body.model,images,cap:body.max_tokens??body.max_completion_tokens??null,
       effort:body.reasoning_effort??body.thinking?.type??'default'};
-    const response=await send(input,{...init,redirect:'error'});
+    if(free)freeCalls++;
+    const response=await dispatch(input,{...init,redirect:'error'});
     log({...entry,status:response.status});
     return response;
   };
@@ -115,7 +147,8 @@ export async function firstRun(local:string,record:string,trial:Trial) {
   const revision=workspaceRevision(ws);
   const start=Date.now(),deadline=start+ttl;
   save(path.join(record,'registration.json'),{version:trial.version,taskId:task.id,name:trial.name,roles:rig,
-    check:trial.check,start,deadline,minutes:trial.minutes,initial:revision,inputs:trial.material,promptHash:hash(trial.prompt),
+    check:trial.check,start,deadline,minutes:trial.minutes,initial:revision,inputs:trial.material,editOnly:trial.editOnly,
+    requiredCreations:trial.requiredCreations,promptHash:hash(trial.prompt),
     mode:'auto',entry:'runTaskTurn',policy:'turbo',fallback:false});
   const stop=()=>{void engine.abortTaskRun(task.id);};
   process.once('SIGINT',stop);
@@ -128,28 +161,29 @@ export async function firstRun(local:string,record:string,trial:Trial) {
     const board=done.runtime;
     const summary=usage(done);
     const original=manifest(ws);
-    const changed=Object.entries(original).filter(([p,h])=>trial.material[p]!==h);
-    const altered=Object.keys(trial.material).filter(k=>original[k]!==trial.material[k]);
+    const {valid,changed,altered}=submissionDelta(trial.material,original,trial.editOnly,trial.requiredCreations);
     const users=done.stream.filter(m=>m.kind==='user').length;
     const final=workspaceRevision(ws);
     const chosen=done.delivery?.candidates.find(c=>c.id===done.delivery?.selected);
     const unresolved=db.runs.unknown(board.runId);
     const published=!!(board.state==='Completed'&&board.publishedRevision===final&&chosen?.passed&&
-      chosen.workspaceRevision===final&&done.delivery?.published&&users===1&&changed.length&&!altered.length);
+      chosen.workspaceRevision===final&&done.delivery?.published&&users===1&&valid);
     const calls=done.ledger.filter(e=>e.type==='usage').map(e=>({operation:e.operation,model:e.modelId,identity:e.responseModels,
-      role:e.slotId,input:e.inputTokens,output:e.outputTokens,tokens:e.tokens,ms:e.latencyMs,unknown:e.outcomeUnknown}));
+      role:e.slotId,input:e.inputTokens,cached:e.cachedInputTokens,cacheCreated:e.cacheCreationTokens,output:e.outputTokens,tokens:e.tokens,ms:e.latencyMs,unknown:e.outcomeUnknown}));
     const checked=!trial.check||chosen?.evidence.some(e=>e.kind==='command'&&e.command===projectCheckName&&e.ok&&e.exitCode===0);
     const admitted=published&&!!checked&&closed<=deadline&&!summary.identityUnconfirmed&&!unresolved.length&&
+      (!free||(freeReceipts===freeCalls&&freeReceipts>0))&&
       calls.every(c=>c.model&&allowed.includes(c.model)&&!c.unknown);
     const submission=path.join(record,'submission');
     fs.cpSync(ws,submission,{recursive:true,errorOnExist:true,force:false,mode:fs.constants.COPYFILE_FICLONE});
     if(JSON.stringify(manifest(submission))!==JSON.stringify(original))throw Error('Submission copy mismatch');
     const audit={taskId:task.id,runId:board.runId,start,deadline,closed,elapsed:closed-start,admitted,published,checked,
       path:board.executionPath,mode:board.mode,users,roles:board.assignments,usage:summary,unresolved,calls,
-      state:board.state,hash:final,inventory:original,changed:changed.map(([file])=>file),altered,
+      state:board.state,hash:final,inventory:original,changed,altered,
       errors:board.errors.map(e=>e.cause),questions:done.brief.openQuestions.length,
       candidates:done.delivery?.candidates.map(c=>({id:c.id,passed:c.passed,wave:c.wave,reviewer:c.reviewer,
-        revision:c.workspaceRevision,evidence:c.evidence.map(e=>({id:e.id,kind:e.kind,ok:e.ok,digest:e.digest}))}))};
+        revision:c.workspaceRevision,evidence:c.evidence.map(e=>({id:e.id,kind:e.kind,ok:e.ok,digest:e.digest,
+          measurement:e.measurement,durationMs:e.durationMs}))}))};
     save(path.join(record,'frozen.json'),audit);
     log({event:'frozen',admitted,published,users,state:board.state,elapsed:closed-start,files:changed.length,usage:summary});
   } finally {

@@ -145,7 +145,7 @@ it('records an auditable ledger tool event for a real tool execution and counts 
         appendAuditEvent: vi.fn(),
         getPolicyRules: () => [],
         getSettings: () => ({ activePermissionTier: 'turbo' }),
-        runs: { begin: vi.fn(), settle: vi.fn() },
+        runs: { begin: vi.fn(), settle: vi.fn(), get: vi.fn() },
       },
       vault: { redact: (text: string) => text },
       activeRuns: new Map([[task.id, { rules: [], checkpoint: async () => undefined }]]),
@@ -195,6 +195,24 @@ it('records an auditable ledger tool event for a real tool execution and counts 
     expect(task.ledger.filter((event) => event.type === 'tool')).toHaveLength(1);
     expect(runtime.db.appendAuditEvent).toHaveBeenCalledTimes(1);
 
+    // A reasoning-only response has not performed any work. Its replay
+    // lacks private model data and must lead to the same next request.
+    const afterEmpty = async (reasoning:string) => {
+      const requests:unknown[]=[];
+      replies.push({...toolReply,res:{...toolReply.res,toolCalls:[],reasoning,truncatedInReasoning:true}},doneReply);
+      await runAgentToolLoop.call({...runtime,
+        completeForSlot:async (...args:unknown[])=>{
+          requests.push(structuredClone((args[3] as {messages:unknown[]}).messages));
+          return replies.shift();
+        },
+      } as unknown as AgentRuntime,{...params,changes:new WorkspaceChanges(dir),touchedFiles:new Set<string>()});
+      expect(requests).toHaveLength(2);
+      return requests[1];
+    };
+    const replayable=await afterEmpty('PRIVATE_REASONING_SENTINEL');
+    expect(replayable).toEqual(await afterEmpty(''));
+    expect(JSON.stringify(replayable)).not.toMatch(/150 字|PRIVATE_REASONING_SENTINEL|完成内部设计推演/);
+    expect(task.ledger.filter((event) => event.type === 'tool')).toHaveLength(1);
     render(<RunHistory task={task} />);
     expect(screen.getByText(/工具 1/)).toBeInTheDocument();
     expect(screen.getByText(/write_file · 写入文件：app.js/)).toBeInTheDocument();

@@ -1736,9 +1736,12 @@ describe('Frankenstein Full Agentic Workflow (完全体)', () => {
           const allText = req.messages
             .map((m) => (typeof m.content === 'string' ? m.content : ''))
             .join('\n');
-          if (allText.includes('耗尽了单步输出预算')) {
-            sawNudgeMessage = true;
-          }
+          sawNudgeMessage = allText.includes('没有返回可执行的工具调用或正文') &&
+            allText.includes('不要重复已经完成的操作') &&
+            !allText.includes('耗尽了单步输出预算') &&
+            !allText.includes('已完成内部设计推演') &&
+            !allText.includes('150 字') &&
+            !allText.includes('正在详细推演所有模块结构与坐标布局');
           sendSseDelta(res, {
             tool_calls: [
               {

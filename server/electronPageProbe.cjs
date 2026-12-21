@@ -3,6 +3,7 @@
 
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const http = require('node:http');
 const path = require('node:path');
 
@@ -17,6 +18,25 @@ if (!specPath || !fs.existsSync(specPath)) {
   process.exit(1);
 }
 
+// The Electron launcher may itself be a child of the workbench. A detached
+// browser cannot rely on process.ppid or on a timer in the workbench after
+// an interrupted run. Signal 0 only checks existence, it sends no signal.
+const ownerPid = Number(process.env.FRANKENSTEIN_PROBE_OWNER);
+if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+  delete process.env.FRANKENSTEIN_PROBE_OWNER;
+  const started = performance.now();
+  setInterval(() => {
+    // The caller already stops probes within 60 seconds. Also cover PID
+    // reuse or a platform where checking the owner is unavailable.
+    if (performance.now() - started > 65000) return app.exit(3);
+    try {
+      process.kill(ownerPid, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') app.exit(3);
+    }
+  }, 750).unref();
+  process.stdout.once('error', () => app.exit(3));
+}
 const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
 const workspaceRoot = fs.realpathSync(spec.workspacePath);
 const entryPath = (spec.entryPath || 'index.html').replace(/^\/+/, '');
@@ -45,6 +65,7 @@ const MIME = {
   '.ttf': 'font/ttf',
 };
 
+const loaded = new Set();
 const notFoundPaths = [];
 const consoleErrors = [];
 const consoleWarnings = [];
@@ -81,6 +102,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       'content-type': MIME[ext] || 'application/octet-stream',
       'cache-control': 'no-store',
+    });
+    const asset=path.relative(workspaceRoot,target).split(path.sep).join('/');
+    res.once('finish',()=>{
+      if (req.method==='GET' && loaded.size<64 && asset.length<=200) loaded.add(asset);
     });
     fs.createReadStream(target).pipe(res);
   } catch (err) {
@@ -132,25 +157,58 @@ function sampleBitmapDiversity(nativeImage) {
 
 // Only the isolated host script can yield actions. The hidden page never
 // receives a bridge, a debugging endpoint or access to the user's desktop.
-async function drivePage(contents, code) {
+async function drivePage(contents, code, recordFrame, memory) {
   const evaluate = code => contents.executeJavaScriptInIsolatedWorld(990, [{code}]);
   const channel = contents.debugger;
-  channel.attach('1.3');
+  const attach=!channel.isAttached();
+  if (attach) channel.attach('1.3');
   try {
     await channel.sendCommand('Page.enable');
     await channel.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
     await channel.sendCommand('Page.setInterceptFileChooserDialog',{enabled:true});
     const inside = p => Array.isArray(p) && p.length === 2 &&
       p.every((v,i)=>Number.isFinite(v) && v >= 0 && v < (i ? viewportHeight : viewportWidth));
-    const mouse = (type,[x,y],pressed) => channel.sendCommand('Input.dispatchMouseEvent',{
-      type, x, y, buttons: pressed ? 1 : 0, button: type === 'mouseMoved' && !pressed ? 'none' : 'left',
-      clickCount: type === 'mouseMoved' ? 0 : 1,
-    });
     let next=await evaluate(code);
     for (let i=0; !next.done; i++) {
       if (i >= 12) throw Error('Too many input steps');
-      const {act, value, from, to}=next.value;
-      if (act === 'key' && typeof value === 'string' &&
+      const {act, value, from, to, dy, holdMs, button='left', modifiers=[]}=next.value;
+      if(holdMs!==undefined&&(act!=='key'||!Number.isInteger(holdMs)||holdMs<50||holdMs>2500||
+        typeof value!=='string'||!/^(?:Arrow(?:Left|Right|Up|Down)| |[A-Za-z0-9])$/.test(value)))
+        throw Error('Unsupported key hold');
+      // The page driver supplies names only. Restrict modifiers to this
+      // mouse gesture, without dispatching OS or browser keyboard shortcuts.
+      const mask={Alt:1,Control:2,Meta:4,Shift:8};
+      const buttons={left:1,right:2,middle:4};
+      if(typeof button!=='string'||!Object.hasOwn(buttons,button)||
+        !Array.isArray(modifiers)||modifiers.length>4||
+        !modifiers.every(k=>typeof k==='string'&&Object.hasOwn(mask,k))||
+        new Set(modifiers).size!==modifiers.length||
+        ((button!=='left'||modifiers.length)&&!['click','drag'].includes(act)))
+        throw Error('Unsupported pointer options');
+      const mouse = (type,[x,y],pressed) => channel.sendCommand('Input.dispatchMouseEvent',{
+        type,x,y,modifiers:modifiers.reduce((bits,k)=>bits|mask[k],0),
+        buttons:pressed?buttons[button]:0,button:type==='mouseMoved'&&!pressed?'none':button,
+        clickCount:type==='mouseMoved'?0:1,
+      });
+      if (act === 'restoreExport') {
+        // Only fixed-format data from this probe. Never forward the URL,
+        // filenames, or the preview in place of the complete blob.
+        const fixture = await memory.restore();
+        next=await evaluate('globalThis.__frankWalk.next('+JSON.stringify(fixture)+')');
+        continue;
+      }
+      if (['click','doubleClick','key'].includes(act)) memory.started=true;
+      if (act === 'capture') {
+        await recordFrame(next.value.step);
+      } else if (act === 'insertText' && typeof value === 'string' && value.length <= 320 && !value.includes('\0')) {
+        await channel.sendCommand('Input.insertText',{text:value});
+      } else if (act === 'key' && typeof value === 'string' &&
+          /^(?:(?:Control|Meta)\+(?:Shift\+)?z|Control\+y)$/.test(value)) {
+        const letter=value.slice(-1);
+        const modifiers=(value.startsWith('Control+')?2:4) | (value.includes('Shift+')?8:0);
+        const key={key:letter,code:'Key'+letter.toUpperCase(),modifiers,windowsVirtualKeyCode:letter.toUpperCase().charCodeAt(0)};
+        for(const type of ['rawKeyDown','keyUp'])await channel.sendCommand('Input.dispatchKeyEvent',{type,...key});
+      } else if (act === 'key' && typeof value === 'string' &&
           /^(?:Enter|Escape|Backspace|Tab|Delete|Arrow(?:Left|Right|Up|Down)| |[A-Za-z0-9])$/.test(value)) {
         const names = {Enter:13,Escape:27,Backspace:8,Tab:9,Delete:46,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,' ':32};
         const windowsVirtualKeyCode=names[value] || value.toUpperCase().charCodeAt(0);
@@ -159,8 +217,17 @@ async function drivePage(contents, code) {
         const key={key:value, code, windowsVirtualKeyCode};
         await channel.sendCommand('Input.dispatchKeyEvent',{type:'keyDown',...key,
           ...(value.length===1 ? {text:value} : value==='Enter' ? {text:'\r'} : {})});
-        await channel.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',...key});
-      } else if (['click','drag','hover'].includes(act) && inside(from) && (act!=='drag'||inside(to))) {
+        try {
+          if(holdMs)await sleep(holdMs);
+        } finally {
+          await channel.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',...key});
+        }
+      } else if (act==='wheel' && inside(from) && Number.isInteger(dy) && dy!==0 && Math.abs(dy)<=1200) {
+        await mouse('mouseMoved',from,false);
+        await channel.sendCommand('Input.dispatchMouseEvent',{
+          type:'mouseWheel',x:from[0],y:from[1],deltaX:0,deltaY:dy,
+        });
+      } else if (['click','doubleClick','drag','hover'].includes(act) && inside(from) && (act!=='drag'||inside(to))) {
         await mouse('mouseMoved',from,false);
         await sleep(45);
         if (act!=='hover') {
@@ -170,13 +237,19 @@ async function drivePage(contents, code) {
             await sleep(22);
           }
           await mouse('mouseReleased',act==='drag'?to:from,false);
+          if (act==='doubleClick') {
+            for (const type of ['mousePressed','mouseReleased'])
+              await channel.sendCommand('Input.dispatchMouseEvent',{
+                type,x:from[0],y:from[1],button:'left',buttons:type==='mousePressed'?1:0,clickCount:2
+              });
+          }
         }
       } else throw Error('Unsupported input step');
       next=await evaluate('globalThis.__frankWalk.next()');
     }
     return next.value;
   } finally {
-    if (channel.isAttached()) channel.detach();
+    if (attach && channel.isAttached()) channel.detach();
   }
 }
 
@@ -220,7 +293,46 @@ app.whenReady().then(async () => {
     const session = win.webContents.session;
     session.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
     session.setPermissionCheckHandler(() => false);
-    session.on('will-download', event => event.preventDefault());
+    const previews = [];
+    const exports = [];
+    let savedText = null;
+    const memory = {
+      started:false,
+      async restore() {
+        if(previews.length)await Promise.race([Promise.all(previews),sleep(1000)]);
+        return savedText;
+      }
+    };
+    session.on('will-download', (event,item) => {
+      event.preventDefault();
+      if(!spec.driveInput||exports.length>=3)return;
+      const record={blocked:true,file:item.getFilename().slice(0,160),mime:item.getMimeType().slice(0,120),bytes:item.getTotalBytes()};
+      exports.push(record);
+      // No path, redirect, page script or external address can be supplied.
+      // Expired blobs stay unverified. Never allow a download to complete.
+      const url=item.getURL();
+      const prefix='blob:'+allowed+'/';
+      if(exports.length>1||!url.startsWith(prefix)||!/^[\da-f-]{36}$/i.test(url.slice(prefix.length))||
+         record.bytes<=0||record.bytes>262144||!/^application\/json\b|^text\/(?:plain|csv)\b/i.test(record.mime))return;
+      const replayable=memory.started;
+      previews.push((async()=>{
+        const code='fetch('+JSON.stringify(url)+',{redirect:"error"}).then(r=>r.ok?r.text():null).catch(()=>null)';
+        const raw=await win.webContents.executeJavaScriptInIsolatedWorld(991,[{code}]);
+        if(typeof raw!=='string'||Buffer.byteLength(raw)!==record.bytes)return;
+        const mime=record.mime.split(';')[0].trim().toLowerCase();
+        const format=mime==='application/json'?'json':mime==='text/csv'?'csv':mime==='text/plain'?'txt':null;
+        if(replayable&&format)savedText={format,value:raw};
+        record.preview=raw.slice(0,1200);
+        record.truncated=raw.length>1200;
+        if(/^application\/json\b/i.test(record.mime)){
+          try {
+            const json=JSON.parse(raw);
+            record.json=true;
+            if(json&&typeof json==='object')record.keys=Object.keys(json).slice(0,16).map(k=>k.slice(0,60));
+          } catch {record.json=false;}
+        }
+      })().catch(()=>{}));
+    });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', event => event.preventDefault());
     session.webRequest.onBeforeRequest((details, reply) => {
@@ -251,15 +363,22 @@ app.whenReady().then(async () => {
       loadErrors.push(`code=${code} ${desc} (${url})`);
     });
 
-    win.webContents.on('dom-ready', () => {
-      void win.webContents
-        .executeJavaScript(
-          `window.__probeErrors = window.__probeErrors || [];
-           window.addEventListener('error', (e) => window.__probeErrors.push(e.message || String(e.error || 'error')));
-           window.addEventListener('unhandledrejection', (e) => window.__probeErrors.push(String(e.reason || 'unhandledrejection')));`,
-        )
-        .catch(() => {});
+    // Observe the runtime before loading any document scripts. Page code
+    // cannot replace the host's error collection or clear it on startup.
+    // A fresh hidden window may have no renderer yet. Runtime.enable waits
+    // for one. Create that context without loading the candidate.
+    await win.loadURL('about:blank');
+    const channel=win.webContents.debugger;
+    const exceptions=new Map();
+    channel.attach('1.3');
+    channel.on('message',(_event,method,params)=>{
+      if (method==='Runtime.exceptionRevoked') exceptions.delete(params.exceptionId);
+      if (method!=='Runtime.exceptionThrown'||exceptions.size>=30) return;
+      const info=params.exceptionDetails;
+      const message=info.exception?.description ?? info.exception?.value ?? info.text;
+      exceptions.set(info.exceptionId,String(message||'Uncaught exception').slice(0,400));
     });
+    await channel.sendCommand('Runtime.enable');
 
     await win.loadURL(`http://127.0.0.1:${port}/${entryPath}`);
     await sleep(waitMs);
@@ -278,13 +397,32 @@ app.whenReady().then(async () => {
       };
     })()`);
 
+    // The isolated script can request a frame by step number only. The
+    // renderer never receives file paths or a handle to the host capture.
+    const recordFrame = async step => {
+      const frames = result.moments ??= [];
+      if (!spec.screenshotAbsPath || !Number.isInteger(step) || step < 2 || step >= 12 ||
+          frames.length >= 2 || step <= (frames.at(-1)?.step ?? 0)) throw Error('Invalid capture step');
+      const shot = {};
+      await capture(shot, path.join(path.dirname(spec.screenshotAbsPath),randomUUID()+'.png'));
+      frames.push({step, screenshot:shot.screenshotSaved, reviewPreview:shot.reviewPreview, image:shot.image});
+    };
+    // Determine which global names belong to the browser in a separate
+    // JS world. Getters and scripts from the tested page never run there.
+    const runInPage = async (script,userGesture=false) => {
+      const keys = await win.webContents.executeJavaScriptInIsolatedWorld(992,[{
+        code: '(() => {const keys=new Set(); for(let o=window;o;o=Object.getPrototypeOf(o)) ' +
+          'for(const key of Object.getOwnPropertyNames(o)) keys.add(key);return [...keys]})()'
+      }]);
+      return win.webContents.executeJavaScript('(async (hostBrowserKeys) => { ' + script + ' })(' + JSON.stringify(keys) + ')', userGesture);
+    };
     if (spec.evalScript && typeof spec.evalScript === 'string') {
       try {
         const code = '(async () => { '+spec.evalScript+' })()';
-        const evalPromise = spec.driveInput && spec.isolatedWorld ? drivePage(win.webContents,code)
+        const evalPromise = spec.driveInput && spec.isolatedWorld ? drivePage(win.webContents,code,recordFrame,memory)
           : spec.isolatedWorld
           ? win.webContents.executeJavaScriptInIsolatedWorld(990, [{ code }], true)
-          : win.webContents.executeJavaScript(code, true);
+          : runInPage(spec.evalScript,true);
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('evalScript timed out after 20s')), 20000),
         );
@@ -298,35 +436,93 @@ app.whenReady().then(async () => {
     result.viewport = await win.webContents.executeJavaScriptInIsolatedWorld(990, [{
       code: '({width:window.innerWidth,height:window.innerHeight})',
     }]);
-    const nativeImage = await win.webContents.capturePage();
-    result.screenshotTiming = result.evalError ? 'after-eval-error'
-      : spec.evalScript ? 'after-eval' : 'after-load';
-    result.visualCheck = sampleBitmapDiversity(nativeImage);
+    async function capture(shot, filename) {
+      const nativeImage = await win.webContents.capturePage();
+      shot.screenshotTiming = shot.evalError ? 'after-eval-error'
+        : spec.evalScript || spec.replay ? 'after-eval' : 'after-load';
+      shot.visualCheck = sampleBitmapDiversity(nativeImage);
 
-    if (spec.screenshotAbsPath) {
-      fs.mkdirSync(path.dirname(spec.screenshotAbsPath), { recursive: true });
-      const png = nativeImage.toPNG();
-      result.image = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
-      fs.writeFileSync(spec.screenshotAbsPath, png);
-      result.screenshotSaved = spec.screenshotAbsPath;
-      // Optional review copy only in the host's private evidence directory.
-      // The original PNG remains authoritative at the measured resolution.
-      if (spec.reviewPreview && (png.length > 524288 || Math.max(result.image.width, result.image.height) > 4096)) {
-        const size = nativeImage.getSize();
-        const scale = Math.min(1, 1600 / Math.max(size.width, size.height));
-        const preview = scale < 1 ? nativeImage.resize({width: Math.round(size.width * scale),
-          height: Math.round(size.height * scale), quality: 'best'}) : nativeImage;
-        const bytes = preview.toJPEG(90);
-        if (bytes.length && (bytes.length < png.length || scale < 1)) {
-          fs.writeFileSync(spec.screenshotAbsPath + '.review.jpg', bytes, {flag:'wx', mode:0o600});
-          result.reviewPreview = true;
+      if (filename) {
+        fs.mkdirSync(path.dirname(filename), { recursive: true });
+        const png = nativeImage.toPNG();
+        shot.image = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+        fs.writeFileSync(filename, png);
+        shot.screenshotSaved = filename;
+        // Optional review copy only in the host's private evidence directory.
+        // The original PNG remains authoritative at the measured resolution.
+        if (spec.reviewPreview && (png.length > 524288 || Math.max(shot.image.width, shot.image.height) > 4096)) {
+          const size = nativeImage.getSize();
+          const scale = Math.min(1, 1600 / Math.max(size.width, size.height));
+          const preview = scale < 1 ? nativeImage.resize({width: Math.round(size.width * scale),
+            height: Math.round(size.height * scale), quality: 'best'}) : nativeImage;
+          const bytes = preview.toJPEG(90);
+          if (bytes.length && (bytes.length < png.length || scale < 1)) {
+            fs.writeFileSync(filename + '.review.jpg', bytes, {flag:'wx', mode:0o600});
+            shot.reviewPreview = true;
+          }
         }
       }
     }
 
-    result.pageErrors = await win.webContents
-      .executeJavaScript('window.__probeErrors || []')
-      .catch(() => []);
+    if (spec.replay) {
+      // A CDP handle keeps the iterator out of window and the capture
+      // destinations out of the page. Only the host chooses file paths.
+      result.replayFrames = [];
+      try {
+        const unwrap = ({result, exceptionDetails}) => {
+          if (exceptionDetails) throw Error(exceptionDetails.exception?.description ||
+            exceptionDetails.exception?.value || exceptionDetails.text);
+          return result;
+        };
+        const handle = unwrap(await channel.sendCommand('Runtime.evaluate', {
+          expression: spec.replay.iterator, returnByValue: false,
+        }));
+        if (!handle?.objectId) throw Error('无法启动回放');
+        const next = async () => unwrap(await channel.sendCommand('Runtime.callFunctionOn', {
+          objectId: handle.objectId, functionDeclaration: 'function(){return this.next()}',
+          awaitPromise: true, returnByValue: true,
+        })).value;
+        for (let i = 0; i < spec.replay.count; i++) {
+          const sample = await next();
+          if (sample?.done !== false) throw Error('回放提前结束');
+          await sleep(40);
+          const shot = {evalResult: sample.value};
+          await capture(shot, i ? path.join(path.dirname(spec.screenshotAbsPath), randomUUID() + '.png')
+            : spec.screenshotAbsPath);
+          result.replayFrames.push(shot);
+        }
+        const tail = await next();
+        if (tail?.done !== true) throw Error('回放未正常结束');
+        result.playback = tail.value;
+        await sleep(40);
+      } catch (err) {
+        result.evalError = String(err).slice(0, 600);
+      }
+    } else {
+      await capture(result, spec.screenshotAbsPath);
+      // Only observe the app after the isolated input trace and screenshot
+      // have been collected. Reading app state cannot certify the UI check.
+      if (spec.driveInput && spec.isolatedWorld && spec.afterInput && result.evalResult?.complete) {
+        const {method, script} = spec.afterInput;
+        try {
+          const rows = await Promise.race([
+            runInPage(script),
+            sleep(3000).then(() => { throw Error('state read timed out'); }),
+          ]);
+          if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.method !== method ||
+              typeof rows[0].ok !== 'boolean' || JSON.stringify(rows[0]).length > 4000)
+            throw Error('invalid state reading');
+          result.readout = rows[0];
+        } catch (error) {
+          result.readout = {method, ok:false, error:String(error).slice(0,240)};
+        }
+      }
+    }
+    if(previews.length)await Promise.race([Promise.all(previews),sleep(1000)]);
+    if(exports.length)result.exports=exports;
+    result.loaded=[...loaded];
+    result.pageErrors = [...exceptions.values()];
+    if (channel.isAttached()) channel.detach();
 
     result.ok =
       loadErrors.length === 0 &&
@@ -338,7 +534,7 @@ app.whenReady().then(async () => {
     loadErrors.push(err instanceof Error ? err.message : String(err));
   } finally {
     server.close();
-    console.log(`PROBE_RESULT_JSON:${JSON.stringify(result)}`);
-    app.quit();
+    // Give the pipe time to flush large observations before shutting down.
+    process.stdout.write('\nPROBE_RESULT_JSON:' + JSON.stringify(result) + '\n', () => app.quit());
   }
 });

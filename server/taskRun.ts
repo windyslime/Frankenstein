@@ -1,4 +1,5 @@
 import { Budget } from './budget';
+import { ProviderUnavailable } from './failures';
 import type { PolicyRuleItem, TaskRecord } from '../src/types/domain';
 
 function deferred<T>() {
@@ -16,6 +17,21 @@ export class TaskRun {
   waitingForPermission = false;
   rules?: PolicyRuleItem[];
   readonly budget: Budget;
+  // Local to this live turn. Explicit recovery gets a new TaskRun. Calls
+  // already in flight must settle and can then be replayed from the journal.
+  private deferredProviders = new Map<string, ProviderUnavailable>();
+
+  deferProvider(id: string, name: string, status?: number) {
+    const reason = status === 402 ? ' 服务商余额不足或拒绝计费（HTTP 402）。' : ' 暂无可用账号。';
+    const issue = new ProviderUnavailable(name + reason + '已保存已完成的操作，恢复渠道后可以继续。');
+    this.deferredProviders.set(id, issue);
+    return issue;
+  }
+
+  checkProvider(id: string) {
+    const issue = this.deferredProviders.get(id);
+    if (issue) throw issue;
+  }
 
   private timer?: ReturnType<typeof setTimeout>;
   private expired = false;

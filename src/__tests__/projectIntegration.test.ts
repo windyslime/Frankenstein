@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {afterEach,expect,it} from 'vitest';
 import {Snapshots} from '../../server/snapshots';
-import {refineBuild,readFindings} from '../../server/projectIntegration';
+import {refineBuild,readFindings,minimumReworkTime} from '../../server/projectIntegration';
 import type {Candidate} from '../../server/tournament';
 
 const close:(()=>void)[]=[];
@@ -99,4 +99,105 @@ it('reserves enough time for independent verification and factors in observed co
   expect(t.walk).toBeGreaterThanOrEqual(t.inspect);
   expect(developmentTime(3600000,false,{}).check).toBeLessThan(t.check);
   expect(developmentTime(60000,false,{}).edit).toBeGreaterThan(60000);
+});
+
+const throughput=(value:number)=>({
+  id:'samples-v2',label:'items/second',samples:8,direction:'max' as const,value,feedback:'checked'
+});
+
+it('keeps the best fully checked measurement rather than the last polish, including ties and absent observations',async()=>{
+  for(const tail of [throughput(1),throughput(20),undefined,{...throughput(30),samples:7},{...throughput(30),id:'other'}]){
+    const {options}=fixture();
+    const result=await refineBuild({...options,rounds:2,observe:async c=>({
+      failures:0,blocking:0,feedback:'improve',reviewed:true,
+      measurement:read(c)==='v0'?throughput(3):read(c)==='v1'?throughput(20):tail
+    })});
+    expect(read(result)).toBe('v1');
+  }
+});
+
+it('repairs correctness before maximizing a verified objective and respects lower-is-better costs',async()=>{
+  const {options}=fixture();
+  const result=await refineBuild({...options,rounds:3,observe:async c=>({
+    failures:read(c)==='v0'?1:0,blocking:read(c)==='v3'?1:0,feedback:'improve',reviewed:true,
+    measurement:{...throughput([1,20,17,5][Number(read(c)[1])]),direction:'min' as const}
+  })});
+  expect(read(result)).toBe('v2');
+});
+
+it('does not admit another unchanged verification when no check and blind decision fit',()=>{
+  const observed={check:85000,inspect:60000,walk:27000,edit:400000};
+  expect(minimumReworkTime(true,observed,145000)).toBeGreaterThan(230000);
+  // Missing evidence can be addressed without a full code rewrite.
+  expect(minimumReworkTime(true,observed,145000)).toBeLessThan(400000);
+  expect(minimumReworkTime(false,{},0)).toBeLessThan(minimumReworkTime(true,{},0));
+});
+
+it('directs a follow-up check to actual changed files, including the last permitted pass', async()=>{
+  const {options}=fixture();
+  const seen:string[][]=[];
+  await refineBuild({...options,rounds:2,observe:async(_candidate,pass,_revision,_final,changed)=>{
+    seen.push(changed);
+    return {failures:0,blocking:0,feedback:pass<2?'improve':''};
+  },edit:async(dir,_message,pass)=>{
+    fs.writeFileSync(path.join(dir,pass===1?'helper.js':'app.js'),'new-'+pass);
+    return {...options.initial,dir};
+  }});
+  expect(seen).toEqual([[],['helper.js'],['app.js']]);
+});
+
+it('preserves blind reviewer timings but reserves all serial checks for the same revision',async()=>{
+  const {reviewTime,developmentTime}=await import('../../server/projectIntegration');
+  const report={id:'one',reviewDurationMs:92000};
+  const events=[
+    {type:'usage',runId:'r',operation:'history/one',latencyMs:30000},
+    {type:'usage',runId:'r',operation:'regression/one',latencyMs:140000},
+    {type:'usage',runId:'r',operation:'blind/one/supplement',latencyMs:20000},
+    {type:'usage',runId:'r',operation:'history/one-plus',latencyMs:99000},
+    {type:'usage',runId:'old',operation:'history/one',latencyMs:70000},
+    {type:'state',runId:'r',operation:'regression/one',latencyMs:30000},
+  ] as const;
+  const elapsed=reviewTime(events,'r',report);
+  expect(elapsed).toBe(262000);
+  expect(report.reviewDurationMs).toBe(92000);
+  expect(reviewTime([],'r',report)).toBe(92000);
+  expect(reviewTime(events,'r')).toBe(0);
+  expect(developmentTime(900000,true,{},elapsed).edit)
+    .toBeGreaterThan(developmentTime(900000,true,{}).edit+120000);
+});
+
+it('prefers complete review over an earlier interrupted observation with the same verified metric',async()=>{
+  const {options}=fixture();
+  const result=await refineBuild({...options,rounds:1,observe:async (_c,i)=>({
+    failures:0,blocking:0,reviewed:i>0,measurement:throughput(20),feedback:'improve'
+  })});
+  expect(read(result)).toBe('v1');
+});
+
+it('allows a correction of a broken build with room for one verified handoff but not another optional review',async()=>{
+  const {developmentTime}=await import('../../server/projectIntegration');
+  const {options,inspected}=fixture();
+  const gate=developmentTime(2400000,false,{check:34000,inspect:169000,edit:86000},122000);
+  expect(gate.repair).toBeGreaterThanOrEqual(34000+86000+122000);
+  expect(gate.repair).toBeLessThan(gate.edit);
+  const remaining=Math.floor((gate.repair+gate.edit)/2);
+  const can=(stage:keyof typeof gate)=>remaining>gate[stage];
+  const result=await refineBuild({...options,admit:can});
+  expect(read(result)).toBe('v1');
+  expect(inspected).toEqual(['v0','v1']);
+  const optional=await refineBuild({...options,admit:can,observe:async()=>({failures:0,blocking:0,feedback:'wording'})});
+  expect(read(optional)).toBe('v0');
+});
+
+it('can start with a verified failure of these exact bytes and still checks all newly edited bytes',async()=>{
+  const {workspaceRevision}=await import('../../server/snapshots');
+  for (const stale of [false,true]) {
+    const {options,inspected,initial}=fixture();
+    const priorFailure={revision:workspaceRevision(initial.dir),check:{failures:1,blocking:0,feedback:'previous runtime failure'}};
+    if(stale)fs.writeFileSync(path.join(initial.dir,'helper.js'),'changed');
+    const result=await refineBuild({...options,priorFailure});
+    expect(inspected).toEqual(stale?['v0','v1']:['v1']);
+    expect(result.operations).toEqual(['app.js',stale?'call mismatch':'previous runtime failure']);
+    expect(read(result)).toBe('v1');
+  }
 });

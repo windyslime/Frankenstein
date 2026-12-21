@@ -20,7 +20,7 @@ import { qualifies } from '../../server/evidence';
 import { requirementIntegrityOk } from '../../server/requirementHistory';
 import type { TaskRecord } from '../types/domain';
 
-type Call = { name: string; args: Record<string, unknown> };
+type Call = { name: string; args: Record<string, unknown>; wire?: string };
 type ToolSchema = { name: string; parameters: { properties: Record<string, { enum?: string[] }> } };
 type Query = {
   checks: string[];
@@ -41,6 +41,7 @@ let root: string, ws: string, db: FrankensteinDatabase, runtime: FrankensteinOrc
 let server: http.Server;
 let calls: Query[], commands: string[];
 let respond: (q: Query) => Call[] | string;
+let rejectRequest: ((q: Query) => boolean) | undefined;
 function put(name: string, content: string) {
   const target = path.join(ws, name);
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -77,6 +78,7 @@ beforeEach(async () => {
   put('clamp.js', 'module.exports = n => n;\n');
   calls = [];
   commands = [];
+  rejectRequest = undefined;
   respond = (query) =>
     query.tools.includes('write_file')
       ? [write('clamp.js', fixed), write('clamp.test.js', testCode)]
@@ -100,16 +102,21 @@ beforeEach(async () => {
         tools: schemas.map((t) => t.name),
       };
       calls.push(q);
+      if (rejectRequest?.(q)) {
+        res.writeHead(402, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({error:{message:'billing'}}));
+        return;
+      }
       const reply = respond(q);
       const delta =
         typeof reply === 'string'
           ? { content: reply }
           : {
-              tool_calls: reply.map(({ name, args }, index) => ({
+              tool_calls: reply.map(({ name, args, wire }, index) => ({
                 id: 'tool-' + index,
                 index,
                 type: 'function',
-                function: { name, arguments: JSON.stringify(args) },
+                function: { name, arguments: wire ?? JSON.stringify(args) },
               })),
             };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -901,7 +908,17 @@ it('never replaces an existing suite with an easier one while asked to add tests
   expect(fs.readFileSync(path.join(ws, 'clamp.test.js'), 'utf8')).toContain('preserved original test');
 });
 
-it('rejects a conflicting split, requests one correction and uses both completed parents for integration', async () => {
+it.each([[false,false], [true,false], [true,true]])('rejects a conflicting split, requests one correction and uses both completed parents for integration (all pinned %s, module tool %s)', async (pinned,native) => {
+  const primary = db.getModels()[0];
+  if (pinned) {
+    const slots = db.getRigSlots();
+    for (const slot of Object.values(slots)) {
+      slot.modelId = primary.id;
+      slot.locked = true;
+      slot.backupModelId = null;
+    }
+    db.saveRigSlots(slots);
+  }
   put('fee.js', 'exports.fee = () => 0;');
   put('total.js', "const clamp=require('./clamp'), {fee}=require('./fee'); module.exports=n=>n;");
   put('order.test.js', "const assert=require('node:assert/strict'); assert.equal(require('./total')(-5),3);");
@@ -935,6 +952,13 @@ it('rejects a conflicting split, requests one correction and uses both completed
       );
     if (sys.includes('工作台的主控')) {
       planCount++;
+      if(native) {
+        return [{name:'submit_module_plan',args:{
+          executionBrief:'所有结果同步返回。',
+          modules:sources.map((file,i)=>({file,contract:file,dependencies:i===2?sources.slice(0,2):
+            planCount===1&&i===0?['total.js']:[]})),
+        }}];
+      }
       return JSON.stringify({
         message: '分阶段执行',
         continueTask: true,
@@ -983,10 +1007,19 @@ it('rejects a conflicting split, requests one correction and uses both completed
   const task = (await run('协作修复 clamp.js、fee.js 和 total.js，运行 node --test。'))!;
   expect(planCount).toBe(2);
   const plans = calls.filter((c) => c.messages[0].content.includes('工作台的主控'));
-  expect(plans[1].messages.at(-1)?.content).toContain('文件范围冲突');
+  if(native)expect(plans[0].tools).toContain('submit_module_plan');
+  expect(plans[1].messages.at(-1)?.content).toContain(native?'循环依赖':'文件范围冲突');
   expect(task.delivery?.published, JSON.stringify(task.runtime?.errors)).toBe(true);
   expect(hasBoth).toBe(true);
-  expect(task.runtime?.nodes.map((n) => n.dependencies)).toEqual([[], [], ['n0', 'n1']]);
+  if (pinned) {
+    expect(calls.every(q => q.model === primary.modelId)).toBe(true);
+    expect(task.runtime?.warnings.some(w=>w.includes('独立上下文'))).toBe(true);
+    expect(calls.filter(q=>q.messages[0].content.includes('独立决策审查员'))).toHaveLength(1);
+    const blind = calls.filter(q=>q.messages[0].content.includes('独立盲审模型'));
+    expect(blind).toHaveLength(1);
+    expect(blind[0].messages.some(m=>m.role==='tool'||m.role==='assistant')).toBe(false);
+  }
+  expect(task.runtime?.nodes.map((n) => n.dependencies)).toEqual([[], [], native?['module-1','module-2']:['n0','n1']]);
   expect(
     calls.filter((c) => c.tools.includes('write_file') && !c.messages.some((m) => m.role === 'tool')),
   ).toHaveLength(3);
@@ -1864,10 +1897,10 @@ it('keeps the test summary at the end of a long verification log for a real repa
   const task = (await run('修复 clamp.js 的负数处理，运行 node --test。'))!;
   expect(task.runtime?.state).toBe('Completed');
   const proof = task.delivery?.candidates[0].evidence.find((e) => e.kind === 'command');
-  expect(proof?.truncated).toBe(true);
+  expect(proof?.truncated).toBe(false);
   expect(proof?.log).toContain('TAP version 13');
+  expect(proof?.log).toContain('x'.repeat(10000));
   expect(proof?.log).toContain('# pass 1');
-  expect(proof!.log.length).toBeLessThanOrEqual(8000);
 });
 
 it.each([
@@ -2096,7 +2129,22 @@ it('keeps the one-request path for a scoped change with every agent explicitly u
   expect(calls[0].model).toBe(db.getModels()[0].modelId);
 });
 
-it.each([false,true])('runs a pinned single-model engineering team through failed integration and a clean blind review, resume=%s',async(restart)=>{
+it.each([
+  [false,false,false,false,false,undefined],[true,false,false,false,false,undefined],[false,true,false,false,false,undefined],
+  [false,false,true,false,false,undefined],[false,true,false,true,false,undefined],[false,true,false,false,true,undefined],
+  [false,false,false,false,false,'read'],[false,true,false,true,false,'permissions'],[false,true,false,true,false,'locate'],
+  [false,false,false,false,false,'review'],[false,true,false,false,false,'measurement'],
+  [false,true,false,true,false,'mixed'],[false,true,false,false,false,'mixed-open'],
+  [false,true,false,true,false,'conflicting-edit'],[false,true,false,true,false,'unspecified-edit'],
+  [false,true,false,false,false,'revision-checks'],
+  [false,false,false,false,false,'diagnostic-frame'],
+] as const)('runs a pinned single-model engineering team through failed integration and a clean blind review, resume=%s edit=%s parallel=%s scoped=%s semantic=%s scenario=%s',async(restart,edit,parallel,scoped,semantic,scenario)=>{
+  const trials=scenario==='revision-checks';
+  const located=scenario==='diagnostic-frame';
+  const measured=scenario==='measurement'||trials;
+  const veto=scenario==='conflicting-edit'||scenario==='unspecified-edit';
+  const mixed=scenario==='mixed'||scenario==='mixed-open'||veto;
+  const outage=measured||mixed||located?undefined:scenario;
   const {buildProjectVerifier}=await import('../../server/projectVerifier');
   const [m]=db.getModels();
   db.saveModels([{...m,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:4}]);
@@ -2109,38 +2157,106 @@ it.each([false,true])('runs a pinned single-model engineering team through faile
   fs.rmSync(ws,{recursive:true,force:true});
   fs.mkdirSync(ws);
   db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
-  const text='从零开发完整命令行程序，创建 convert.js 和 units.js，负数输出零，其他输入保持原值。必须运行已登记的离线项目检查 project-check，禁用网络与浏览器。';
+  if(edit){
+    fs.writeFileSync(path.join(ws,'units.js'),'module.exports = n => -1;');
+    if(!mixed)fs.writeFileSync(path.join(ws,'convert.js'),'console.log("todo");');
+    fs.writeFileSync(path.join(ws,'guide.md'),'# 操作\n转换负数时输出 0。\n# 输入\n'+
+      '单位转换保持整数精度。'.repeat(90)+'\n# 输出\n'+'不要额外打印文字。'.repeat(90));
+  }
+  if(scoped)put('untouched.js','function NEVER_EXPOSE_UNRELATED(){}');
+  const text=(mixed?'按 guide.md 更新 units.js 并新建 convert.js，做成完整命令行程序。'+(scoped?'只能读取点名文件。':''):
+    semantic?'请把完整命令行程序的单位规则更新到 guide.md 规定的版本，两个原有入口 convert.js 与 units.js 同步处理。':scoped?'guide.md 是依据，convert.js 跟 units.js 一起对齐，只能读取点名文件。':edit?'按照 guide.md 改 convert.js 和 units.js。':'从零开发完整命令行程序，创建 convert.js 和 units.js，')+
+    '负数输出零，其他输入保持原值。必须运行已登记的离线项目检查 project-check，禁用网络与浏览器。';
+  const objective={id:'speed',samples:5,label:'per call',direction:'min' as const};
   const checker=buildProjectVerifier('stable-test',async(command,cwd)=>{
     const src=fs.readFileSync(path.join(cwd,'units.js'),'utf8');
     const entry=fs.readFileSync(path.join(cwd,'convert.js'),'utf8');
-    const ok=entry.includes('units')&&src===fixed;
-    commands.push(ok?'pass':'fail');
-    return {command,exitCode:ok?0:1,durationMs:1,lines:[ok?'verified':'negative case failed']};
-  });
+    const before=measured && entry.includes('todo');
+    const ok=before||entry.includes('units')&&(src===fixed||parallel);
+    commands.push(before?'initial':ok?'pass':'fail');
+    return {command,exitCode:ok?0:1,durationMs:1,lines:[ok?'verified':located?'units.js:1:19: negative case failed':'negative case failed'],
+      ...(measured && {measurement:{...objective,value:before?305:21,feedback:before?'initial run sample':'fresh run sample'}})};
+  },measured?{objective,reuse:true,timeoutMs:1000}:{});
   runtime=new FrankensteinOrchestrator(db,runtime.vault,checker);
   const original='module.exports = n => n;\n';
   const entry="console.log(require('./units')(Number(process.argv[2])));\n";
   const privateFinding='diagnostic-private-note';
+  const reviewOutage=outage==='review';
+  let checkAttempts=0;
+  let malformed=0;
+  const exhaustReads=edit&&!scoped;
+  let submitted=0;
   respond=q=>{
     const sys=q.messages[0]?.content??'';
+    if(q.tools.includes('open_workspace')&&(scoped||semantic||mixed))return [workspaceChoice({
+      action:semantic||mixed?'project':'edit',readRestriction:scoped?'user_bans_other_files':'no_restriction',inputs:['guide.md'],
+      targets:mixed?['units.js']:['convert.js','units.js'],...(mixed&&{creates:['convert.js']}),
+      verify:'command_literal',
+    })];
+    if(q.tools.includes('clarify_permissions'))return [{name:'clarify_permissions',args:{
+      commands:'permitted',browser:'forbidden',network:'forbidden',
+    }}];
+    if(sys.includes('需求助手') && ((!edit && !restart) || scoped || mixed)){
+      expect(q.tools).toEqual(['submit_requirements']);
+      const create=veto&&sys.includes('重点检查遗漏')?(scenario==='conflicting-edit'?'modify':undefined):'create';
+      return [{name:'submit_requirements',args:{
+        what:'命令行转换',why:'处理输入',question:'',
+        requirements:[
+          {kind:'diff',target:'convert.js',text:'入口',...(mixed&&create&&{operation:create})},
+          {kind:'diff',target:'units.js',text:'转换',...(mixed&&{operation:'modify'})},
+          {kind:'command',command:'project-check',text:'通过项目检查'},
+        ],
+        ...(!scoped&&{constraints:{commands:'permitted',browser:'forbidden',network:'forbidden'}}),
+      }}];
+    }
     if(sys.includes('需求助手'))return JSON.stringify({
       ...reading(['入口',{kind:'diff',target:'convert.js'}],['转换',{kind:'diff',target:'units.js'}],
         ['通过项目检查',{kind:'command',command:'project-check'}]),
       constraints:{commands:'permitted',browser:'forbidden',network:'forbidden'},
     });
-    if(sys.includes('软件工程主控'))return JSON.stringify({message:'准备开工',executionMode:'cooperate',
-      adjustmentRequested:false,assignments:[],continueTask:true,executionBrief:'用 CommonJS 模块',verificationCommands:[],
-      nodes:['convert','units'].map((id,i)=>({id,owner:i?'left_arm':'right_arm',files:[id+'.js'],input:id,output:id,
-        contract:'units(n)',dependencies:[],acceptance:['C'+(i+1),'C3']}))});
+    if(sys.includes('软件工程主控')){
+      const base={message:'准备开工',executionBrief:'用 CommonJS 模块',
+        nodes:['convert','units'].map((id,i)=>({id,owner:i?'left_arm':'right_arm',files:[id+'.js'],input:id,output:id,
+          contract:'units(n)',dependencies:[],acceptance:['C'+(i+1),'C3']}))};
+      if(exhaustReads){
+        if(q.tools.includes('read_file'))return [{name:'read_file',args:{path:'guide.md'}}];
+        if(!q.tools.includes('submit_project_plan'))return '<tool_call>{"name":"read_file"}</tool_call>';
+        submitted++;
+        // One invalid graph must get precisely one tool response and a fresh
+        // submission, without reopening the read phase or writing new files.
+        if(submitted===1)base.nodes[1].files=['wrong.js'];
+        return [{name:'submit_project_plan',args:base}];
+      }
+      return JSON.stringify({...base,executionMode:'cooperate',adjustmentRequested:false,
+        assignments:[],continueTask:true,verificationCommands:[]});
+    }
     if(sys.includes('独立决策审查员'))return JSON.stringify({approved:true,issues:[]});
     if(sys.includes('集成的资深工程师')){
+      if(trials&&checkAttempts<5){
+        checkAttempts++;
+        const source=checkAttempts<5?original+'// revision '+checkAttempts+'\n':fixed;
+        return [write('units.js',source),{name:'run_check',args:{command:'project-check'}}];
+      }
       if(q.messages.some(x=>x.role==='tool'))return '修复完毕';
+      if(parallel&&q.writes.write_file?.includes('convert.js'))return [write('convert.js',entry+'// checked entry\n')];
       return [write('units.js',fixed)];
     }
     if(q.tools.includes('write_file'))return q.writes.write_file?.includes('units.js')
       ?[write('units.js',original)]:[write('convert.js',entry)];
     if(sys.includes('独立盲审'))return JSON.stringify({passed:true,score:95,blockers:[],
       checks:['C1','C2','C3'].map(id=>({id,status:'passed',reason:'ok',evidence:['E1','E2','E3']}))});
+    if(reviewOutage&&sys.includes('独立技术验收')&&q.tools.includes('submit_findings')&&
+       q.messages.at(-1)?.content.includes('negative case failed')&&!sys.includes('重新提交')){
+      malformed++;
+      return [{name:'submit_findings',args:{},wire:'{"issues":[BAD_PRIVATE_REPORT'}];
+    }
+    if(parallel&&sys.includes('独立技术验收')&&!q.messages.at(-1)?.content.includes('checked entry'))
+      return JSON.stringify({issues:['units.js','convert.js'].map(file=>({
+        files:[file],level:'important',evidence:privateFinding+' '+file,action:'review',test:'run'
+      }))});
+    if(mixed&&sys.includes('独立技术验收')&&!q.messages.at(-1)?.content.includes('negative case failed'))
+      return JSON.stringify({issues:[{files:['units.js'],level:'polish',evidence:'rename local for clarity',
+        action:'reconsider local name',test:'run'}]});
     return JSON.stringify({issues:sys.includes('独立技术验收')&&q.messages.at(-1)?.content.includes('negative case failed')
       ?[{files:['units.js'],level:'blocking',evidence:privateFinding,action:'negative',test:'run'}]:[]});
   };
@@ -2170,21 +2286,1220 @@ it.each([false,true])('runs a pinned single-model engineering team through faile
     expect(db.getTask('local')!.runtime!.recovery?.unresolved).toEqual([]);
     expect(fs.readdirSync(ws)).toEqual([]);
   }
+  if(outage){
+    const refused=outage==='read'?'submit_requirements':outage==='locate'?'open_workspace':'clarify_permissions';
+    let refusedCalls=0;
+    rejectRequest=q=>(reviewOutage?q.tools.includes('submit_findings')&&q.messages[0].content.includes('重新提交'):
+      q.tools.includes(refused))&&refusedCalls++===0;
+    const pending=await runtime.runTaskTurn('local',text);
+    expect(pending?.runtime?.state).toBe('Paused');
+    expect(pending?.runtime?.recovery?.unresolved).toEqual([]);
+    if(reviewOutage){
+      expect(malformed).toBe(1);
+      expect(commands).toEqual(['fail']);
+      expect(pending?.runtime?.requirement).toBeDefined();
+    }else{
+      expect(pending?.runtime?.recovery?.previousState).toBe('Understanding');
+      expect(pending?.runtime?.requirement).toBeUndefined();
+      expect(commands).toEqual([]);
+      expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+    }
+    rejectRequest=undefined;
+  }
   const prev=db.getTask('local')!;
-  const done=restart?await runtime.runTaskTurn('local','',{recovery:{
+  const done=restart||outage?await runtime.runTaskTurn('local','',{recovery:{
     runId:prev.runtime!.runId,seq:prev.runtime!.seq,turnCount:prev.turnCount}}):await runtime.runTaskTurn('local',text);
+  if(veto){
+    expect(calls.filter(q=>q.tools.includes('submit_requirements'))).toHaveLength(2);
+    expect(done?.runtime?.state).toBe('AwaitingConfirmation');
+    expect(commands).toHaveLength(0);
+    expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+    expect(fs.existsSync(path.join(ws,'convert.js'))).toBe(false);
+    expect(fs.readFileSync(path.join(ws,'units.js'),'utf8')).toBe('module.exports = n => -1;');
+    return;
+  }
   expect(done?.delivery?.published,JSON.stringify({state:done?.runtime?.state,errors:done?.runtime?.errors,
-    trace:calls.map(q=>q.messages[0].content.slice(0,20))})).toBe(true);
+    trace:calls.map(q=>q.messages[0].content.slice(0,20)),
+    request:done?.alignment?.request,questions:done?.brief.openQuestions,checks:done?.brief.acceptanceCriteria.map(c=>c.checks),
+    constraints:done?.alignment?.constraints,inputs:done?.runtime?.roleRequests?.[0]?.sources})).toBe(true);
   expect(done?.turnCount).toBe(1);
   expect(done?.runtime!.executionPath).toBe('team');
-  expect(calls.filter(q=>q.messages[0].content.includes('需求助手'))).toHaveLength(2);
+  if(semantic)expect(calls[0].tools).toEqual(['open_workspace']);
+  expect(calls.filter(q=>q.messages[0].content.includes('需求助手'))).toHaveLength((scoped?4:2)+(outage&&!reviewOutage&&outage!=='locate'?1:0));
+  if(reviewOutage){
+    expect(malformed).toBe(1);
+    const repairs=calls.filter(q=>q.tools.includes('submit_findings')&&q.messages[0].content.includes('重新提交'));
+    expect(repairs).toHaveLength(2);
+    expect(repairs[0].tools).toEqual(['submit_findings']);
+    expect(repairs[0].messages.at(-1)?.content).toContain('negative case failed');
+    expect(repairs[1].messages).toEqual(repairs[0].messages);
+    expect(JSON.stringify(calls)).not.toContain('BAD_PRIVATE_REPORT');
+    expect(done?.delivery?.candidates).toHaveLength(1);
+    expect(done?.ledger.filter(e=>e.type==='usage'&&e.operation?.endsWith('/0/behavior'))).toHaveLength(1);
+  }
+  expect(calls.filter(q=>q.tools.includes('clarify_permissions'))).toHaveLength((scoped?2:0)+(outage==='permissions'?1:0));
+  if(outage){
+    expect(done?.stream.filter(e=>e.kind==='user')).toHaveLength(1);
+    if(scoped)expect(calls.filter(q=>q.tools.includes('open_workspace'))).toHaveLength(outage==='locate'?2:1);
+  }
   expect(new Set(calls.map(q=>q.model))).toEqual(new Set([m.modelId]));
-  expect(calls.filter(q=>q.tools.includes('write_file')&&!q.messages.some(m=>m.role==='tool'))).toHaveLength(3);
-  expect(commands).toEqual(restart?['pass','pass']:['fail','pass','pass']);
+  expect(calls.filter(q=>q.tools.includes('write_file')&&!q.messages.some(m=>m.role==='tool'))).toHaveLength(parallel?4:3);
+  if(exhaustReads){
+    expect(submitted).toBe(2);
+    const closing=calls.filter(c=>c.tools.includes('submit_project_plan')&&!c.tools.includes('read_file'));
+    expect(closing).toHaveLength(2);
+    expect(closing[1].messages.some(m=>m.role==='tool'&&m.content.includes('交付文件'))).toBe(true);
+    expect(fs.existsSync(path.join(ws,'wrong.js'))).toBe(false);
+  }
+  if(trials){
+    expect(checkAttempts).toBe(5);
+    const feedback=JSON.stringify(calls.filter(q=>q.messages[0].content.includes('集成的资深工程师')).at(-1)?.messages);
+    expect(feedback).not.toContain('本轮已试跑四次');
+    expect(feedback).toContain('fresh run sample');
+  }
+  expect(commands).toEqual(measured?['initial','fail',...Array(trials?4:0).fill('fail'),'pass']:restart?['pass','pass']:[parallel?'pass':'fail','pass','pass']);
+  if(located){
+    const repair=calls.findIndex(q=>q.messages[0].content.includes('集成的资深工程师'));
+    const inspection=calls.findIndex(q=>q.messages[0].content.includes('独立技术验收'));
+    expect(repair).toBeGreaterThan(0);
+    expect(inspection).toBeGreaterThan(repair);
+    expect(JSON.stringify(calls[repair].messages)).toContain('units.js:1:19: negative case failed');
+    expect(calls.filter(q=>q.messages[0].content.includes('独立技术验收'))).toHaveLength(1);
+  }
+  if(parallel){
+    expect(fs.readFileSync(path.join(ws,'convert.js'),'utf8')).toContain('checked entry');
+    expect(done?.runtime?.checkpoints.filter(c=>c.lane.includes('/part/'))).toHaveLength(2);
+    for(const file of ['units.js','convert.js']){
+      const edit=calls.find(q=>q.writes.write_file?.includes(file)&&JSON.stringify(q.messages).includes(privateFinding));
+      expect(edit?.writes.write_file).toEqual([file]);
+    }
+  }
+  if(edit){
+    expect(fs.readFileSync(path.join(ws,'guide.md'),'utf8')).toContain('# 操作\n转换负数时输出 0。');
+    expect(db.runs.get(done!.runtime!.runId,'codingProject')).toMatchObject(mixed
+      ?{newOnly:false,mixed:{modify:['units.js'],create:['convert.js']}}:{editOnly:true});
+    if(mixed){
+      expect(calls.filter(q=>q.tools.includes('open_workspace'))).toHaveLength(1);
+      expect(calls.filter(q=>q.messages[0].content.includes('独立技术验收'))).toHaveLength(2);
+      expect(fs.readFileSync(path.join(ws,'convert.js'),'utf8')).toBe(entry);
+      expect(fs.readdirSync(ws).sort()).toEqual(['convert.js','guide.md','units.js',...(scoped?['untouched.js']:[])]);
+    }
+    if(scoped){
+      expect(JSON.stringify(calls)).not.toMatch(/NEVER_EXPOSE_UNRELATED|untouched\.js/);
+      expect(calls.every(c=>!c.tools.includes('list_files')&&!c.tools.includes('search_files'))).toBe(true);
+    }
+  }
   expect(fs.readFileSync(path.join(ws,'units.js'),'utf8')).toBe(fixed);
   const blind=calls.filter(q=>q.messages[0].content.includes('独立盲审'));
   expect(blind).toHaveLength(1);
   expect(JSON.stringify(blind[0])).not.toContain(privateFinding);
   expect(JSON.stringify(blind[0])).not.toContain('negative case failed');
-  expect(calls.some(q=>q.tools.includes('write_file')&&JSON.stringify(q.messages).includes(privateFinding))).toBe(true);
+  if(measured){
+    expect(calls.filter(q=>q.tools.includes('write_file')).every(q=>JSON.stringify(q.messages).includes('initial run sample'))).toBe(true);
+    expect(JSON.stringify(blind[0])).toContain('initial run sample');
+    expect(JSON.stringify(blind[0])).toContain('fresh run sample');
+  }
+  // An actionable check comes before any reviewer has produced a finding.
+  expect(calls.some(q=>q.tools.includes('write_file')&&JSON.stringify(q.messages).includes(privateFinding))).toBe(!located);
 },25000);
+
+it('delivers local project references to both readers without paying for directory discovery or an unused summary',async()=>{
+  fs.rmSync(ws,{recursive:true,force:true});
+  put('spec.md','palette = lava');
+  put('public/shapes.json','{"sides":7}');
+  respond=q=>q.messages[0].content.includes('需求助手')?JSON.stringify({
+    ...fileReading('index.html','入口'),question:'请选择导出格式',
+  }):'done';
+  const t=await run('从零开发完整网页应用。交付入口 index.html，参考 spec.md 和 public/shapes.json 的配色与形状。');
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(calls.map(q=>q.messages[0].content.slice(0,30))).toHaveLength(2);
+  for(const q of calls){
+    expect(q.messages[0].content).toContain('需求助手');
+    expect(q.messages[1].content).toContain('palette = lava');
+    expect(q.messages[1].content).toContain('sides');
+    // A report form is the only tool. No directory search or workspace access.
+    expect(q.tools).toEqual(['submit_requirements']);
+  }
+});
+
+it.each([
+  ['禁止访问外网。不得读取其他目录。',true],
+  ['禁止外部网络访问。所有项目资料仅限当前工作区，禁止访问其他任何文件路径。',true],
+  ['请勿读取本地资料。禁止联网。',false],
+  ['不要读 spec.md 或其他文件。',false],
+  ['不许查看项目内容。',false],
+  ['Do not read the workspace.',false],
+] as const)('handles scoped read restrictions while collecting only the named inputs · %s',async(ban,read)=>{
+  fs.rmSync(ws,{recursive:true,force:true});
+  put('spec.md','design-color-lime');
+  put('source/format.h','struct WorkSpecMarker {};');
+  put('source/other.h','struct UnrelatedMarker {};');
+  put('tests/other.test.js','unrelated-private-check');
+  put('unrelated.md','unrelated-private-data');
+  const request='根据 spec.md 与 source/format.h 实现完整程序，新建 main.cpp。'+ban;
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'project',readRestriction:read?'user_bans_other_files':'user_bans_all_files',inputs:read?['spec.md','source/format.h']:[],
+    targets:[],verify:'none',
+  })]:q.messages[0].content.includes('需求助手')?JSON.stringify({
+    ...fileReading('main.cpp','接口'),question:'目标平台未指定',
+  }):'done';
+  const t=await run(request);
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(calls).toHaveLength(3);
+  expect(calls[0].tools).toEqual(['open_workspace']);
+  expect(JSON.stringify(calls[0].messages)).not.toMatch(/design-color-lime|WorkSpecMarker|unrelated-private/);
+  for(const q of calls.slice(1)){
+    expect(q.messages[0].content).toContain('需求助手');
+    const msg=q.messages[1].content;
+    expect(msg.includes('design-color-lime')).toBe(read);
+    expect(msg.includes('WorkSpecMarker')).toBe(read);
+    expect(msg).not.toMatch(/UnrelatedMarker|unrelated-private/);
+  }
+});
+
+function workspaceChoice(fields:Record<string,unknown>):Call {
+  return {name:'open_workspace',args:{
+    action:'edit',readRestriction:'no_restriction',inputs:['rules.md'],targets:['clamp.js'],verify:'related',
+    sourceLines:[1],...fields,
+  }};
+}
+
+it.each([
+  '负数这块儿，clamp.js 跟 rules.md 对齐就行，网就别上了。',
+  'Let’s bring clamp.js in line with rules.md. Keep the tests intact.',
+  'clamp.js 和 rules.md 写的对不上，帮我把前者捋顺。',
+  'rules.md の通りに clamp.js を直してください。',
+  'clamp.js 的结果与 rules.md 统一，测试别动。',
+  'clamp.js 跟 rules.md 对齐，文档不允许改动。',
+])('uses a workspace tool for unfamiliar local instructions without a second classifier · %s',async text=>{
+  put('rules.md','bounded_behavior: negative input yields 0');
+  put('clamp.test.js',testCode);
+  put('unrelated.js','unrelated_behavior_never_requested');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({})]:
+    q.tools.includes('write_file')?[write('clamp.js',fixed)]:JSON.stringify(fileReading('clamp.js','修改负数处理'));
+  const t=await run(text);
+  expect(t?.runtime?.state).toBe('Completed');
+  expect(t?.runtime?.executionPath).toBe('solo');
+  expect(calls).toHaveLength(2);
+  expect(calls[0].tools).toEqual(['open_workspace']);
+  expect(JSON.stringify(calls[0].messages)).not.toMatch(/bounded_behavior|unrelated_behavior|module.exports/);
+  expect(calls[1].writes.write_file).toEqual(['clamp.js']);
+  expect(JSON.stringify(calls[1].messages)).toContain('bounded_behavior');
+  expect(JSON.stringify(calls)).not.toContain('unrelated_behavior');
+  expect(commands).toContain('node --test clamp.test.js');
+  expect(t?.delivery?.published).toBe(true);
+  expect(fs.readFileSync(path.join(ws,'clamp.test.js'),'utf8')).toBe(testCode);
+});
+
+it.each([
+  ['ask', {action:'ask',readRestriction:'user_bans_all_files',inputs:[],targets:[],verify:'none'}],
+  ['inspect',{action:'inspect',targets:[],verify:'none'}],
+  ['unmentioned target',{targets:['other.js']}],
+  ['unmentioned source',{inputs:['private.md']}],
+  ['made-up approval',{evidence:'permission granted'}],
+  ['extra command',{command:'node custom.js'}],
+  ['named scope cannot implicitly read a sibling test',{readRestriction:'user_bans_other_files'}],
+  ['unknown verification',{verify:'trust_me'}],
+] as const)('never promotes an invalid or non-edit workspace proposal into a write · %s',async(_,fields)=>{
+  put('rules.md','policy note');
+  put('private.md','not-referenced-content');
+  put('other.js','private-module');
+  put('clamp.test.js',testCode);
+  const text='clamp.js 跟 rules.md 对齐一下。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({...fields})]:
+    JSON.stringify(fileReading('clamp.js','修改负数处理'));
+  const t=await run(text);
+  expect(calls[0].tools).toEqual(['open_workspace']);
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+  expect(JSON.stringify(calls)).not.toMatch(/not-referenced-content|private-module/);
+  expect(commands).toEqual([]);
+  expect(fs.readFileSync(path.join(ws,'clamp.js'),'utf8')).toBe('module.exports = n => n;\n');
+});
+
+it('lets the coordinator discover an unstated guide from file names without disclosing unrelated contents',async()=>{
+  put('docs/returns.md','UNRELATED_RETURNS_CONTENT');
+  put('clamp.test.js',testCode);
+  const text='让 clamp.js 里的数值处理符合咱们项目里的约定，测试保留。';
+  respond=q=>{
+    if(q.tools.includes('open_workspace'))return [workspaceChoice({inputs:[],discoverGuide:true})];
+    if(q.tools.includes('select_references'))return [{name:'select_references',args:{paths:['docs/guide.md']}}];
+    if(q.tools.includes('write_file'))return [write('clamp.js',fixed)];
+    return JSON.stringify(fileReading('clamp.js','核对规则'));
+  };
+  put('docs/guide.md','数值约定。负数归零，其他不变。');
+  const t=await run(text);
+  expect(t?.delivery?.published).toBe(true);
+  expect(calls).toHaveLength(3);
+  expect(JSON.stringify(calls[0])).not.toContain('docs/returns.md');
+  expect(JSON.stringify(calls[1].messages)).not.toContain('数值约定');
+  expect(JSON.stringify(calls[2].messages)).toContain('数值约定');
+  expect(JSON.stringify(calls)).not.toContain('UNRELATED_RETURNS_CONTENT');
+  expect(calls[2].writes.write_file).toEqual(['clamp.js']);
+});
+
+it('does not let project discovery override an explicit local read restriction',async()=>{
+  put('clamp.test.js',testCode);
+  const text='让 clamp.js 和指导文档对齐，只能读取 clamp.js。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    readRestriction:'user_bans_other_files',inputs:[],discoverGuide:true,
+  })]:JSON.stringify(fileReading('clamp.js','核对规则'));
+  const t=await run(text);
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(JSON.stringify(calls)).not.toContain('保持 CommonJS');
+  expect(calls.some(q=>q.tools.includes('select_references')||q.tools.includes('write_file'))).toBe(false);
+  expect(commands).toEqual([]);
+});
+
+it.each([
+  ['在 ui.json 的 view 部分把 frame 里的 scale 调到 3。', 'view.frame.scale', '3', true],
+  ['In ui.json adjust view.frame, setting scale to 3.', 'view.frame.scale', '3', true],
+  ['In ui.json set the scale in view.frame to 3.', 'view.frame.scale', '3', false],
+  ['ui.json 中 view 下 frame 的 scale 用 3。', 'scale', '3', false],
+  ['ui.json 的 view.frame.scale 从 2 调到 30。', 'view.frame.scale', '3', false],
+  ['ui.json 的 view.frame.scale 换成 "3"。', 'view.frame.scale', '3', false],
+  ['ui.json 里只调整 view 中 frame 的 scale，改为 -3。', 'view.frame.scale', '3', false],
+  ['ui.json 的 view.frame.scale 请调至 3.25。', 'view.frame.scale', '3', false],
+  ['ui.json 的 view.frame.scale 改成 3，scale 改到 8。', 'view.frame.scale', '3', false],
+  ['ui.json 的 view.frame.scale 或 other.frame.scale 改成 3。', 'view.frame.scale', '3', false],
+  ['ui.json 的 overview 里的 frame.scale 改成 3。', 'view.frame.scale', '3', false],
+  ['ui.json 的 view 下的 frame.scale 改成 3 或 4。', 'view.frame.scale', '3', false],
+] as const)('binds a scalar to one existing path across prose · %s',async(text,name,value,ok)=>{
+  const file='ui.json';
+  const raw='{"scale":0,"view":{"frame":{"scale":2}},"other":{"frame":{"scale":0}}}\n';
+  const intended=raw.replace('2','3');
+  put(file,raw);
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    targets:[file],inputs:[],verify:'none',field:{name,value},
+  })]:q.tools.includes('write_file')?[write(file,intended)]:JSON.stringify(fileReading(file,'改动'));
+  const t=await run(text);
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(ok);
+  expect(!!t?.delivery?.published).toBe(ok);
+  expect(fs.readFileSync(path.join(ws,file),'utf8')).toBe(ok?intended:raw);
+  if(ok) expect(t?.runtime?.executionPath).toBe('solo');
+  expect(commands).toEqual([]);
+});
+
+it.each(['json','text'])('binds a semantic %s edit to an independent exact proof, then repairs accidental changes',async kind=>{
+  const json=kind==='json';
+  const file=json?'ui.json':'start.md';
+  const raw=json?'{"view":{"scale":2},"x":10}\n':'# Welcome\r\nTap Start\r\n';
+  const text=json?'ui.json 的 view.scale 以后用 3 就行。':'In start.md I would like "Begin" instead of "Start".';
+  const intended=json?raw.replace('2','3'):raw.replace('Start','Begin');
+  put(file,raw);
+  let attempt=0;
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    targets:[file],inputs:[],verify:'none',
+    ...(json?{field:{name:'view.scale',value:'3'}}:{substitution:{before:'Start',after:'Begin'}}),
+  })]:q.tools.includes('write_file')?[write(file,++attempt===1?(
+    json?intended.replace('10','9'):intended.replaceAll('\r\n','\n')):intended)]:
+    JSON.stringify(fileReading(file,'改动'));
+  const t=await run(text);
+  expect(t?.delivery?.published).toBe(true);
+  expect(attempt).toBe(2);
+  expect(t?.runtime?.executionPath).toBe('solo');
+  expect(fs.readFileSync(path.join(ws,file),'utf8')).toBe(intended);
+  expect(commands).toEqual([]);
+});
+
+it.each([
+  ['readme.md','readme.md 里用「本周」取代「今日」。',{substitution:{before:'今日',after:'unrequested'}}],
+  ['readme.md','readme.md 里用「本周」取代「今日」。',{substitution:{before:'今日',after:'本周'}}],
+  ['labels.json','labels.json 的 scale 设为 3',{field:{name:'scale',value:'35'}}],
+  ['labels.json','labels.json 的 scale 设为 30',{field:{name:'scale',value:'3'}}],
+  ['labels.json','labels.json 的 zoom.scale 设为 3',{field:{name:'scale',value:'3'}}],
+] as const)('does not let a model invent an exact proof · %s %s',async(file,text,extra)=>{
+  put(file,file.endsWith('.json')?'{"scale":1}':'今日 今日');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    targets:[file],inputs:[],verify:'none',...extra,
+  })]:JSON.stringify(fileReading(file,'改动'));
+  const t=await run(text);
+  expect(t?.delivery?.published).toBeFalsy();
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+});
+
+it('asks only for omitted operation arguments without rereading the user or widening file access',async()=>{
+  const text='In start.md I would like "Begin" instead of "Start".';
+  put('start.md','Tap Start\r\nPRIVATE_MARKER\r\n');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    inputs:['start.md'],targets:['start.md'],verify:'related',
+  })]:q.tools.includes('bind_change')?[{name:'bind_change',args:{substitution:{before:'Start',after:'Begin'}}}]:
+    q.tools.includes('write_file')?[write('start.md','Tap Begin\r\nPRIVATE_MARKER\r\n')]:
+      JSON.stringify(fileReading('start.md','替换'));
+  const t=await run(text);
+  expect(t?.delivery?.published).toBe(true);
+  expect(calls).toHaveLength(3);
+  expect(calls[1].tools).toEqual(['bind_change']);
+  expect(JSON.stringify(calls[1])).not.toContain('PRIVATE_MARKER');
+  expect(calls[2].writes.write_file).toEqual(['start.md']);
+  expect(t?.stream.filter(m=>m.kind==='user')).toHaveLength(1);
+});
+
+it('can recognize an unfamiliar request to create a named entry in an empty workspace',async()=>{
+  fs.rmSync(ws,{recursive:true,force:true});
+  fs.mkdirSync(ws);
+  const text='index.html に、貸出状況を確認できるページを用意してください。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'project',inputs:[],targets:[],creates:['index.html'],
+  })]:JSON.stringify({...fileReading('index.html','入口'),question:'需指定数据来源'});
+  const t=await run(text);
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(calls[0].tools).toEqual(['open_workspace']);
+  expect(db.runs.get(t!.runtime!.runId,'projectProtocol')).toBe(1);
+  expect(fs.readdirSync(ws)).toEqual([]);
+});
+
+it.runIf(process.platform==='darwin').each(['js','py'])(
+  'checks a prose-only contract with frozen temporary examples for %s on both versions',
+  async ext=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    const file='fee.'+ext,py=ext==='py';
+    put('fee.md','fee(quantity) 按整件计费。前两件免收，其余每件 3 元，参数为非负整数。');
+    put(file,py?'def fee(quantity): return quantity*3\n':'exports.fee = n => n*3;\n');
+    const text='把 '+file+' 的计费逻辑跟 fee.md 对齐，其他文件原样保留。';
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({inputs:['fee.md'],targets:[file]})];
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[0,0,3,30]}}];
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{scope:'standalone',fn:'fee',cases:[
+        {args:'[0]',equals:'0'},{args:'[2]',equals:'0'},{args:'[3]',equals:'3'},{args:'[12]',equals:'30'}]}}];
+      if(q.tools.includes('write_file'))return [write(file,py?'def fee(quantity): return max(0,quantity-2)*3\n':'exports.fee = n => Math.max(0,n-2)*3;\n')];
+      return JSON.stringify(fileReading(file,'计费规则'));
+    };
+    const t=(await run(text))!;
+    expect(t.runtime?.executionPath).toBe('solo');
+    expect(t.delivery?.published,JSON.stringify(t.runtime?.errors)).toBe(true);
+    const design=calls.findIndex(q=>q.tools.includes('plan_examples'));
+    expect(design).toBeGreaterThanOrEqual(0);
+    expect(calls[design].tools).toEqual(['plan_examples']);
+    expect(calls[design+1].tools).toEqual(['predict_values']);
+    expect(calls[design+2].writes.write_file).toEqual([file]);
+    expect(JSON.stringify(calls[design].messages)).not.toContain('负数返回零');
+    const evidence=t.delivery!.candidates[0].evidence;
+    expect(evidence.some(e=>e.ok&&e.label.includes('需求推导'))).toBe(true);
+    expect(evidence.some(e=>e.ok&&e.log.includes('旧实现触发断言'))).toBe(true);
+    expect(t.diffFiles.map(f=>f.path)).toEqual([file]);
+    expect(fs.readdirSync(ws).some(f=>f.includes('frank'))).toBe(false);
+  },20000);
+
+it.runIf(process.platform==='darwin').each([
+  ['data constraint','整理后的结果保持稳定次序；禁止修改参数对象。','standalone',true],
+  ['runtime constraint','结果必须同步返回；不得执行外部命令。','standalone',true],
+  ['conflicting authorization','此模块正在冻结，不准修改该源文件。','not_authorized',false],
+] as const)('distinguishes contract requirements from work permissions · %s',async(_kind,clause,scope,ok)=>{
+  runtime=new FrankensteinOrchestrator(db,runtime.vault);
+  put('rules.md','CommonJS 导出函数 cap(n)，整数 n 大于 9 返回 9，其余原样返回。'+clause);
+  put('cap.js','exports.cap=n=>n;\n');
+  respond=q=>{
+    if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[9,8,9]}}];
+    if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{scope,fn:'cap',cases:[
+      {args:'[30]',equals:'9'},{args:'[8]',equals:'8'},{args:'[9]',equals:'9'}]}}];
+    if(q.tools.includes('write_file'))return [write('cap.js','exports.cap=n=>Math.min(9,n);\n')];
+    return JSON.stringify(fileReading('cap.js','实现上限规则'));
+  };
+  const t=(await run('根据 rules.md 修复 cap.js。'))!;
+  expect(calls[0].tools).toEqual(['plan_examples']);
+  expect(!!t.delivery?.published).toBe(ok);
+  if(ok)expect(t.runtime?.executionPath).toBe('solo');
+  else {
+    expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+    expect(fs.readFileSync(path.join(ws,'cap.js'),'utf8')).toEqual('exports.cap=n=>n;\n');
+  }
+},15000);
+
+it.each([true,false])('fixes only invalid citation numbers on an otherwise bound edit · valid %s',async okay=>{
+  put('rules.md','clamp below zero only');
+  put('clamp.test.js',testCode);
+  put('secret.txt','privateMarker_049');
+  const text='clamp.js 按 rules.md 看齐。\n\n测试别动。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({sourceLines:[1,2,3]})]:
+    q.tools.includes('check_workspace_refs')?[{name:'check_workspace_refs',args:{
+      sourceLines:[1,3],decision:'confirm',...(okay?{}:{targets:['secret.txt']})}}]:
+    q.tools.includes('write_file')?[write('clamp.js',fixed)]:JSON.stringify(fileReading('clamp.js','负数'));
+  const t=await run(text);
+  expect(calls[1].tools).toEqual(['check_workspace_refs']);
+  expect(JSON.stringify(calls.slice(0,2))).not.toMatch(/clamp below zero|privateMarker_049|module.exports/);
+  expect(calls.filter(c=>c.tools.includes('check_workspace_refs'))).toHaveLength(1);
+  expect(t?.runtime?.state).toBe(okay?'Completed':'AwaitingConfirmation');
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(okay);
+  expect(t?.stream.filter(m=>m.kind==='user')).toHaveLength(1);
+});
+
+it.each(['confirm','unresolved'] as const)('distinguishes an optional unbound asset from a required project input · %s',async decision=>{
+  put('lib/render.js','library_contents_040');
+  const text='新建 scene.html 展示数据。不得读取其他目录。lib/ 下可选用 render.js。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'project',inputs:['lib/render.js'],targets:[],creates:['scene.html'],
+  })]:q.tools.includes('check_workspace_refs')?[{name:'check_workspace_refs',args:{sourceLines:[1],decision}}]:
+    JSON.stringify({...fileReading('scene.html','入口'),question:'需要明确接口'});
+  const t=await run(text);
+  const seen=db.runs.get<{action:string;inputs:string[]}>(t!.runtime!.runId,'workspaceAction');
+  expect(calls[1].tools).toEqual(['check_workspace_refs']);
+  expect(seen?.action).toBe(decision==='confirm'?'project':'ask');
+  expect(seen?.inputs).toEqual([]);
+  expect(JSON.stringify(calls)).not.toContain('library_contents_040');
+  expect(fs.existsSync(path.join(ws,'scene.html'))).toBe(false);
+});
+
+it('keeps an explicitly missing project reference unresolved even when no local file matches',async()=>{
+  const text='新建 scene.html，严格按缺失的 brief.md 来。不得读取其他目录。';
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'project',inputs:['brief.md'],targets:[],creates:['scene.html'],
+  })]:JSON.stringify({...fileReading('scene.html','入口')});
+  const t=await run(text);
+  expect(calls.some(c=>c.tools.includes('check_workspace_refs'))).toBe(false);
+  expect(t?.runtime?.state).toBe('AwaitingConfirmation');
+  expect(fs.existsSync(path.join(ws,'scene.html'))).toBe(false);
+});
+
+it.runIf(process.platform==='darwin').each([
+  ['new js','fold.cjs','创建 fold.cjs。导出 fold(n) 返回正整数 n 的十位数字。',true],
+  ['new ts','fold.ts','创建 fold.ts。导出 fold(n: number): number 返回正整数 n 的十位数字。',true],
+  ['edit ts','fold.ts','修复 fold.ts 里的 fold(n: number)，返回正整数的十位数字。',false],
+  ['new py','fold.py','创建 fold.py。提供 fold(n) 返回正整数 n 的十位数字。',true],
+  ['inferred creation','fold.py','In fold.py, add a function fold(n) returning the tens digit of a positive integer n.',true],
+  ['edit js','fold.cjs','把 fold.cjs 的 fold(n) 修改为取正整数 n 的十位数字。',false],
+  ['scoped edit','fold.cjs','fold.cjs 里 fold(n) 得取正整数 n 的十位数字才对，帮我弄好。',false],
+  ['scoped create','fold.cjs','给我一份 fold.cjs，导出 fold(n) 返回正整数 n 的十位数字。',true],
+] as const)('verifies a function named in the user request with no tests or reference files · %s',
+  async(_,file,text,creating)=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    const py=file.endsWith('.py');
+    const ts=file.endsWith('.ts');
+    if(!creating)put(file,ts?'export const fold = (n: number) => n % 10;\n':'exports.fold = n => n % 10;\n');
+    put('other.md','unrelatedText913');
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice(creating?
+        {action:'project',inputs:[],targets:[],creates:[file]}:{inputs:[],targets:[file]})];
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[0,9,6]}}];
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{scope:'standalone',fn:'fold',
+        ...(_==='inferred creation'?{disposition:'new_module'}:{}),cases:[
+        {args:'[1]',equals:'0'},{args:'[99]',equals:'9'},{args:'[167]',equals:'6'}]}}];
+      if(q.tools.includes('write_file'))return [write(file,py?'def fold(n): return (n//10)%10\n':ts?'export function fold(n: number): number { return Math.floor(n/10)%10 }\n':'exports.fold = n => Math.floor(n/10)%10;\n')];
+      return JSON.stringify({...fileReading(file,'确认接口'),question:'确认接口'});
+    };
+    const t=(await run(text))!;
+    expect(t.runtime?.executionPath).toBe('solo');
+    expect(t.delivery?.published,JSON.stringify(t.runtime?.errors)).toBe(true);
+    const before=calls.findIndex(q=>q.tools.includes('plan_examples'));
+    expect(before).toBeGreaterThanOrEqual(0);
+    if(_==='inferred creation')expect(before).toBe(0);
+    expect(calls[before+1].tools).toEqual(['predict_values']);
+    expect(calls[before+2].writes.write_file).toEqual([file]);
+    expect(JSON.stringify(calls)).not.toContain('unrelatedText913');
+    const proof=t.delivery!.candidates[0].evidence;
+    expect(proof.some(e=>e.ok&&e.log.includes(creating?'加载了新模块':'旧实现触发断言'))).toBe(true);
+    expect(t.diffFiles.map(f=>f.path)).toEqual([file]);
+    expect(fs.readdirSync(ws).some(f=>f.includes('frank'))).toBe(false);
+  },20000);
+
+it.each(['not_authorized','needs_project','other_name'])('does not create an unbound new module for %s',async mode=>{
+  const file='invoice.js';
+  respond=q=>q.tools.includes('plan_examples')?[{name:'plan_examples',args:{
+    scope:mode==='other_name'?'standalone':mode,fn:'tax',cases:[
+      {args:'[0]',equals:'0'},{args:'[1]',equals:'1'},{args:'[2]',equals:'2'}]}}]:
+    JSON.stringify({...fileReading(file,'确认接口'),question:'确认接口'});
+  const t=(await run('创建 invoice.js。导出 total(n) 计算合计。'))!;
+  expect(calls.some(q=>q.tools.includes('plan_examples'))).toBe(true);
+  expect(t.delivery?.published).not.toBe(true);
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+  expect(fs.existsSync(path.join(ws,file))).toBe(false);
+});
+
+it.each(['product_only','development','unclear','invalid'])('separates guide restrictions from existing test permissions · %s',async meaning=>{
+  put('rules.md',meaning==='product_only'?'负数取零。不能修改输入参数。':'负数取零。禁止写入源代码。');
+  put('clamp.test.js',testCode);
+  put('untouched.js','unrelated_private_file');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({})]:
+    q.tools.includes('interpret_constraints')?[{name:'interpret_constraints',args:{r1:meaning==='product_only'?'input':meaning}}]:
+    q.tools.includes('write_file')?[write('clamp.js',fixed)]:JSON.stringify({...fileReading('clamp.js','确认范围'),question:'确认范围'});
+  const t=await run('clamp.js 应该跟 rules.md 一样，用现成的测试。');
+  const checks=calls.filter(q=>q.tools.includes('interpret_constraints'));
+  expect(checks).toHaveLength(1);
+  expect(JSON.stringify(checks)).not.toMatch(/module.exports|unrelated_private_file|用现成的测试/);
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(meaning==='product_only');
+  expect(commands.length>0).toBe(meaning==='product_only');
+  if(meaning==='product_only'){
+    expect(t?.runtime?.executionPath).toBe('solo');
+    expect(t?.delivery?.published).toBe(true);
+    expect(fs.readFileSync(path.join(ws,'clamp.test.js'),'utf8')).toBe(testCode);
+  }
+});
+
+it.each(['existing_required','unsure','missing','other'])('does not infer a fresh module from an instruction that needs an existing one · %s',async disposition=>{
+  const file='packing.py';
+  respond=q=>q.tools.includes('plan_examples')?[{name:'plan_examples',args:{
+    scope:'standalone',fn:'size',...(disposition==='missing'?{}:{disposition}),cases:[
+      {args:'[1]',equals:'0'},{args:'[2]',equals:'1'},{args:'[8]',equals:'2'}]}}]:
+    JSON.stringify({...fileReading(file,'需要旧实现'),question:'需要旧实现'});
+  const t=await run('In packing.py, update size(x) to preserve the previous behavior for all old inputs.');
+  expect(calls[0].tools).toEqual(['plan_examples']);
+  expect(calls.filter(c=>c.tools.includes('open_workspace'))).toHaveLength(0);
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+  expect(fs.existsSync(path.join(ws,file))).toBe(false);
+  expect(t?.delivery?.published).not.toBe(true);
+});
+
+it('passes the end of a long authorized specification to both readers without exposing neighboring files',async()=>{
+  put('source.md',Array(1300).fill('rule data reference 11112222').join('\n')+'\nexplicit_rule_ending');
+  put('ignored.md','ignored_policy_from_neighbor');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'inspect',inputs:['source.md'],targets:[],verify:'none',readRestriction:'user_bans_other_files',
+  })]:JSON.stringify({...fileReading('clamp.js','确认输入'),question:'确认输入'});
+  await run('请只读 source.md 并归纳规则。不要打开其他文件。');
+  const readings=calls.filter(c=>c.messages[0].content.includes('需求助手'));
+  expect(readings).toHaveLength(2);
+  for(const reader of readings){
+    expect(JSON.stringify(reader.messages)).toContain('explicit_rule_ending');
+    expect(JSON.stringify(reader.messages)).not.toContain('ignored_policy_from_neighbor');
+  }
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+});
+
+it.runIf(process.platform==='darwin').each(['paired', 'inferred'] as const)('routes one fully readable module by scope and real context capacity · %s',async kind=>{
+  const pad=Array.from({length:830},(_,i)=>'// documented field '+i+'\n').join('');
+  const text='修复 clamp.js 的 clamp(n)，负数返回零，正数和零不变。';
+  put('clamp.js',pad+'// MODULE_END_NOTICE\nexports.clamp = n => n;\n');
+  if(kind==='paired')put('clamp.test.js',pad+"// TEST_END_NOTICE\nconst {clamp}=require('./clamp.js');require('node:assert/strict').equal(clamp(-3),0);");
+  runtime=new FrankensteinOrchestrator(db,runtime.vault);
+  respond=q=>{
+    if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[0,0,11]}}];
+    if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{scope:'standalone',fn:'clamp',
+      cases:[{args:'[-3]',equals:'0'},{args:'[0]',equals:'0'},{args:'[11]',equals:'11'}]}}];
+    if(q.tools.includes('write_file'))return [write('clamp.js',pad+'// MODULE_END_NOTICE\nexports.clamp = n => Math.max(0,n);\n')];
+    return JSON.stringify({...fileReading('clamp.js','确认接口'),question:'确认接口'});
+  };
+  const t=(await run(text))!;
+  expect(t.runtime?.executionPath).toBe('solo');
+  expect(calls).toHaveLength(kind==='paired'?1:3);
+  for (const q of calls) expect(q.messages.some(m=>m.content.includes('MODULE_END_NOTICE'))).toBe(!q.tools.includes('predict_values'));
+  if(kind==='paired')expect(JSON.stringify(calls)).toContain('TEST_END_NOTICE');
+  expect(t.delivery?.published).toBe(true);
+  expect(calls.at(-1)?.writes.write_file).toEqual(['clamp.js']);
+});
+
+it('will not authorize an edit using only the start of a large module',async()=>{
+  put('clamp.js','// start\n'.repeat(2001)+'// END\nmodule.exports = n => n;\n');
+  put('clamp.test.js',testCode);
+  respond=()=>JSON.stringify({...fileReading('clamp.js','明确需求'),question:'明确需求'});
+  const t=await run('修复 clamp.js 里的负数处理。');
+  expect(t?.runtime?.executionPath).not.toBe('solo');
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+  expect(t?.delivery?.published).not.toBe(true);
+});
+
+it.runIf(process.platform === 'darwin').each([
+  ['js', 'preserve'], ['py', 'preserve'], ['ts', 'change'], ['js', 'invented'], ['py', 'unclear'],
+] as const)('independently resolves a public return type conflict before writing · %s %s', async (ext, decision) => {
+  runtime = new FrankensteinOrchestrator(db, runtime.vault);
+  const file = 'terms.' + ext;
+  const py = ext === 'py';
+  const code = (value: string) => py ? 'def terms(x): return ' + value + '\n'
+    : (ext === 'ts' ? 'export const terms=(x: number)' : 'exports.terms=x') + '=>' + value + ';\n';
+  const original = code('[x]');
+  put(file, original);
+  put('other.md', 'DO_NOT_SEND_THIS');
+  const change = decision === 'change';
+  const basis = '返回一个整数';
+  const text = '修改 ' + file + ' 中的 terms(x)，' + (change ? basis + '，值为 x 的两倍。' : '返回 x 和其两倍构成的序列。');
+  const answers = [0, 2, 5].map(x => JSON.stringify(change ? x * 2 : [x, x * 2]));
+  respond = q => {
+    if (q.tools.includes('open_workspace')) return [workspaceChoice({inputs: [], targets: [file]})];
+    if (q.tools.includes('plan_examples')) return [{name: 'plan_examples', args: { scope: 'standalone', fn: 'terms',
+      cases: [0, 2, 5].map((x, i) => ({args: JSON.stringify([x]), equals: change ? answers[i] : '9001'})),
+    }}];
+    if (q.tools.includes('verify_returns')) return [{name: 'verify_returns', args: {
+      policy: decision === 'invented' ? 'change' : decision,
+      sourceLines: decision === 'invented' ? [2] : change ? [1] : [],
+      results: decision === 'invented' ? ['9001','9001','9001'] : answers,
+    }}];
+    if (q.tools.includes('write_file')) return [write(file, code(change ? 'x*2' :
+      calls.some(c => c.tools.includes('verify_returns')) ? '[x,x*2]' : '9001'))];
+    return JSON.stringify({...fileReading(file, '确认范围'),question: '确认范围'});
+  };
+  const task = (await run(text))!;
+  const reread = calls.filter(q => q.tools.includes('verify_returns'));
+  expect(reread).toHaveLength(1);
+  expect(reread[0].tools).toEqual(['verify_returns']);
+  expect(JSON.stringify(reread)).toContain('array');
+  expect(JSON.stringify(reread)).not.toMatch(/9001|DO_NOT_SEND_THIS/);
+  const valid = change || decision === 'preserve';
+  expect(calls.some(q => q.tools.includes('write_file'))).toBe(valid);
+  expect(!!task.delivery?.published).toBe(valid);
+  expect(fs.readFileSync(path.join(ws, file), 'utf8')).toBe(valid ? code(change ? 'x*2' : '[x,x*2]') : original);
+  if (valid) {
+    const writeIndex = calls.findIndex(c => c.tools.includes('write_file'));
+    expect(writeIndex).toBeGreaterThan(calls.indexOf(reread[0]));
+    expect(JSON.stringify(calls[writeIndex].messages)).not.toContain('9001');
+    expect(task.delivery?.candidates[0].evidence.some(e => e.ok && e.log.includes('旧实现触发断言'))).toBe(true);
+  }
+}, 20000);
+
+it.runIf(process.platform === 'darwin').each(['js','py'])(
+  'detects changes to input structures separately from return values in %s', async ext => {
+    const { Snapshots } = await import('../../server/snapshots');
+    const file = 'order.' + ext;
+    const src = (body: string) => ext === 'js' ? 'exports.order = xs => {' + body + '};\n' : 'def order(xs): ' + body + '\n';
+    put(file, src('xs.sort(); return xs'));
+    const pool = new Snapshots(ws);
+    const ctx = {
+      workspacePath: ws, mode: 'frankenstein' as const, activeTier: 'turbo' as const,
+      vault: runtime.vault, rules: [], roleTitle: 'test', modelName: 'test',
+      taskApprovedResources: new Set<string>(), signal: new AbortController().signal,
+      requestPermission: async () => false, touchedFiles: new Set<string>(),
+    };
+    const sample = {file, fn: 'order', args: [[3,1,2]], equals: [1,2,3]};
+    try {
+      const rows = [{...sample, unchangedInputs: true as const}];
+      expect((await runModuleCases([sample], pool, undefined, ctx)).ok).toBe(true);
+      const baseline = await runModuleCases(rows, pool, undefined, ctx, 'baseline');
+      expect(baseline.ok).toBe(false);
+      expect(baseline).toMatchObject({baseline:{kinds:['array'], differs:true,revision: pool.revision}});
+      const candidate = pool.fork();
+      fs.writeFileSync(path.join(candidate,file), src(ext === 'js' ? 'return xs.slice().sort()' : 'return sorted(xs)'));
+      const green = await runModuleCases(rows, pool, candidate, ctx, 'derived');
+      expect(green.ok).toBe(true);
+      expect(green).not.toHaveProperty('baseline');
+      expect(parseModuleCases([{...sample, unchangedInputs:'yes'}],[file])).toBeUndefined();
+      expect(rows[0].args).toEqual([[3,1,2]]);
+    } finally {
+      pool.close();
+    }
+  }, 15000);
+
+it.runIf(process.platform === 'darwin').each([
+  ['不要修改 xs。', true,true], ['Do not modify xs.',true,true],
+  ['不要修改 xs。',false,false], ['不要修改 sort.js。',true,false], ['Do not modify xs. Do not change files.',true,false]
+] as const)('honors a named non-mutation clause only with an independent executable input guard · %s %s',
+  async(clause,guard,allowed)=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    const file='sort.js';
+    const src='exports.order = xs => xs.sort();\n';
+    const code='exports.order = xs => xs.slice().sort();\n';
+    put(file,src);
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({inputs:[],targets:[file]})];
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[[2,4],[],[0,1,1]]}}];
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{
+        scope:'standalone',fn:'order',unchangedInputs:guard,
+        cases:[[4,2],[],[1,1,0]].map(a=>({args:JSON.stringify([a]),equals:JSON.stringify(a.slice().sort())})),
+      }}];
+      if(q.tools.includes('write_file'))return [write(file,code)];
+      return JSON.stringify({...fileReading(file,'核对范围'),question:'核对范围'});
+    };
+    const t=await run('修改 sort.js 中的 order(xs)，返回按升序排列的全新数组。'+clause);
+    expect(calls.some(q=>q.tools.includes('write_file'))).toBe(allowed);
+    expect(!!t?.delivery?.published).toBe(allowed);
+    if(allowed) expect(t?.runtime?.executionPath).toBe('solo');
+    expect(fs.readFileSync(path.join(ws,file),'utf8')).toBe(allowed?code:src);
+  },15000);
+
+it.runIf(process.platform === 'darwin').each([false,true])('uses the complete request to scope a single public interface regardless of prose length · hold %s',async hold=>{
+  runtime=new FrankensteinOrchestrator(db,runtime.vault);
+  const file='tags.js';
+  const doc=Array.from({length:70},(_,i)=>'编号 '+(i+1)+' 为合法输入，默认返回对应的编号。').join('\n');
+  const request='修复 tags.js 中的 tag(n)。\n'+doc+'\n边界修订，编号 70 的结果是 101。'+(hold?'先别修改文件。':'');
+  put(file,'exports.tag=n=>n;\n');
+  respond=q=>{
+    if(q.tools.includes('open_workspace'))return [workspaceChoice({action:hold?'ask':'edit',inputs:[],targets:hold?[]:[file]})];
+    if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[1,32,101]}}];
+    if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{
+      scope:'standalone',fn:'tag',cases:[1,32,70].map(n=>({args:JSON.stringify([n]),equals:String(n===70?101:n)})),
+    }}];
+    if(q.tools.includes('write_file'))return [write(file,'exports.tag=n=>n===70?101:n;\n')];
+    return JSON.stringify({...fileReading(file,'核对范围'),question:'核对范围'});
+  };
+  const t=await run(request);
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(!hold);
+  expect(!!t?.delivery?.published).toBe(!hold);
+  if(!hold) {
+    expect(t?.runtime?.executionPath).toBe('solo');
+    for(const tool of ['plan_examples','write_file']){
+      const call=calls.find(c=>c.tools.includes(tool));
+      expect(JSON.stringify(call?.messages)).toContain('边界修订，编号 70 的结果是 101。');
+    }
+  }
+},15000);
+
+it.each([
+  ['guide.md','Change "Before" to "After" in guide.md.','Before\n','After\n'],
+  ['layout.json','Update layout.json so view.level is 6.','{"view":{"level":3}}\n','{"view":{"level":6}}\n'],
+  ['主题.json','修改 主题.json，把 view.level 设成 6。','{"view":{"level":3}}\n','{"view":{"level":6}}\n'],
+  ['读我.md','修改 读我.md，将「Before」换成「After」。','Before\n','After\n'],
+] as const)('asks for exact operands when an edit verb alone would have skipped tool selection · %s',
+  async(file,text,original,expected)=>{
+    put(file,original);put('not-a-reference.md','NEVER_SEND_THIS');
+    const action=file.endsWith('.json')?{field:{name:'view.level',value:'6'}}:
+      {substitution:{before:'Before',after:'After'}};
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({inputs:[],targets:[file],verify:'none',...action})];
+      if(q.tools.includes('write_file'))return [write(file,expected)];
+      return JSON.stringify({...fileReading(file,'确认范围'),question:'确认范围'});
+    };
+    const t=await run(text);
+    expect(calls[0].tools).toEqual(['open_workspace']);
+    expect(calls.filter(c=>c.tools.includes('open_workspace'))).toHaveLength(1);
+    expect(JSON.stringify(calls)).not.toContain('NEVER_SEND_THIS');
+    expect(t?.runtime?.executionPath).toBe('solo');
+    expect(t?.delivery?.published).toBe(true);
+    expect(fs.readFileSync(path.join(ws,file),'utf8')).toBe(expected);
+    expect(commands).toEqual([]);
+  });
+
+it.each([
+ 'Before editing ask for approval. Change "A" to "B" in prose.md.',
+ 'Change "A" to "B" in prose.md, but wait.',
+ '请先确认再把 prose.md 中的「A」换成「B」。',
+ 'Do not edit prose.md. Show "A" and "B".',
+])('keeps the unquoted consent conditions even when the exact operands are known · %s',async request=>{
+  put('prose.md','A\n');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    inputs:[],targets:['prose.md'],verify:'none',substitution:{before:'A',after:'B'},
+  })]:JSON.stringify({...fileReading('prose.md','确认范围'),question:'确认范围'});
+  const task=await run(request);
+  expect(task?.delivery?.published).not.toBe(true);
+  expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+  expect(fs.readFileSync(path.join(ws,'prose.md'),'utf8')).toBe('A\n');
+});
+
+it.runIf(process.platform === 'darwin').each(['second', 'first', 'unresolved', 'malformed'])(
+  'settles independent value disagreements before any implementation · %s', async winner => {
+    runtime = new FrankensteinOrchestrator(db, runtime.vault);
+    const file = 'offset.js';
+    const original = 'exports.offset = n => n + 100003;\n';
+    const code = 'exports.offset = n => n + 7;\n';
+    put(file, original);
+    const okay = winner === 'first' || winner === 'second';
+    let predictions = 0;
+    respond = q => {
+      if (q.tools.includes('plan_examples')) return [{ name: 'plan_examples', args: {
+        scope: 'standalone', fn: 'offset', unchangedInputs: true,
+        cases: [1, 3, 8].map(n => ({ args: JSON.stringify([n]), equals: String(n === 3 && winner !== 'first' ? 900127 : n+7) })),
+      } }];
+      if (q.tools.includes('predict_values')) {
+        predictions++;
+        const values = winner === 'malformed' ? [8] : [8,winner === 'first'?900127:10,15];
+        return [{ name: 'predict_values', args: { values } }];
+      }
+      if (q.tools.includes('draft_reference')) {
+        const wrong = winner === 'unresolved' && ++predictions === 2;
+        return [{name:'draft_reference',args:{source:wrong ? 'module.exports = n => 5;' : 'module.exports = n => n + 7;'}}];
+      }
+      if (q.tools.includes('write_file')) return [write(file,code)];
+      return JSON.stringify({ ...fileReading(file, '确认函数需求'), question: '确认需求' });
+    };
+    const task = (await run('修复 offset.js 中 offset(n) 的实现，返回整数 n 加七。'))!;
+    const predictionsMade = calls.filter(q=>q.tools.includes('predict_values') || q.tools.includes('draft_reference'));
+    expect(predictionsMade).toHaveLength(winner === 'malformed' ? 1 : winner === 'unresolved' ? 3 : 2);
+    for (const q of predictionsMade.slice(1))expect(JSON.stringify(q.messages)).not.toContain('"args"');
+    expect(JSON.stringify(predictionsMade)).not.toMatch(/100003|900127|exports\.offset/);
+    expect(calls.some(q=>q.tools.includes('write_file'))).toBe(okay);
+    expect(!!task.delivery?.published).toBe(okay);
+    expect(fs.readFileSync(path.join(ws,file),'utf8')).toBe(okay ? code : original);
+    if (okay) {
+      expect(calls.findIndex(q=>q.tools.includes('write_file'))).toBeGreaterThan(calls.indexOf(predictionsMade[1]));
+      const evidence = task.delivery!.candidates[0].evidence;
+      const log = evidence.find(e=>e.ok && e.label.includes('需求推导'))?.log;
+      expect(log).toContain('unchangedInputs');
+      expect(log).not.toContain('900127');
+      expect(task.delivery!.candidates).toHaveLength(1);
+    }
+  });
+
+it.runIf(process.platform === 'darwin')('independently resolves disputed values even after the new return type was authorized', async () => {
+  runtime = new FrankensteinOrchestrator(db,runtime.vault);
+  const file = 'range.js';
+  put(file,'exports.inside = n => String(n);\n');
+  respond = q => {
+    if (q.tools.includes('open_workspace')) return [workspaceChoice({inputs:[],targets:[file]})];
+    if (q.tools.includes('plan_examples')) return [{ name: 'plan_examples', args: {
+      scope:'standalone',fn:'inside',cases:[{args:[3],equals:false},{args:[4],equals:true},{args:[5],equals:false}],
+    } }];
+    if (q.tools.includes('verify_returns')) return [{name:'verify_returns',
+      args:{policy:'change',sourceLines:[1],values:[false,true,true]}}];
+    if (q.tools.includes('draft_reference')) return [{name:'draft_reference',args:{source:'module.exports = n => n >= 4 && n < 5;'}}];
+    if (q.tools.includes('write_file'))return [write(file,'exports.inside = n => n >= 4 && n < 5;\n')];
+    return JSON.stringify(fileReading(file,'函数范围'));
+  };
+  const t=await run('修改 range.js 的 inside(n)，现在返回布尔值，判断整数 n 是否属于左闭右开区间 [4,5)。');
+  expect(calls.filter(c=>c.tools.includes('draft_reference'))).toHaveLength(1);
+  expect(t?.delivery?.published).toBe(true);
+  expect(t?.delivery?.candidates).toHaveLength(1);
+});
+
+it.runIf(process.platform==='darwin').each(['js','py'])(
+  'runs a separate deterministic reference without workspace content for %s', async ext => {
+    const { referenceOutputs } = await import('../../server/referenceCheck');
+    put('only-here.txt','private example');
+    const file = 'target.'+ext;
+    const js = ext==='js';
+    const refs = [0,1,4].map(x=>({file,fn:'foo',args:[x],equals:'not shared'}));
+    const code = js ? "if(require('node:fs').existsSync('only-here.txt'))throw Error(); module.exports = x => ({val:x+1});"
+      : "from pathlib import Path\nassert not Path('only-here.txt').exists()\ndef solve(x): return {'val': x+1}\n";
+    const ctx = {
+      workspacePath: ws, mode:'frankenstein' as const, activeTier:'turbo' as const, vault:runtime.vault,
+      rules:[], roleTitle:'test', modelName:'test', taskApprovedResources:new Set<string>(),
+      signal:new AbortController().signal,touchedFiles:new Set<string>(),requestPermission:async()=>false,
+    };
+    const original=fs.readdirSync(ws);
+    const result=await referenceOutputs(refs,code,ctx);
+    expect(result).toEqual([{val:1},{val:2},{val:5}]);
+    const named=js?'exports.foo = x => x + 1;':'def foo(x): return x+1';
+    expect(await referenceOutputs(refs,named,ctx)).toEqual([1,2,5]);
+    const different=js?'exports.bar = x => x + 1;':'def bar(x): return x+1';
+    expect(await referenceOutputs(refs,different,ctx)).toBeUndefined();
+    expect(await referenceOutputs(refs,js?'let i=0;module.exports=x=>++i;':'i=0\ndef solve(x):\n global i\n i+=1\n return i',ctx)).toBeUndefined();
+    expect(await referenceOutputs(refs,js?'module.exports=()=>undefined;':'def solve(x): return float("inf")',ctx)).toBeUndefined();
+    expect(await referenceOutputs(refs,code,{...ctx,activeTier:'review'})).toBeUndefined();
+    expect(fs.readdirSync(ws)).toEqual(original);
+  });
+
+it.runIf(process.platform === 'darwin').each(['named','directory','discover','unapproved','exception','skip','partial','uncovered','already-green','product','development','embedded','unsure-command'])(
+  'confines a coordinated small fix to one demonstrated suite · %s', async mode=>{
+    runtime = new FrankensteinOrchestrator(db,runtime.vault);
+    const discover = mode==='discover'||mode==='unapproved';
+    const targets=['lib/input.js','lib/output.js'];
+    put(targets[0],'exports.inc = n => n;\n');
+    put(targets[1],mode==='exception'
+      ? 'exports.run = n => { const r = require("./input").inc(n); if (r !== n) throw Error("changed"); return r; };\n'
+      : 'exports.run = n => require("./input").inc(n);\n');
+    const constraint = mode==='development' ? 'Do not change the code yet.' : mode==='product' ? 'Do not change n.' : '';
+    put('guide.md','lib/input.js 导出 inc(n)，返回整数 n 加一。\nlib/output.js 的 run(n) 调用 inc(n)，把返回的数字转成字符串。' + constraint);
+    const check = mode==='already-green'?'3':mode==='uncovered'?"4":"'4'";
+    put('suite.test.js','require("node:assert/strict").equal(require("./lib/output").run(3),'+check+');\n');
+    put('other.data','must_not_be_read');
+    respond=q=>{
+      if(q.tools.includes('select_references'))return [{name:'select_references',args:{paths:['guide.md']}}];
+      if(q.tools.includes('open_workspace')) return [workspaceChoice({action:mode==='unapproved'?'ask':'edit',
+        inputs:[],targets:[],verify:'command_literal',discoverGuide:true})];
+      if(q.tools.includes('interpret_constraints'))return [{name:'interpret_constraints',args:{r1:mode==='product'?'argument:n':'development'}}];
+      if(q.tools.includes('confirm_joint_edit'))return [{name:'confirm_joint_edit',args:{
+        decision:mode==='skip'?'hold':'together',targets:mode==='partial'?targets.slice(1):targets,
+        ...(mode==='embedded'?{verification:'exact'}:mode==='unsure-command'?{verification:'unclear'}:{}),
+      }}];
+      if(q.tools.includes('write_file'))return [
+        write(targets[0],'exports.inc = n => n+1;\n'),
+        write(targets[1],mode==='uncovered'?'exports.run = n => 4;\n':'exports.run = n => String(require("./input").inc(n));\n'),
+      ];
+      return JSON.stringify({...fileReading(targets[0],'确认范围'),question:'确认范围'});
+    };
+    const target = mode==='directory'?'lib 目录里的所有模块':targets.join(' 和 ');
+    const suffix=mode==='embedded'||mode==='unsure-command'?' 作为验收。':'。';
+    const t=(await run(discover?'照着随附约定修复 lib 目录内的全部模块，运行 node --test。':'按照 guide.md 修复 '+target+'，运行 node --test'+suffix))!;
+    expect(calls[0].tools).toEqual([discover?'open_workspace':constraint?'interpret_constraints':'confirm_joint_edit']);
+    if(mode==='unapproved')expect(calls.some(c=>c.tools.includes('confirm_joint_edit'))).toBe(false);
+    const ok=['named','directory','exception','product','discover','embedded'].includes(mode);
+    expect(!!t.delivery?.published).toBe(ok);
+    if(ok || mode==='uncovered'){
+      expect(t.runtime?.executionPath).toBe('solo');
+      expect(calls.find(c=>c.tools.includes('write_file'))?.writes.write_file?.sort()).toEqual(targets);
+      expect(JSON.stringify(calls)).not.toContain('must_not_be_read');
+      expect(calls.filter(c=>c.tools.includes('write_file'))).toHaveLength(1);
+      const evidence=t.delivery?.candidates[0]?.evidence;
+      expect(evidence?.some(e=>e.kind==='workflow' && e.label==='联合测试覆盖' && e.ok===ok)).toBe(true);
+    }else expect(calls.some(c=>c.tools.includes('write_file'))).toBe(false);
+    expect(fs.readFileSync(path.join(ws,targets[0]),'utf8')).toContain(ok?'n+1;':'n;');
+  },20000);
+
+it.runIf(process.platform==='darwin').each(['valid','repeat','scope','deny'])(
+  'lets the model correct malformed inferred examples without changing scope · %s',async mode=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    const file='step.js';
+    put(file,'exports.advance = n => n;\n');
+    const cases=[{args:[0],equals:1},{args:[1],equals:2},{args:[3]}];
+    respond=q=>{
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{
+        fn:'advance',scope:mode==='deny'?'not_authorized':'standalone',cases,
+      }}];
+      if(q.tools.includes('correct_examples'))return [{name:'correct_examples',args:{
+        ...(mode==='scope'?{fn:'another'}:{}),
+        cases:mode==='repeat'?cases:[...cases.slice(0,2),{args:[3],equals:4}],
+      }}];
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[1,2,4]}}];
+      if(q.tools.includes('write_file'))return [write(file,'exports.advance = n => n+1;\n')];
+      return JSON.stringify({...fileReading(file,'确定范围'),question:'请确认范围'});
+    };
+    const result=await run('修复 step.js 的 advance(n)，返回整数 n 加一的结果。');
+    expect(calls.filter(c=>c.tools.includes('correct_examples'))).toHaveLength(mode==='deny'?0:1);
+    expect(calls.some(c=>c.tools.includes('write_file'))).toBe(mode==='valid');
+    expect(!!result?.delivery?.published).toBe(mode==='valid');
+  });
+
+it.runIf(process.platform==='darwin').each(['product_only','development','unclear','wrong subject','missing restriction','wrong parameter'])(
+  'distinguishes a negative data requirement from an edit prohibition with a named parameter · %s', async meaning=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    put('norm.js','exports.reverse=items=>items.reverse();\n');
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({inputs:[],targets:['norm.js']})];
+      if(q.tools.includes('interpret_constraints')){
+        const r1=meaning==='development'||meaning==='unclear'?meaning:'result';
+        const r2=meaning==='wrong subject'?'input':meaning==='wrong parameter'?'argument:other':'argument:items';
+        return [{name:'interpret_constraints',args:meaning==='missing restriction'?{r2}:{r1,r2}}];
+      }
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{
+        fn:'reverse',scope:'standalone',unchangedInputs:true,
+        cases:[{args:[[]],equals:[]},{args:[[1]],equals:[1]},{args:[[1,2]],equals:[2,1]}],
+      }}];
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[[],[1],[2,1]]}}];
+      if(q.tools.includes('write_file'))return [write('norm.js','exports.reverse=items=>items.slice().reverse();\n')];
+      return JSON.stringify({...fileReading('norm.js','确定范围'),question:'确认范围'});
+    };
+    const task=await run('In norm.js update reverse(items) to return all items in reverse order without losing duplicates. Do not modify items.');
+    expect(calls.filter(c=>c.tools.includes('interpret_constraints'))).toHaveLength(1);
+    expect(calls.filter(c=>c.tools.includes('write_file'))).toHaveLength(meaning==='product_only'?1:0);
+    expect(!!task?.delivery?.published).toBe(meaning==='product_only');
+  });
+
+it.runIf(process.platform==='darwin').each(['match','wrong example','unavailable','restricted','split','quota'])(
+  'checks independent executable expectations without seeing the candidate or the guessed outputs · %s',async variant=>{
+    const [m,...rest]=db.getModels();
+    db.saveModels([{...m,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:4},...rest]);
+    runtime = new FrankensteinOrchestrator(db,runtime.vault);
+    put('clocks.js','exports.doubled=n=>n-2307;\n');
+    let sent=0;
+    respond=q=>{
+      if(q.tools.includes('plan_examples'))return [{name:'plan_examples',args:{
+        scope:variant==='restricted'?'not_authorized':'standalone',fn:'doubled',cases:[
+          {args:[0],equals:0},{args:[2],equals:4},
+          {args:[8791],equals:['wrong example','split'].includes(variant)?12345:17582},
+        ],
+      }}];
+      if(q.tools.includes('draft_reference')){
+        expect(JSON.stringify(q.messages)).not.toMatch(/2307|8791|12345|17582|exports.doubled/);
+        ++sent;
+        return [{name:'draft_reference',args:{
+          source:variant==='unavailable'?'':variant==='split'&&sent>1?'module.exports=n=>n*9':'module.exports=n=>n+n',
+        }}];
+      }
+      if(q.tools.includes('predict_values'))return [{name:'predict_values',args:{values:[0,4,17582]}}];
+      if(q.tools.includes('write_file')){
+        expect(JSON.stringify(q.messages)).not.toMatch(/module.exports=n=>n\+n|8791|12345|17582/);
+        return [write('clocks.js','exports.doubled=n=>n*2;\n')];
+      }
+      return JSON.stringify({...fileReading('clocks.js','范围'),question:'需要复核'});
+    };
+    const done=await run('Update clocks.js so doubled(n) returns twice the integer n.',variant==='quota'?{tokenLimit:400000}:undefined);
+    const allow=!['restricted','split'].includes(variant);
+    expect(!!done?.delivery?.published,JSON.stringify(done?.runtime?.errors)).toBe(allow);
+    expect(calls.some(c=>c.tools.includes('write_file'))).toBe(allow);
+    expect(sent).toBe(variant==='quota'?0:['wrong example','split'].includes(variant)?2:1);
+    expect(calls.filter(c=>c.tools.includes('predict_values'))).toHaveLength(['unavailable','quota'].includes(variant)?1:0);
+    if(allow) expect(done?.runtime?.executionPath).toBe('solo');
+  });
+
+it.each(['按 limits.md 和 policy.txt 修改 clamp.js。','Update clamp.js following limits.md and policy.txt.'])(
+  'lets the workspace tool bind all references when an ordinary edit verb cannot determine the scope · %s',async request=>{
+    put('limits.md','lower_bound_token: negative inputs must be clamped to zero');
+    put('policy.txt','identity_token: retain positive integers as is');
+    put('clamp.test.js',testCode);
+    put('different.md','different-guide-not-requested');
+    respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({inputs:['limits.md','policy.txt']})]:
+      q.tools.includes('write_file')?[write('clamp.js',fixed)]:JSON.stringify({...fileReading('clamp.js','修改负数处理'),question:'目标未核实'});
+    const t=await run(request);
+    expect(calls[0].tools).toEqual(['open_workspace']);
+    expect(JSON.stringify(calls[0].messages)).not.toMatch(/lower_bound_token|identity_token|different-guide-not-requested/);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].writes.write_file).toEqual(['clamp.js']);
+    expect(JSON.stringify(calls[1].messages)).toContain('lower_bound_token');
+    expect(JSON.stringify(calls[1].messages)).toContain('identity_token');
+    expect(JSON.stringify(calls[1].messages)).not.toContain('different-guide-not-requested');
+    expect(t?.runtime?.executionPath).toBe('solo');
+    expect(t?.delivery?.published).toBe(true);
+  },
+);
+
+it.each(['edit','ask'])('resumes an unfinished workspace choice from the original message and honors %s',async action=>{
+  const text='负数这块儿，clamp.js 跟 rules.md 对齐就行，网就别上了。';
+  db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+  put('rules.md','negative input yields 0');
+  put('clamp.test.js',testCode);
+  put('unrelated.js','unrelated_behavior_never_requested');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice(action==='ask'?
+    {action:'ask',readRestriction:'user_bans_all_files',inputs:[],targets:[],verify:'none'}:{})]:
+    q.tools.includes('write_file')?[write('clamp.js',fixed)]:JSON.stringify(fileReading('clamp.js','修改负数处理'));
+  rejectRequest=q=>q.tools.includes('open_workspace');
+  const paused=await run(text);
+  expect(paused?.runtime?.state).toBe('Paused');
+  expect(paused?.runtime?.recovery?.unresolved).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(commands).toHaveLength(0);
+  rejectRequest=undefined;
+  const done=await runtime.runTaskTurn('local','',{recovery:{
+    runId:paused!.runtime!.runId,seq:paused!.runtime!.seq,turnCount:paused!.turnCount}});
+  expect(calls[1].tools).toEqual(['open_workspace']);
+  expect(calls[1].messages).toEqual(calls[0].messages);
+  expect(done?.stream.filter(m=>m.kind==='user')).toHaveLength(1);
+  expect(done?.turnCount).toBe(1);
+  expect(JSON.stringify(calls)).not.toContain('unrelated_behavior');
+  if(action==='ask'){
+    expect(done?.runtime?.state).toBe('AwaitingConfirmation');
+    expect(commands).toHaveLength(0);
+    expect(fs.readFileSync(path.join(ws,'clamp.js'),'utf8')).toBe('module.exports = n => n;\n');
+    expect(JSON.stringify(calls)).not.toContain('negative input yields 0');
+    return;
+  }
+  expect(done?.runtime?.state).toBe('Completed');
+  expect(done?.runtime?.executionPath).toBe('solo');
+  expect(calls).toHaveLength(3);
+  expect(calls[2].writes.write_file).toEqual(['clamp.js']);
+  expect(done?.delivery?.published).toBe(true);
+});
+
+it.each(['workspace_origin', 'external', 'unclear'])(
+  'asks the original reader to distinguish a hosted page from external access (%s)', async scope => {
+    fs.rmSync(ws,{recursive:true,force:true});
+    put('catalog.json','[{"sku":"poppy"}]');
+    const requested='从零开发完整网页应用。离线展示 catalog.json 内容，交付 index.html，在隔离浏览器自测。禁止访问外部服务和使用命令行。';
+    let wider='';
+    const readers=new Set<string>();
+    respond=q=>{
+      if(q.tools.includes('open_workspace')) return [workspaceChoice({
+        action:'project',inputs:['catalog.json'],targets:[],creates:['index.html'],verify:'none'
+      })];
+      if(q.tools.includes('classify_page_resources')) return [
+        {name:'classify_page_resources',args:{scope,entries:['index.html']}}
+      ];
+      readers.add(q.model);
+      const allowed=q.messages[0].content.includes('重点检查遗漏');
+      if(allowed) wider=q.model;
+      return [{name:'submit_requirements',args:{
+        what:'展示目录',why:'离线现场查阅',question:'',
+        constraints:{browser:'permitted',commands:'forbidden',network:allowed?'permitted':'forbidden'},
+        requirements:[
+          {kind:'diff',operation:'create',target:'index.html',text:'本地目录'},
+          {kind:'browser',entry:'index.html',text:'打开目录并核实产品'},
+        ],
+      }}];
+    };
+    // Stop the fixture at the next stage, before paying for any implementation.
+    rejectRequest=q=>!q.tools.some(tool=>['open_workspace','submit_requirements','classify_page_resources'].includes(tool));
+    const task=await run(requested);
+    const clarification=calls.filter(q=>q.tools.includes('classify_page_resources'));
+    expect(readers.size).toBe(2);
+    expect(clarification).toHaveLength(1);
+    expect(clarification[0].model).toBe(wider);
+    expect(clarification[0].tools).toEqual(['classify_page_resources']);
+    expect(clarification[0].messages[1].content).toContain('poppy');
+    expect(task?.alignment?.constraints).toMatchObject({network:'forbidden',browser:'permitted',commands:'forbidden'});
+    expect(calls.every(q=>!q.tools.includes('fetch_url'))).toBe(true);
+    if(scope==='workspace_origin'){
+      expect(task?.brief.openQuestions).toEqual([]);
+      expect(task?.runtime?.requirement?.constraints?.network).toBe('forbidden');
+      expect(task?.runtime?.state).not.toBe('AwaitingConfirmation');
+    }else{
+      expect(task?.runtime?.state).toBe('AwaitingConfirmation');
+      expect(task?.brief.openQuestions.join('')).toContain('联网');
+      expect(calls.filter(c=>!c.tools.includes('open_workspace'))).toHaveLength(3);
+    }
+  }
+);
+
+it.runIf(process.platform==='darwin').each(['assertion','missing','python','unrelated','disagree','incomplete','restricted'])(
+  'verifies a small edit and creation against one immutable integration suite · %s', async mode=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    fs.rmSync(ws,{recursive:true,force:true});
+    const py=mode==='python';
+    const source=py?'lib.py':'lib.js',extra=py?'sign.py':'sign.js',test=py?'test_request.py':'request.test.js';
+    const cmd=py?'python3 -m unittest':'node --test';
+    const initial=py?'def handle(n): return n\n':'exports.handle=n=>n;\n';
+    const suite=py?
+      'import unittest\nimport lib, sign\nclass Labels(unittest.TestCase):\n def test_sign(self):\n  self.assertEqual(lib.handle(22),"+23")\n  self.assertEqual(sign.label(2),"+2")\n':
+      (mode==='missing'?'const formatter=require("./sign");\n':'')+
+      'require("node:assert/strict").equal(require("./lib").handle(22),"+23");\n';
+    put(source,initial);
+    put('rules.md',source+' 的 handle(n) 给正整数 n 加一，再通过 '+extra+' 的 label(n) 加上正号，返回字符串。');
+    put(test,suite);
+    put('unrelated.txt','NO_TINY_REFERENCE');
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({
+        action:'project',inputs:['rules.md'],targets:[source],creates:[extra],verify:'command_literal',
+        readRestriction:mode==='restricted'?'user_bans_other_files':'no_restriction',
+      })];
+      if(q.tools.includes('confirm_joint_edit'))return [{name:'confirm_joint_edit',args:{
+        decision:'together',targets:[source,extra],creates:mode==='disagree'?[source]:mode==='incomplete'?[]:[extra],
+      }}];
+      if(q.tools.includes('write_file'))return [
+        write(source,py?'from sign import label\ndef handle(n):return label(n+1)\n':
+          mode==='unrelated'?'exports.handle=n=>"+"+(n+1);\n':'exports.handle=n=>require("./sign").label(n+1);\n'),
+        write(extra,py?'def label(n):return "+"+str(n)\n':'exports.label=n=>"+"+n;\n'),
+      ];
+      return JSON.stringify({...fileReading(source,'确认范围'),question:'请核对范围'});
+    };
+    const t=(await run('按 rules.md 修改 '+source+'，新建 '+extra+'，运行 '+cmd+'。'))!;
+    const attempted=['assertion','missing','python','unrelated'].includes(mode),ok=attempted&&mode!=='unrelated';
+    expect(calls[0].tools).toEqual(['open_workspace']);
+    expect(!!t.delivery?.published).toBe(ok);
+    expect(calls.filter(q=>q.tools.includes('write_file'))).toHaveLength(attempted?1:0);
+    if(attempted){
+      expect(t.runtime!.executionPath).toBe('solo');
+      expect(t.delivery?.candidates[0]?.evidence.some(e=>e.label==='联合测试覆盖'&&e.ok===ok)).toBe(true);
+      expect(calls.find(q=>q.tools.includes('write_file'))?.writes.write_file?.sort()).toEqual([source,extra].sort());
+      expect(JSON.stringify(calls)).not.toContain('NO_TINY_REFERENCE');
+    }
+    if(mode==='restricted')expect(calls.some(q=>q.tools.includes('confirm_joint_edit'))).toBe(false);
+    expect(fs.existsSync(path.join(ws,extra))).toBe(ok);
+    if(!ok)expect(fs.readFileSync(path.join(ws,source),'utf8')).toBe(initial);
+    expect(fs.readFileSync(path.join(ws,test),'utf8')).toBe(suite);
+  },20000);
+
+it.runIf(process.platform==='darwin').each(['both-new','one-new','missing-member','wrong-kind','disconnected'])(
+  'checks every participant of a single integrated change regardless of the create/edit ratio · %s', async variant=>{
+    runtime=new FrankensteinOrchestrator(db,runtime.vault);
+    fs.rmSync(ws,{recursive:true,force:true});
+    const names=['base.js','ui/prefix.js','ui/label.js'];
+    const existing=variant==='one-new'?names.slice(0,2):names.slice(0,1);
+    const creates=names.slice(existing.length);
+    put('base.js','exports.trim=s=>s;\n');
+    if(existing.length>1)put('ui/prefix.js','exports.prefix=s=>s;\n');
+    put('format.md','base.js 的 trim(s) 去掉前后空格。ui/prefix.js 的 prefix(s) 调用 trim 加星号前缀。ui/label.js 的 label(s) 再调用 prefix 并把字母大写。用 CommonJS。');
+    put('label.test.js','require("node:assert/strict").equal(require("./ui/label").label(" hi "),"*HI");\n');
+    respond=q=>{
+      if(q.tools.includes('open_workspace'))return [workspaceChoice({action:'project',targets:existing,
+        creates,inputs:['format.md'],verify:'command_literal'})];
+      if(q.tools.includes('confirm_joint_edit'))return [{name:'confirm_joint_edit',args:{
+        decision:'together',targets:variant==='missing-member'?names.slice(1):names,
+        creates:variant==='wrong-kind'?[names[0],names[2]]:creates.slice().reverse(),
+      }}];
+      if(q.tools.includes('write_file'))return [
+        write(names[0],'exports.trim=s=>s.trim();\n'),
+        write(names[1],'exports.prefix=s=>"*"+require("../base").trim(s);\n'),
+        write(names[2],variant==='disconnected'?'exports.label=s=>"*"+require("../base").trim(s).toUpperCase();\n':
+          'exports.label=s=>require("./prefix").prefix(s).toUpperCase();\n'),
+      ];
+      return JSON.stringify({...fileReading(names[0],'确认范围'),question:'请核对范围'});
+    };
+    const t=(await run('按 format.md 改 '+existing.join('、')+'，新建 '+creates.join('、')+'，运行 node --test。'))!;
+    const ok=['both-new','one-new'].includes(variant);
+    expect(calls.filter(q=>q.tools.includes('confirm_joint_edit'))).toHaveLength(1);
+    expect(!!t.delivery?.published).toBe(ok);
+    expect(calls.filter(q=>q.tools.includes('write_file'))).toHaveLength(ok||variant==='disconnected'?1:0);
+    if(ok)expect(t.runtime!.executionPath).toBe('solo');
+    expect(fs.existsSync(path.join(ws,names[2]))).toBe(ok);
+    expect(fs.existsSync(path.join(ws,names[1]))).toBe(ok||existing.length>1);
+    if(!ok)expect(fs.readFileSync(path.join(ws,names[0]),'utf8')).toBe('exports.trim=s=>s;\n');
+  },20000);
+
+it.each(['rows','utf8','clean'] as const)('binds the whole paged reference for both independent readers · %s',async mode=>{
+  if(mode==='clean')fs.rmSync(ws,{recursive:true,force:true});
+  const body=mode==='rows'?Array(2200).fill('row').join('\n'):'🌻'.repeat(13333);
+  put('guide.md',body+'\nTAIL_OF_LOCAL_CONTRACT');
+  if(mode!=='clean')put('others.md','NEIGHBOR_MUST_STAY_PRIVATE');
+  respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
+    action:'project',inputs:['guide.md'],targets:[],creates:['out.js'],verify:'none',readRestriction:'user_bans_other_files',
+  })]:[{name:'submit_requirements',args:{
+    what:'读取输入',why:'本地运行',question:'请确认格式',
+    constraints:{commands:'forbidden',browser:'forbidden',network:'forbidden'},
+    requirements:[{kind:'diff',target:'out.js',operation:'create',text:'处理数据'}],
+  }}];
+  await run('只读点名文件，按照 guide.md 从零创建完整命令行程序 out.js。');
+  expect(calls.some(c=>c.tools.includes('open_workspace'))).toBe(mode!=='clean');
+  const readings=calls.filter(c=>c.messages[0].content.includes('需求助手'));
+  expect(readings).toHaveLength(2);
+  for(const reading of readings){
+    const text=reading.messages.map(m=>m.content).join('\n');
+    expect(text.split('TAIL_OF_LOCAL_CONTRACT')).toHaveLength(2);
+    expect(text.includes(mode==='rows'?'2000: row\\n2001: row':body)).toBe(true);
+    expect(text).not.toContain('NEIGHBOR_MUST_STAY_PRIVATE');
+    expect(text).not.toContain('继续读取 startLine=');
+  }
+  expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
+});

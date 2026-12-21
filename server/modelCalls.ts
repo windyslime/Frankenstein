@@ -81,6 +81,7 @@ export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: Anatom
     model: model.name, candidateId, latencyMs: res.latencyMs,
     responseModels: res.responseModels, outcomeUnknown: res.outcomeUnknown, identityUnconfirmed,
     type: 'usage' as const, inputTokens: res.inputTokens, outputTokens: res.outputTokens,
+    cachedInputTokens: res.cachedInputTokens, cacheCreationTokens: res.cacheCreationTokens,
     modelId: model.id, modelVersion: model.version, providerId: model.providerId, estimatedInput, estimatedOutput: res.estimatedOutput, runId: task.runtime?.runId, operation,
     detail: [
       `第 ${task.turnCount} 轮 · ${model.name}（${model.providerName}）`,
@@ -170,6 +171,7 @@ export async function completeForSlot(this: AgentRuntime,
     candidateId?: string;
     roleTitle?: string;
     iterationEffort?: 'low';
+    advisoryReport?: true;
     resetDelta?: () => void;
     requireResponse?: boolean;
     systemPrompt: string;
@@ -190,7 +192,7 @@ export async function completeForSlot(this: AgentRuntime,
   costCny: number | null;
 }> {
   const { itemId, resetDelta, requireResponse, operation, sources, candidateId: executionId,
-    roleTitle: requestedRoleTitle, iterationEffort, ...request } = opts;
+    roleTitle: requestedRoleTitle, iterationEffort, advisoryReport, ...request } = opts;
   const candidateId = operation && /^(blind|history|regression)\//.test(operation)
     ? operation.split('/')[1] : executionId;
   const operationName = operation ?? requestedRoleTitle ?? slotId;
@@ -227,27 +229,36 @@ export async function completeForSlot(this: AgentRuntime,
       candidateId, isolation,
     } : undefined;
     const prior = key && runId ? journal.operation<StreamCompletionResult>(runId, key) : undefined;
-    // A short first pass uses the same model and provider. Rework and team
-    // decisions retain the provider's normal reasoning mode. Freeze the choice
-    // per run so recovery of older requests doesn't change their input hash.
+    // Keep routing and reasoning separate. Only explicitly marked steps
+    // may request a different effort. A blind decision always keeps the
+    // provider default and every override is part of the request digest.
     const directFlash=!!runId && pair.model.modelId==='deepseek-flash' && isDirectDeepSeek(pair.provider);
     const quickEdit = directFlash && task.runtime?.executionPath==='solo' &&
       operation?.startsWith('execute/1/main/') && journal.get<boolean>(runId,'quickEdit')===true;
-    const boundedReading = directFlash && (operation==='alignment/review'||operation==='verification/design') &&
+    const boundedReading = directFlash &&
+      (operation==='alignment/extract' || operation==='alignment/review' || operation==='verification/design') &&
       journal.get<boolean>(runId,'boundedReading')===true;
-    const plannedEdit = directFlash && operation?.startsWith('execute/') && iterationEffort==='low';
+    const focusedIteration = directFlash && iterationEffort==='low' &&
+      (operation?.startsWith('execute/') || operation?.startsWith('integration/') ||
+        operation==='plan/0' || operation==='review-plan' || operation==='design/mechanism' || operation==='design/alternative');
     const projectForm = directFlash && structuralStep(operationName) &&
       journal.get<number>(runId,'projectProtocol')===1;
-    const flashReasoning = quickEdit ? 'disabled' as const : boundedReading || plannedEdit || projectForm ? 'low' as const : undefined;
+    const flashReasoning = quickEdit || directFlash && operation?.startsWith('workspace/') ? 'disabled' as const : boundedReading || focusedIteration || projectForm ? 'low' as const : undefined;
     const modelInput = [
       pair.model.modelId, pair.provider.baseUrl, task.runtime?.requirementVersion, slotId,
       request.systemPrompt, request.userPrompt, publicMessages(request.messages),
       request.tools, request.imageDataUrls?.map(digest),
-      ...(quickEdit ? [{thinking:'disabled'}] : flashReasoning==='low' ? [{reasoning_effort:'low'}] : []),
+      ...(flashReasoning==='disabled' ? [{thinking:'disabled'}] : flashReasoning==='low' ? [{reasoning_effort:'low'}] : []),
     ];
+    if (advisoryReport && prior?.state === 'failed' && prior.result?.rejectedReportDigest) {
+      if (prior.result.rejectedReportDigest !== digest(modelInput))
+        throw new RunFailure('conflict','审查报告与原始资料不一致');
+      return {res: prior.result, usedModel: pair.model, usedProvider: pair.provider, costCny: 0};
+    }
     let quota: ReturnType<typeof run.budget.reserve> | undefined;
     let estimate: number | undefined;
     let res:StreamCompletionResult;
+    let refusal:ProviderUnavailable|undefined;
     let opened=false;
     let dispatched=false;
     // Replays need no network capacity. A queued request has neither a
@@ -256,6 +267,7 @@ export async function completeForSlot(this: AgentRuntime,
     let release:(()=>void)|undefined;
     try {
       if (prior?.state!=='done') {
+        run.checkProvider(pair.provider.id);
         const signal=AbortSignal.any([opts.signal,run.controller.signal,pause]);
         try {release=await this.modelQueue.acquire(pair.model,signal);}
         catch(error) {if (!pause.aborted) throw error;}
@@ -265,6 +277,7 @@ export async function completeForSlot(this: AgentRuntime,
       if (pause.aborted) {attempt--;continue;}
       if (runId) journal.assertSettled(runId);
       if (!prior || prior.state !== 'done') {
+        run.checkProvider(pair.provider.id);
         if (!Number.isFinite(task.budgetCny) || !Number.isFinite(task.spentCny) || task.spentCny < 0 ||
             task.spentCny >= task.budgetCny) throw new RunFailure('budget', '本任务费用预算已耗尽');
       }
@@ -303,6 +316,9 @@ export async function completeForSlot(this: AgentRuntime,
         ? AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, Math.ceil(time)))]) : request.signal;
       dispatched=true;
       res = await streamModelCompletion({ ...pair, ...attemptRequest, signal, vault: this.vault });
+      // Stop queued calls before releasing this lane. The refused request
+      // still needs its own final accounting and a settled journal record.
+      if(res.deferred)refusal=run.deferProvider(pair.provider.id,pair.model.name,res.httpStatus);
     } catch(error) {
       quota?.release(0,dispatched ? null : 0);
       if (opened && runId) {
@@ -354,9 +370,19 @@ export async function completeForSlot(this: AgentRuntime,
     }
     if (runId && key) {
       const unknown = !!res.error && (res.outcomeUnknown || opts.signal.aborted);
+      // A complete stream can contain malformed arguments for an inert report.
+      // Preserve the rejection, identity and charge across recovery. Never replay
+      // the malformed payload, or apply this rule to an actionable tool batch.
+      const rejectedReport = advisoryReport && request.tools?.length === 1 && res.error &&
+        res.invalidResponse && res.usedRealApi && !unknown && res.incompleteStream === false &&
+        res.failureCause === 'model' && !res.accessDenied && !modelIdentity(pair.model,res.responseModels).unconfirmed;
+      if (rejectedReport) {
+        res = {...res, rejectedReportDigest: digest(modelInput), usedRealApi: false,
+          text:'', reasoning:'', toolCalls:[], retryable:false};
+      }
       try {
         journal.settle(runId, key, unknown ? 'unknown' : res.error ? 'failed' : 'done',
-          res.error ? null : { ...res, reasoning: '', truncatedInReasoning: res.truncatedInReasoning || !!res.reasoning }, task, () => {
+          res.error ? rejectedReport ? res : null : { ...res, reasoning: '', truncatedInReasoning: res.truncatedInReasoning || !!res.reasoning }, task, () => {
             journal.put(runId, 'response/' + key, envelope(task, slotId, operation!, modelInput, res, cost, auditSources, candidateId, auditTools));
             if (task.ledger.length > before) this.db.appendAuditEvent(task.id, task.ledger[before]);
           });
@@ -382,11 +408,10 @@ export async function completeForSlot(this: AgentRuntime,
     res.text = '';
     res.toolCalls = [];
     const repair = operation === 'alignment/extract/repair' || operation === 'alignment/review/repair';
-    if (res.deferred) {
-      const message = pair.model.name + ' 暂无可用账号。已保存已完成的操作，恢复渠道后可以继续。';
-      (card.requestIssues??=[]).push(message);
+    if (refusal) {
+      (card.requestIssues??=[]).push(refusal.message);
       card.streaming=false;
-      throw new ProviderUnavailable(message);
+      throw refusal;
     }
     const waitMs = !repair && pair === primary && res.retryable && attempt < 2 ? 400 * 2 ** attempt : 0;
     const rig = this.db.getRigSlots()[slotId];

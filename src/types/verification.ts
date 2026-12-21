@@ -44,7 +44,7 @@ export const CHECK_FIELDS: Record<CheckKind, readonly string[]> = {
   history: ['repair'],
   command: ['command', 'exitCode'],
   browser: ['entry', 'selector', 'assert', 'screenshot', 'width', 'height', 'visualReview'],
-  replay: ['entry', 'screenshot', 'width', 'height', 'visualReview'],
+  replay: ['entry', 'screenshot', 'width', 'height', 'visualReview', 'fps'],
   assertion: ['probe', 'visualReview'],
 };
 
@@ -79,8 +79,15 @@ export interface DecisionContract {
 
 export type JsonValue = string | number | boolean | null;
 export type Bounds3D = { min: [number,number,number]; max: [number,number,number] };
+// Match the actual local page host. Reject out-of-range requests before
+// capture, since the renderer would silently clamp them to another size.
+export const VIEWPORT_LIMITS = { minWidth: 320, maxWidth: 3840, minHeight: 240, maxHeight: 2160 } as const;
+export const validPlaybackRate = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
 type Dimensions = { width: number; height: number };
 export interface Observation {
+  /** Operation dispatch only. A completed path does not certify the outcome. */
+  flowComplete?:boolean;
+  publicExamples?:number;
   jsonValid?: boolean;
   left?: Bounds3D;
   right?: Bounds3D;
@@ -95,6 +102,9 @@ export interface Observation {
   separate?: boolean;
   frame?: number;
   frames?: number;
+  segmentIndex?: number;
+  /** Argument to the public export API, not a wall-clock rendering speed. */
+  requestedFps?: number;
 }
 export type ProbeSpec = { file: string } & (
   | { kind: 'json' }
@@ -114,7 +124,7 @@ export type CheckSpec =
   | { kind: 'workflow'; rule: 'noCommands' }
   | { kind: 'history'; repair?: boolean }
   | { kind: 'command'; command: string; exitCode?: number }
-  | { kind: 'browser' | 'replay'; entry: string; width?: number; height?: number;
+  | { kind: 'browser' | 'replay'; entry: string; width?: number; height?: number; fps?: number;
       selector?: string; assert?: 'visible'; screenshot?: true; visualReview?: boolean; entrySource?: 'unique' }
   | { kind: 'assertion'; probe: ProbeSpec; visualReview?: boolean };
 

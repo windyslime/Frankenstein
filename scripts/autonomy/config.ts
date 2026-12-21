@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { clearPlaceholderPrices } from '../../src/data/legacyData';
+import { freeModel } from './workBuddyFree';
 import { isWorkBuddy, modelAllowed } from '../../src/services/workbuddy';
 import { loadWorkBuddyModelIds } from '../../server/localWorkBuddy';
 import type { FrankensteinDatabase } from '../../server/db';
@@ -13,6 +14,7 @@ export const teamIds = [flashId, 'workbuddy-gateway:minimax-m4', 'workbuddy-gate
 // abandoned runs. A benchmark must never do this to a running workbench.
 export function readBenchmarkConfig(
   dataDir = process.env.FRANKENSTEIN_DATA_DIR || path.join(os.homedir(), '.frankenstein'),
+  profile: 'default' | 'workbuddy-free-only' = 'default',
 ) {
   const db = new DatabaseSync(path.join(dataDir, 'frankenstein.db'), { readOnly: true });
   try {
@@ -27,13 +29,16 @@ export function readBenchmarkConfig(
       return JSON.parse(value);
     };
     const allowed = loadWorkBuddyModelIds();
-    const catalog = get<ReturnType<FrankensteinDatabase['getProviders']>>('providers').map(
+    const catalog = get<ReturnType<FrankensteinDatabase['getProviders']>>('providers').map<
+      ReturnType<FrankensteinDatabase['getProviders']>[number]
+    >(
       ({ allowedModelIds: _, ...p }) => (allowed && isWorkBuddy(p) ? { ...p, allowedModelIds: allowed } : p),
     );
+    const selected = profile === 'workbuddy-free-only' ? [freeModel] : teamIds;
     const models = get<ReturnType<FrankensteinDatabase['getModels']>>('models')
       .filter(
         (m) =>
-          teamIds.includes(m.id) &&
+          selected.includes(m.id) &&
           m.id === m.providerId + ':' + m.modelId &&
           modelAllowed(
             catalog.find((p) => p.id === m.providerId),

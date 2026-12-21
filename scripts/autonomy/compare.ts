@@ -6,7 +6,8 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { FrankensteinDatabase } from '../../server/db';
 import { SecretVault } from '../../server/keychain';
-import { readBenchmarkConfig } from './config';
+import { flashId, readBenchmarkConfig } from './config';
+import { buildAssignmentsFromPreset, FLASH_RIG } from '../../src/data/anatomicalSlots';
 import { isDirectDeepSeek } from '../../src/data/availableModels';
 import { maximumOutput, modelContext } from '../../server/modelLimits';
 import { grade } from './grade';
@@ -18,11 +19,12 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 const args = process.argv.slice(2);
 const option = (key: string, fallback: string) =>
   args.find((v) => v.startsWith(key + '='))?.slice(key.length + 1) ?? fallback;
+const directOnly=args.includes('--direct-only');
 const names = option('--cases', Object.keys(cases).join(',')).split(',');
 const clients = option('--clients', 'frank,open,pi').split(',');
 const repeats = Number(option('--repeat', '1'));
 if (
-  args.some((a) => a !== '--live' && !/^--(?:cases|clients|repeat)=/.test(a)) ||
+  args.some((a) => a !== '--live' && a !== '--direct-only' && !/^--(?:cases|clients|repeat)=/.test(a)) ||
   new Set(args.map((a) => a.split('=')[0])).size !== args.length ||
   new Set(names).size !== names.length ||
   new Set(clients).size !== clients.length ||
@@ -36,7 +38,7 @@ if (
   throw Error(
     'Explicit --live required. Options: --cases=' +
       Object.keys(cases).join(',') +
-      ' --clients=frank,open,pi --repeat=1',
+      ' --clients=frank,open,pi --repeat=1 --direct-only',
   );
 if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec'))
   throw Error('Live grading needs the macOS isolated runner');
@@ -53,7 +55,7 @@ const versions = Object.fromEntries(
 );
 const manifest = {
   versions,
-  model: 'deepseek-flash',
+  model: 'deepseek-flash',directOnly,
   clients,
   repeats,
   started: new Date().toISOString(),
@@ -63,7 +65,14 @@ const manifest = {
   })),
 };
 fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2));
-const { dataDir, models, providers, slots, rules } = readBenchmarkConfig();
+const config=readBenchmarkConfig();
+const { dataDir, rules }=config;
+const slots=directOnly?buildAssignmentsFromPreset(FLASH_RIG):config.slots;
+const models=directOnly?config.models.filter(m=>m.id===flashId):config.models;
+const providers=directOnly?config.providers.filter(p=>isDirectDeepSeek(p)&&models.some(m=>m.providerId===p.id)):config.providers;
+if(directOnly&&(providers.length!==1||models.length!==1||
+  !Object.values(slots).every(s=>s.locked&&s.modelId===flashId&&!s.backupModelId)))
+  throw Error('Direct Flash configuration unavailable');
 const vault = new SecretVault(dataDir);
 const provider = providers.find((p) => isDirectDeepSeek(p));
 const key = provider && vault.getSecret(provider.apiKeyRef);
@@ -76,6 +85,7 @@ const opModel = 'directds/' + flash;
 const openConfig = JSON.stringify({
   model: opModel,
   small_model: opModel,
+  enabled_providers:['directds'],
   provider: {
     directds: {
       npm: '@ai-sdk/openai-compatible',
@@ -133,6 +143,10 @@ function launch(client: string, cwd: string, dbDir: string, prompt: string) {
     bin = 'opencode';
     argv = ['run', '--dir', cwd, '--format', 'json', '-m', opModel, prompt];
     env.OPENCODE_CONFIG_CONTENT = openConfig;
+    env.OPENCODE_DISABLE_AUTOUPDATE = '1';
+    env.OPENCODE_DISABLE_MODELS_FETCH = '1';
+    env.XDG_CONFIG_HOME = path.join(dir,'open-config');
+    env.XDG_DATA_HOME = path.join(dir,'open-data');
   } else if (client === 'pi') {
     bin = pi;
     argv = [
@@ -194,6 +208,9 @@ for (let round = 1; round <= repeats; round++)
     const scenario = cases[name];
     const base = path.join(dir, name + '-' + round);
     const initial = path.join(base, 'base');
+    // A new-project task has no seed files. Give all clients the same
+    // empty tracked baseline without adding a marker file to the prompt.
+    fs.mkdirSync(initial, { recursive: true });
     for (const [file, content] of Object.entries(scenario.files)) {
       const dest = path.join(initial, file);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -211,7 +228,7 @@ for (let round = 1; round <= repeats; round++)
       ]);
     git('init', '-q');
     git('add', '.');
-    git('-c', 'user.name=Benchmark', '-c', 'user.email=bench@example.invalid', 'commit', '-qm', 'baseline');
+    git('-c', 'user.name=Benchmark', '-c', 'user.email=bench@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline');
     const dbDir = path.join(base, 'db');
     const db = new FrankensteinDatabase(dbDir, initial);
     db.saveProviders(providers);
@@ -244,6 +261,10 @@ for (let round = 1; round <= repeats; round++)
           dependencies: n.dependencies.length,
         }));
         audit.state = task?.runtime?.state;
+        if(task?.runtime?.runId){
+          const choice=data.runs.get<import('../../server/workspaceAction').WorkspaceAction>(task.runtime.runId,'workspaceAction');
+          if(choice)audit.intent={action:choice.action,access:choice.access,inputs:choice.inputs,targets:choice.targets,verify:choice.verify};
+        }
         audit.path = task?.runtime?.executionPath;
         audit.published = task?.delivery?.published;
         audit.operations = task?.runtime?.roleRequests?.map((r) =>

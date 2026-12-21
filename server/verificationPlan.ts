@@ -10,6 +10,8 @@ import { usesBrowser, usesCommand } from './contract';
 
 type PageCheck = Extract<VerificationCheck, { entry: string }>;
 export interface TestPlan {
+  publicMethods?: string[];
+  protectedInputs?: {file:string;text:string}[];
   moduleCases?: import('./moduleChecks').ModuleCase[];
   soloGuard?: import('./soloProof').SoloGuard;
   // Explicit benchmark plans may omit the live, versioned obligations.
@@ -24,6 +26,7 @@ export interface TestPlan {
   browser: boolean;
   noBrowser?: boolean;
   replay: boolean;
+  requireReplayEnd?: boolean;
 }
 
 export function compileVerification(spec: FrozenRequirement,
