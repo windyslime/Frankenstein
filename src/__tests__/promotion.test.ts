@@ -597,6 +597,10 @@ it('never dispatches without explicit run authorization and validates profile, c
     '--count', '1', '--cap-cny', '1');
   expect(wrongProfile.code).toBe(1);
   expect(wrongProfile.err).toMatch(/须明确核准/);
+  const retired = await cli('run', '--dir', dir, '--authorize', '--profile', profile,
+    '--count', '1', '--cap-cny', '1');
+  expect(retired.code).toBe(1);
+  expect(retired.err).toMatch(/旧版派发已停用/);
 
   expect(collect(dir, freeze).results).toEqual([]);
   expect(collect(dir, freeze).pending.every(p => p.stage === 'unstarted')).toBe(true);

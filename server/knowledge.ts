@@ -1,3 +1,5 @@
+import {DiagnosticLearning} from './diagnosticLearning';
+import type {WorkContext} from './workContext';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -24,6 +26,7 @@ export function transition(successes:number, failures:number, passed:boolean):Kn
 
 interface RecallSnapshot {
   enabled: boolean;
+  diagnostics?: string;
   entries: { id:string; fingerprint:string }[];
   recipes: { id:string; version:number; fingerprint:string }[];
 }
@@ -39,7 +42,9 @@ function scopeFor(task:TaskRecord) {
 }
 
 export class Knowledge {
+  readonly diagnostics:DiagnosticLearning;
   constructor(private sql:DatabaseSync) {
+    this.diagnostics=new DiagnosticLearning(sql);
     sql.exec([
       'CREATE TABLE IF NOT EXISTS knowledge (project TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(project,id))',
       'CREATE TABLE IF NOT EXISTS knowledge_settings (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL)',
@@ -186,6 +191,14 @@ export class Knowledge {
     throw new Error('必须完成隔离测试并明确审核通过');
   }
 
+  private normal(task:TaskRecord) {
+    const board=task.runtime!;
+    return (board.strategyProfile?.settings.recall??'normal')==='normal'&&this.enabled(board.workspace);
+  }
+  diagnose(task:TaskRecord,context:WorkContext,log:string) {
+    return this.normal(task)?this.diagnostics.diagnose(task.runtime!.diagnostics,context,log):'';
+  }
+
   recall(project:string, task?:TaskRecord) {
     const memory:Record<MemoryType,string[]> = {user:[],project:[],model:[],experience:[]};
     for (const entry of this.recallEntries(project,task)) memory[entry.kind].push(entry.text);
@@ -198,7 +211,9 @@ export class Knowledge {
   freezeRecall(task:TaskRecord, runs:RunStore, entries:MemoryEntry[]) {
     const board=task.runtime!;
     const project=board.workspace;
+    board.diagnostics=this.diagnostics.snapshot(this.normal(task));
     const snapshot:RecallSnapshot={
+      diagnostics:digest([board.diagnostics.version,board.diagnostics.enabled]),
       enabled:this.enabled(project),
       entries:entries.map(e=>({id:e.id,fingerprint:memoryFingerprint(e)})),
       recipes:this.activeRecipes(task).map(r=>({id:r.id,version:r.version,fingerprint:digest(r)})),
@@ -232,6 +247,9 @@ export class Knowledge {
       return this.recallEntries(project,task);
     }
     if (board.memoryRevision!==digest(snapshot) || snapshot.enabled!==this.enabled(project)) return changed();
+    const set=board.diagnostics;
+    if(snapshot.diagnostics && (!set || digest([set.version,set.enabled])!==snapshot.diagnostics||
+        !this.diagnostics.valid(set,this.normal(task))))return changed();
     const allowed=this.recallEntries(project,task,new Set(snapshot.entries.map(e=>e.id)));
     if (this.activeRecipes(task,runs).length!==snapshot.recipes.length) return changed();
     return snapshot.entries.map(row=>allowed.find(e=>e.id===row.id && memoryFingerprint(e)===row.fingerprint) ?? changed());
@@ -270,7 +288,7 @@ export class Knowledge {
 
   captureUser(task:TaskRecord,vault:SecretVault) {
     const project=task.workspacePath!;
-    if (!this.enabled(project)) return;
+    if (!this.enabled(project)||task.runtime?.strategyProfile?.settings.recall==='off') return;
     const confirmed = task.runtime?.requirement;
     if (!confirmed || confirmed.workspace !== project) return;
     for (const text of confirmed.remember ?? []) {
@@ -289,7 +307,8 @@ export class Knowledge {
   record(task:TaskRecord, models:ModelConfig[], vault:SecretVault) {
     const board=task.runtime!;
     const project=board.workspace;
-    if (!this.enabled(project)) return;
+    if (!this.normal(task)) return;
+    this.diagnostics.record(task,projectKey(project));
     const selected=task.delivery?.candidates.find(c=>c.id===task.delivery?.selected);
     const passed=!!selected?.passed;
     const proof=selected?.evidence.flatMap(e=>e.digest?[e.digest]:[]) ?? [];

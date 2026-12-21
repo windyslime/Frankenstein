@@ -88,6 +88,7 @@ beforeEach(async () => {
   };
   upstream = http.createServer((req, res) => {
     let body = '';
+    req.setEncoding('utf8');
     req.on('data', (b) => (body += b));
     req.on('end', () => {
       const { messages, model, tools = [] } = JSON.parse(body);
@@ -2181,3 +2182,34 @@ it.each(['corrected','still invalid','rejected'] as const)(
     expect(task.delivery?.candidates[0].passed).toBe(outcome==='corrected');
     expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe(outcome==='corrected'?'const n = 1':'const n = 2');
   });
+
+it('compares two measured routes under one fully pinned rig without a third model', async () => {
+  mode='standard';
+  const {db}=server;
+  const [model]=db.getModels();
+  db.saveModels([model]);
+  const slots=createEmptyRig();
+  for(const seat of Object.values(slots))Object.assign(seat,{modelId:model.id,locked:true});
+  db.saveRigSlots(slots);
+  const command='node --check app.js';
+  Object.assign(server.orchestrator,{isolatedCommand:async (command:string,dir:string)=>({
+    command,exitCode:0,durationMs:fs.readFileSync(path.join(dir,'app.js'),'utf8').endsWith('1')?18:75,lines:['checked']
+  })});
+  const base=reply;
+  reply=(sys,prompt,afterTool)=>{
+    if(sys.includes('需求助手'))return reading(['入口',{kind:'diff',target:'app.js'}],
+      ['计时',{kind:'assertion',probe:{file:'app.js',kind:'performance',command,maxMs:200}}]);
+    if(sys.includes('独立设计'))return {commands:[command]};
+    if(sys.includes('独立盲审'))return {passed:true,score:++reviews===1?55:95,blockers:[],
+      checks:[{id:'C1',status:'passed',evidence:['E1']},{id:'C2',status:'passed',evidence:['E2','E3']}]};
+    return base(sys,prompt,afterTool);
+  };
+  const d=await send('创建 app.js 文件。请选择耗时最短的方案');
+  const result=await send({itemId:d.alignment!.itemId,optionId:'confirm'});
+  expect(result.delivery?.mode,JSON.stringify(result.runtime?.errors)).toBe('compete');
+  expect(result.delivery?.published,result.delivery?.stop).toBe(true);
+  expect(result.delivery?.candidates.map(c=>c.evidence.find(e=>e.measurement)?.measurement?.value)).toEqual([18,75]);
+  expect(fs.readFileSync(path.join(workspace,'app.js'),'utf8')).toBe('const n = 1');
+  expect(new Set(requests.map(r=>r.model))).toEqual(new Set([model.modelId]));
+  expect(requests.filter(r=>r.sys.includes('独立盲审')).every(r=>!r.prompt.includes('PRIVATE_THOUGHT'))).toBe(true);
+});

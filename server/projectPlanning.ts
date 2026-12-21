@@ -1,3 +1,4 @@
+import { changeGuidance,reshapeGraph } from './graphChange';
 import { fitContext } from './context';
 import { readablePaths, type WorkspaceAction } from './workspaceAction';
 import type { ModelConfig } from '../src/types/domain';
@@ -51,17 +52,22 @@ export async function correctProject(input:DeliveryInput,runs:RunStore,reviewer:
   let nodes=board.nodes;
   let instruction=input.executionBrief;
   let issues=first;
+  let replaced=false;
   for(let pass=1;pass<=3;pass++){
     const change=planReviewContext(runs,board.runId,input.headModelUsed,
       {request,checks,issues,original:instruction,nodes});
     const update=objectFrom(await inference('head',input.headPair,'修订协作分工',change.note+
-      '逐项解决阻断问题。可以修正尚未开工的内部接口以消除冲突，不得改变用户要求、公开接口、文件归属、角色、验收、权限、预算或节点数量。'+
+      '逐项解决阻断问题。可以修正尚未开工的内部接口以消除冲突，不得改变用户要求、公开接口、验收、权限或总预算。'+changeGuidance+
       '仅输出 JSON {"instruction":"追加给所有开发者的一致更正，覆盖旧约定","revisions":[{"id":"节点ID","contract":"该节点修正后的完整契约"}]}。'+
       'instruction 只写明确增量，不复述原方案。revisions 仅列变化的节点，必填 id，可选 contract、input、output（每项完整字符串，各不超过8000字符）或 dependencies（节点编号数组）。同一节点只列一次。未变字段一律省略。',
       change.text,undefined,[],'plan-correction/'+pass,[...sources,...change.sources]));
     if(typeof update.instruction!=='string'||!update.instruction.trim())
       throw new RunFailure('planning','缺少可复核的修订说明');
-    nodes=reviseGraph(nodes,update.revisions??[],board.workspace,checks.map(c=>c.id),true);
+    if(update.replacement!==undefined){
+      if(update.revisions!==undefined)throw new RunFailure('planning','同次修订只能指定一份分工');
+      nodes=reshapeGraph(nodes,update.replacement,board.workspace,checks.map(c=>c.id),update.reopen).nodes;
+      replaced=true;
+    }else nodes=reviseGraph(nodes,update.revisions??[],board.workspace,checks.map(c=>c.id),true);
     instruction+='\n全队一致更正 '+pass+'（取代旧设计中的冲突条目）\n'+update.instruction.trim();
     const review=planReviewContext(runs,board.runId,reviewer.model,
       {request,checks,issues,proposed:instruction,nodes,tier,assignments,constraints:board.requirement!.constraints});
@@ -80,7 +86,8 @@ export async function correctProject(input:DeliveryInput,runs:RunStore,reviewer:
         commit:()=>{
           board.nodes=nodes;
           input.executionBrief=instruction;
-          runs.put(board.runId,'plan-revisions',revisions);
+          if(replaced)runs.put(board.runId,'approved-graph',nodes);
+          else runs.put(board.runId,'plan-revisions',revisions);
           runs.put(board.runId,'corrected-brief',instruction);
           runs.put(board.runId,'review-plan',true);
         }

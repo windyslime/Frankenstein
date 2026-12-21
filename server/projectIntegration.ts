@@ -4,6 +4,7 @@ import { RunFailure } from './failures';
 import { type Snapshots, workspaceRevision } from './snapshots';
 import type { RepairGroup } from './projectRepair';
 import type { Candidate } from './tournament';
+import type {Refinement} from '../src/types/engineering';
 import type { CandidateReport, CompetitionMeasurement, Evidence, LedgerEvent } from '../src/types/domain';
 
 export { readFindings, type Finding } from './developmentFindings';
@@ -48,6 +49,9 @@ export function developmentTime(total:number|undefined,browser:boolean,costs:Dev
 }
 
 export interface Inspection {
+  observations?:string[];
+  /** Distinct in-scope files in failed runtime checks. Never reviewer prose or timestamps. */
+  sites?:string[];
   reviewed?:boolean;
   failures:number;
   blocking:number;
@@ -57,24 +61,40 @@ export interface Inspection {
   views?:Evidence[];
 }
 
-function preferInspection(current:Inspection,prior:Inspection) {
-  if(current.failures!==prior.failures)return current.failures<prior.failures;
-  if(prior.reviewed&&current.reviewed===false&&!prior.blocking)return false;
-  if(current.reviewed&&prior.reviewed===false&&!current.blocking)return true;
-  if(current.blocking!==prior.blocking)return current.blocking<prior.blocking;
-  const a=current.measurement,b=prior.measurement;
-  if(!b)return true;
-  if(!a||a.id!==b.id||a.samples!==b.samples||a.direction!==b.direction||a.label!==b.label)return false;
-  return a.direction==='max'?a.value>b.value:a.value<b.value;
+type Decision=Omit<Refinement,'candidate'>;
+function compare(current:Inspection,revision:string,prior?:Inspection,previous?:string):Decision {
+  const before=new Set(prior?.observations),after=new Set(current.observations);
+  const lost=[...before].filter(id=>!after.has(id)).length;
+  const added=[...after].filter(id=>!before.has(id)).length;
+  const a=current.measurement,b=prior?.measurement;
+  const same=a&&b&&a.id===b.id&&a.samples===b.samples&&a.direction===b.direction&&a.label===b.label;
+  const choose=(selected:boolean,reason:string):Decision=>({
+    revision,previous,selected,reason,lost,added,retained:selected?revision:previous!,
+    metric:a&&{id:a.id,direction:a.direction,samples:a.samples,before:same?b.value:undefined,after:a.value}
+  });
+  if(!prior)return choose(true,'首次试跑，作为后续对照');
+  if(current.failures!==prior.failures)return choose(current.failures<prior.failures,'比较未通过的必验项');
+  if(!prior.failures&&!prior.blocking&&lost)return choose(false,'未复现之前已验证的操作结果');
+  if(prior.reviewed&&current.reviewed!==true&&!prior.blocking)return choose(false,'缺少同等独立复查');
+  if(current.blocking!==prior.blocking)return choose(current.blocking<prior.blocking,'比较可复现的阻断问题');
+  if(b){
+    if(!same)return choose(false,'缺少相同条件的测量');
+    if(a.value!==b.value)return choose(a.direction==='max'?a.value>b.value:a.value<b.value,'比较同一目标的实测值');
+  }
+  if(current.reviewed&&prior.reviewed===false&&!current.blocking)return choose(true,'补齐独立复查');
+  if(added&&!lost&&current.reviewed)return choose(true,'保留已验证行为并新增可核对的结果');
+  return choose(false,'没有可观察的改善，保留原版本');
 }
 interface BuildOptions {
   initial:Candidate;
   priorFailure?:{revision:string;check:Inspection};
   pool:Snapshots;
   files:string[];
-  rounds:number;
+  /** Only set for callers requesting a fixed experiment budget. */
+  rounds?:number;
   ready():Promise<void>;
   admit(stage:'check'|'edit'|'repair',pass:number,revision:string):boolean;
+  decide?(row:Decision):void;
   observe(candidate:Candidate,pass:number,revision:string,final:boolean,changed:string[]):Promise<Inspection>;
   edit(dir:string,feedback:string,pass:number,groups?:RepairGroup[],views?:Evidence[]):Promise<Candidate>;
 }
@@ -86,9 +106,11 @@ export async function refineBuild(opts:BuildOptions) {
   const {pool,initial,files}=opts;
   let current=initial;
   let changed:string[]=[];
-  let safest: {build:Candidate;check:Inspection}|undefined;
+  let safest: {build:Candidate;check:Inspection;revision:string}|undefined;
   const seen=new Set<string>();
-  for(let i=0;i<=opts.rounds;i++){
+  const sites=new Set<string>();
+  let stale=0,polished=false;
+  for(let i=0;i<=(opts.rounds??Infinity);i++){
     await opts.ready();
     const tracked:string[]=[];
     const revision=workspaceRevision(current.dir,file=>tracked.push(file));
@@ -108,7 +130,22 @@ export async function refineBuild(opts:BuildOptions) {
     const best:Inspection|undefined=safest?.check;
     // A skipped inspection has no opinion. Never treat missing feedback as
     // evidence that an optional edit improved a clean, reviewed build.
-    if(!best||preferInspection(check,best))safest={build:current,check};
+    const decision=compare(check,revision,best,safest?.revision);
+    opts.decide?.(decision);
+    if(decision.selected)safest={build:current,check,revision};
+    if(opts.rounds===undefined){
+      // Clear a stagnation streak only on a concrete reduction of defects
+      // or a previously unseen location. A moving line or noisy trace never
+      // extends the loop. Admission below still reserves final verification.
+      const fresh=check.sites?.some(file=>!sites.has(file));
+      for(const file of check.sites??[])sites.add(file);
+      const improved=!best||check.failures<best.failures||
+        check.failures===best.failures&&check.blocking<best.blocking;
+      stale=improved||fresh?0:stale+1;
+      const optional=!check.failures&&!check.blocking;
+      if(stale>=2||polished)break;
+      if(optional)polished=true;
+    }
     const stage=check.failures>0?'repair':'edit';
     if(!check.feedback.trim()||i===opts.rounds||!opts.admit(stage,i+1,revision))break;
     const draft=pool.fork(current.dir);

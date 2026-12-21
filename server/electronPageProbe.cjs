@@ -7,6 +7,23 @@ const { randomUUID } = require('node:crypto');
 const http = require('node:http');
 const path = require('node:path');
 
+// This executable is an unattended, disposable process. The default
+// Electron exception dialog blocks timers (including the owner watchdog)
+// after the parent disappears. Never publish evidence after a fatal error.
+function stopProbe(){
+  if(app.isReady())app.exit(3);
+  else process.exit(3);
+}
+process.once('uncaughtException',stopProbe);
+process.once('unhandledRejection',stopProbe);
+process.stdout.on('error',stopProbe);
+process.stderr.on('error',stopProbe);
+const profile=process.env.FRANKENSTEIN_PROBE_PROFILE;
+if(profile){
+  app.setPath('userData',profile);
+  app.setPath('sessionData',profile);
+  delete process.env.FRANKENSTEIN_PROBE_PROFILE;
+}
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('enable-webgl');
 
@@ -25,17 +42,18 @@ const ownerPid = Number(process.env.FRANKENSTEIN_PROBE_OWNER);
 if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
   delete process.env.FRANKENSTEIN_PROBE_OWNER;
   const started = performance.now();
+  const limit=Number(process.env.FRANKENSTEIN_PROBE_LIMIT);
+  delete process.env.FRANKENSTEIN_PROBE_LIMIT;
+  const watchdog=Number.isSafeInteger(limit)&&limit>=8000&&limit<=300000 ? limit+5000 : 65000;
   setInterval(() => {
-    // The caller already stops probes within 60 seconds. Also cover PID
-    // reuse or a platform where checking the owner is unavailable.
-    if (performance.now() - started > 65000) return app.exit(3);
+    // Sequential replay can take longer than ordinary interaction.
+    if (performance.now() - started > watchdog) return stopProbe();
     try {
       process.kill(ownerPid, 0);
     } catch (error) {
-      if (error.code === 'ESRCH') app.exit(3);
+      if (error.code === 'ESRCH') stopProbe();
     }
   }, 750).unref();
-  process.stdout.once('error', () => app.exit(3));
 }
 const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
 const workspaceRoot = fs.realpathSync(spec.workspacePath);
@@ -72,8 +90,57 @@ const consoleWarnings = [];
 const consoleLogs = [];
 const loadErrors = [];
 
+// Browser requests stay on this origin. Only this isolated session receives
+// the short-lived transport header. The host runs the handler in a separate
+// sandbox and returns JSON. It never executes in this Electron process.
+const service=spec.service;
+const ticket=randomUUID();
+let reopened=false,sequence=0;
+const replies=new Map();
+if(service){
+  // Unlike a static page, the handler requires its parent for every
+  // request. A lost IPC pipe invalidates the entire observation.
+  process.stdin.on('error',stopProbe);
+  const lines=require('node:readline').createInterface({input:process.stdin});
+  lines.once('close',stopProbe);
+  lines.once('error',stopProbe);
+  lines.on('line',line=>{
+    try {
+      const response=JSON.parse(line);
+      replies.get(response.id)?.(response);
+    } catch { /* invalid frames time out */ }
+  });
+}
+async function forward(req,res){
+  const id=++sequence;
+  let timer;
+  try{
+    if(id>10||req.headers['x-frank-session']!==ticket||!['POST','GET'].includes(req.method))
+      throw Error();
+    let size=0;
+    const chunks=[];
+    for await(const part of req){
+      if((size+=part.length)>8192)throw Error();
+      chunks.push(part);
+    }
+    const frame={id,method:req.method,body:Buffer.concat(chunks).toString('utf8'),reopened};
+    const reply=new Promise((resolve,reject)=>{
+      replies.set(id,resolve);
+      timer=setTimeout(reject,8000);
+    });
+    process.stdout.write('\n'+service.pipeId+JSON.stringify(frame)+'\n');
+    const {status,body}=await reply;
+    res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'});
+    res.end(body);
+  }catch{
+    res.writeHead(502);
+    res.end();
+  }finally{clearTimeout(timer);replies.delete(id)}
+}
+
 const server = http.createServer((req, res) => {
   try {
+    if(service&&req.url===service.route){void forward(req,res);return}
     const rawUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const decoded = decodeURIComponent(rawUrl.pathname).replace(/^\/+/, '') || 'index.html';
     const full = path.resolve(workspaceRoot, decoded);
@@ -157,7 +224,7 @@ function sampleBitmapDiversity(nativeImage) {
 
 // Only the isolated host script can yield actions. The hidden page never
 // receives a bridge, a debugging endpoint or access to the user's desktop.
-async function drivePage(contents, code, recordFrame, memory) {
+async function drivePage(contents, code, recordFrame, memory, prior) {
   const evaluate = code => contents.executeJavaScriptInIsolatedWorld(990, [{code}]);
   const channel = contents.debugger;
   const attach=!channel.isAttached();
@@ -166,8 +233,10 @@ async function drivePage(contents, code, recordFrame, memory) {
     await channel.sendCommand('Page.enable');
     await channel.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
     await channel.sendCommand('Page.setInterceptFileChooserDialog',{enabled:true});
+    if(prior)await evaluate('void (globalThis.__frankPrior='+JSON.stringify(prior)+')');
+    let [width,height]=BrowserWindow.fromWebContents(contents).getContentSize();
     const inside = p => Array.isArray(p) && p.length === 2 &&
-      p.every((v,i)=>Number.isFinite(v) && v >= 0 && v < (i ? viewportHeight : viewportWidth));
+      p.every((v,i)=>Number.isFinite(v) && v >= 0 && v < (i ? height : width));
     let next=await evaluate(code);
     for (let i=0; !next.done; i++) {
       if (i >= 12) throw Error('Too many input steps');
@@ -190,6 +259,20 @@ async function drivePage(contents, code, recordFrame, memory) {
         buttons:pressed?buttons[button]:0,button:type==='mouseMoved'&&!pressed?'none':button,
         clickCount:type==='mouseMoved'?0:1,
       });
+      if(act==='reopen'){
+        const trace=next.value.trace;
+        if(prior||!Array.isArray(trace)||trace.length>12)throw Error('Invalid reopen point');
+        const fresh=await memory.reopen();
+        return drivePage(fresh,code,recordFrame,memory,trace);
+      }
+      if(act==='resize'){
+        const w=next.value.width,h=next.value.height;
+        if(!Number.isInteger(w)||!Number.isInteger(h)||w<320||w>1920||h<240||h>1200)throw Error('Invalid size');
+        BrowserWindow.fromWebContents(contents).setContentSize(w,h);
+        width=w;height=h;
+        next=await evaluate('globalThis.__frankWalk.next()');
+        continue;
+      }
       if (act === 'restoreExport') {
         // Only fixed-format data from this probe. Never forward the URL,
         // filenames, or the preview in place of the complete blob.
@@ -198,6 +281,13 @@ async function drivePage(contents, code, recordFrame, memory) {
         continue;
       }
       if (['click','doubleClick','key'].includes(act)) memory.started=true;
+      if (act==='motion') {
+        if(memory.sampled)throw Error('Duplicate motion interval');
+        memory.sampled=true;
+        const clip=await require('./motionProbe.cjs').observeMotion(contents,next.value.box,next.value.ms);
+        next=await evaluate('globalThis.__frankWalk.next('+JSON.stringify(clip)+')');
+        continue;
+      }
       if (act === 'capture') {
         await recordFrame(next.value.step);
       } else if (act === 'insertText' && typeof value === 'string' && value.length <= 320 && !value.includes('\0')) {
@@ -275,7 +365,7 @@ app.whenReady().then(async () => {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
 
-    const win = new BrowserWindow({
+    const openWindow = () => new BrowserWindow({
       show: false,
       width: viewportWidth,
       height: viewportHeight,
@@ -290,7 +380,14 @@ app.whenReady().then(async () => {
     });
 
     const allowed = 'http://127.0.0.1:' + port;
+    let win=openWindow();
     const session = win.webContents.session;
+    if(service)session.webRequest.onBeforeSendHeaders((details,reply)=>{
+      const headers=details.requestHeaders;
+      if(details.url===allowed+service.route&&details.webContentsId===win.webContents.id)
+        headers['x-frank-session']=ticket;
+      reply({requestHeaders:headers});
+    });
     session.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
     session.setPermissionCheckHandler(() => false);
     const previews = [];
@@ -333,56 +430,80 @@ app.whenReady().then(async () => {
         }
       })().catch(()=>{}));
     });
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', event => event.preventDefault());
+    const network=[];
     session.webRequest.onBeforeRequest((details, reply) => {
       const target = new URL(details.url);
-      reply({ cancel: target.origin !== allowed && !['data:', 'blob:', 'about:'].includes(target.protocol) });
+      const cancel=target.origin !== allowed && !['data:', 'blob:', 'about:'].includes(target.protocol);
+      if(cancel&&network.length<60)network.push({kind:details.resourceType,blocked:true});
+      reply({cancel});
     });
-    win.webContents.on('console-message', (...args) => {
-      let level = 0;
-      let message = '';
-      if (args.length >= 3 && typeof args[1] === 'number') {
-        level = args[1];
-        message = String(args[2] || '');
-      } else {
-        const d = args[args.length - 1] || {};
-        level = d.level === 'error' ? 3 : d.level === 'warning' ? 2 : 0;
-        message = String(d.message || '');
-      }
-      if (level >= 3) {
-        if (consoleErrors.length < 30) consoleErrors.push(message.slice(0, 400));
-      } else if (level === 2) {
-        if (consoleWarnings.length < 20) consoleWarnings.push(message.slice(0, 300));
-      } else if (consoleLogs.length < 20) {
-        consoleLogs.push(message.slice(0, 200));
-      }
+    session.webRequest.onCompleted(details=>{
+      if(network.length<60)network.push({kind:details.resourceType,status:details.statusCode});
     });
-
-    win.webContents.on('did-fail-load', (_ev, code, desc, url) => {
-      loadErrors.push(`code=${code} ${desc} (${url})`);
+    session.webRequest.onErrorOccurred(details=>{
+      if(network.length<60)network.push({kind:details.resourceType,error:String(details.error).slice(0,64)});
     });
-
-    // Observe the runtime before loading any document scripts. Page code
-    // cannot replace the host's error collection or clear it on startup.
-    // A fresh hidden window may have no renderer yet. Runtime.enable waits
-    // for one. Create that context without loading the candidate.
-    await win.loadURL('about:blank');
-    const channel=win.webContents.debugger;
     const exceptions=new Map();
-    channel.attach('1.3');
-    channel.on('message',(_event,method,params)=>{
-      if (method==='Runtime.exceptionRevoked') exceptions.delete(params.exceptionId);
-      if (method!=='Runtime.exceptionThrown'||exceptions.size>=30) return;
-      const info=params.exceptionDetails;
-      const message=info.exception?.description ?? info.exception?.value ?? info.text;
-      exceptions.set(info.exceptionId,String(message||'Uncaught exception').slice(0,400));
-    });
-    await channel.sendCommand('Runtime.enable');
+    let channel,documents=0;
+    async function loadWindow() {
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      win.webContents.on('will-navigate', event => event.preventDefault());
+      win.webContents.on('console-message', (...args) => {
+        let level = 0;
+        let message = '';
+        if (args.length >= 3 && typeof args[1] === 'number') {
+          level = args[1];
+          message = String(args[2] || '');
+        } else {
+          const d = args[args.length - 1] || {};
+          level = d.level === 'error' ? 3 : d.level === 'warning' ? 2 : 0;
+          message = String(d.message || '');
+        }
+        if (level >= 3) {
+          if (consoleErrors.length < 30) consoleErrors.push(message.slice(0, 400));
+        } else if (level === 2) {
+          if (consoleWarnings.length < 20) consoleWarnings.push(message.slice(0, 300));
+        } else if (consoleLogs.length < 20) {
+          consoleLogs.push(message.slice(0, 200));
+        }
+      });
 
-    await win.loadURL(`http://127.0.0.1:${port}/${entryPath}`);
-    await sleep(waitMs);
+      win.webContents.on('did-fail-load', (_ev, code, desc, url) => {
+        loadErrors.push(`code=${code} ${desc} (${url})`);
+      });
 
+      // Observe the runtime before loading any document scripts. Page code
+      // cannot replace the host's error collection or clear it on startup.
+      // A fresh hidden window may have no renderer yet. Runtime.enable waits
+      // for one. Create that context without loading the candidate.
+      await win.loadURL('about:blank');
+      channel=win.webContents.debugger;
+      const doc=++documents;
+      channel.attach('1.3');
+      channel.on('message',(_event,method,params)=>{
+        if (method==='Runtime.exceptionRevoked') exceptions.delete(doc+"-"+params.exceptionId);
+        if (method!=='Runtime.exceptionThrown'||exceptions.size>=30) return;
+        const info=params.exceptionDetails;
+        const message=info.exception?.description ?? info.exception?.value ?? info.text;
+        exceptions.set(doc+"-"+info.exceptionId,String(message||'Uncaught exception').slice(0,400));
+      });
+      await channel.sendCommand('Runtime.enable');
+
+      await win.loadURL(`http://127.0.0.1:${port}/${entryPath}`);
+      await sleep(waitMs);
+    }
+    memory.reopen=async()=>{
+      const previous=win;
+      win=openWindow();
+      win.setContentSize(...previous.getContentSize());
+      if(channel.isAttached())channel.detach();
+      previous.destroy();
+      if(spec.clearBeforeReopen===true)await session.clearStorageData({origin:allowed});
+      reopened=true;
+      await loadWindow();
+      return win.webContents;
+    };
+    await loadWindow();
     result.canvasInfo = await win.webContents.executeJavaScript(`(() => {
       const canvases = Array.from(document.querySelectorAll('canvas'));
       const c = canvases[0];
@@ -521,6 +642,16 @@ app.whenReady().then(async () => {
     if(previews.length)await Promise.race([Promise.all(previews),sleep(1000)]);
     if(exports.length)result.exports=exports;
     result.loaded=[...loaded];
+    if(network.length)result.network=network;
+    if(spec.isolatedWorld)try{
+      const tree=await channel.sendCommand('Accessibility.getFullAXTree',{depth:12});
+      const roles=new Set(['button','link','textbox','heading','checkbox','radio','tab','combobox','slider','switch','dialog','menuitem','alert','status']);
+      result.accessibility=tree.nodes.filter(n=>!n.ignored&&roles.has(n.role?.value)).slice(0,64).map(n=>({
+        role:n.role.value,name:String(n.name?.value??'').slice(0,100),
+        focused:n.properties?.find(p=>p.name==='focused')?.value?.value||undefined,
+        disabled:n.properties?.find(p=>p.name==='disabled')?.value?.value||undefined,
+      }));
+    }catch{ /* Accessibility can be unavailable in an older runtime. */ }
     result.pageErrors = [...exceptions.values()];
     if (channel.isAttached()) channel.detach();
 

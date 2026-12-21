@@ -184,3 +184,40 @@ it('verifies the DeepSeek key before syncing its catalog', async () => {
   expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ secret: 'fixture', verify: true });
   expect(request.mock.calls[1][0]).toBe('/api/providers/deepseek/sync-models');
 });
+
+it('lets a clean HY4 desktop profile provision the exact locked provider and model without a paid alias',()=>{
+  useAppStore.setState({providers:[],models:[],backendConnected:false,executionChannel:'hy4-free'});
+  const {addProvider,addModel}=useAppStore.getState();
+  const draft={...workbuddy,gateway:'workbuddy' as const};
+  expect(()=>addProvider({...draft,baseUrl:'https://example.org/v1'})).toThrow(/本机/);
+  const provider=addProvider(draft);
+  expect(provider).toMatchObject({id:'workbuddy-gateway',allowedModelIds:['hy4flash-free']});
+  expect(()=>addProvider(draft)).toThrow(/已有/);
+  const model={providerId:provider.id,modelId:'hy4flash-free',name:'free',maxContextTokens:960000,
+    effectiveContextTokens:300000,toolCalls:true,reasoning:false,localCli:false};
+  expect(()=>addModel({...model,modelId:'hy4flash'})).toThrow();
+  expect(addModel(model).id).toBe('workbuddy-gateway:hy4flash-free');
+  expect(()=>addModel(model)).toThrow(/已有/);
+  expect(useAppStore.getState().models).toHaveLength(1);
+});
+
+it('does not widen a missing gateway model allowlist on a fresh free-only profile',()=>{
+  useAppStore.setState({providers:[],models:[],backendConnected:false,executionChannel:'hy4-free',
+    workBuddyModelIds:['other-free']});
+  const provider=useAppStore.getState().addProvider({...workbuddy,gateway:'workbuddy'});
+  expect(provider.allowedModelIds).toEqual([]);
+});
+
+it('shows the usable role ceiling separately from the upstream maximum',()=>{
+  const m={...INITIAL_MODELS[0],id:'workbuddy-gateway:hy4flash-free',providerId:workbuddy.id,modelId:'hy4flash-free',
+    name:'Free',maxContextTokens:960000,defaultContextTokens:300000,effectiveContextTokens:300000};
+  useAppStore.setState({backendConnected:false,executionChannel:'hy4-free',providers:[workbuddy],models:[m]});
+  render(<ProvidersPage/>);
+  const budget=screen.getByRole('spinbutton',{name:'Free角色上下文预算'});
+  expect(budget).toHaveAttribute('max','300000');
+  expect((budget as HTMLInputElement).validity.valid).toBe(true);
+  fireEvent.change(budget,{target:{value:'580000'}});
+  fireEvent.blur(budget);
+  expect(budget).toHaveValue(300000);
+  expect(screen.getByText((960000).toLocaleString())).toBeInTheDocument();
+});

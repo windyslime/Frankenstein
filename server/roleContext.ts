@@ -34,6 +34,11 @@ export function loadTaskRoleMemories(this: AgentRuntime, task: TaskRecord, works
   task.roleMemories = merged;
 }
 
+function canRemember(runtime:AgentRuntime,task:TaskRecord){
+  return (task.runtime?.strategyProfile?.settings.recall??'normal')==='normal'&&
+    (!task.workspacePath||runtime.db.knowledge.enabled(task.workspacePath));
+}
+
 export function recordRoleMemory(this: AgentRuntime,
   task: TaskRecord,
   workspacePath: string,
@@ -43,6 +48,7 @@ export function recordRoleMemory(this: AgentRuntime,
   kind: RoleMemoryEntry['kind'],
   rawContent: string,
 ): string {
+  if(!canRemember(this,task))return '当前运行不保存跨任务记忆。';
   const content = rawContent.trim().slice(0, 600);
   if (!content) return '记忆内容为空，已忽略。';
   if (!task.roleMemories) task.roleMemories = {};
@@ -97,6 +103,7 @@ export function formatRoleMemoryForPrompt(this: AgentRuntime,
   roleKey: string,
   isBlindReviewer = false,
 ): string {
+  if(!canRemember(this,task))return '';
   const bucket = task.roleMemories?.[roleKey];
   if (!bucket || bucket.entries.length === 0) return '';
   const recent = bucket.entries
@@ -116,6 +123,7 @@ export function recallRoleMemoriesForTool(this: AgentRuntime,
   includeTeam: boolean,
   isBlindReviewer: boolean,
 ): string {
+  if(!canRemember(this,task))return '当前运行未启用跨任务记忆。';
   const all = task.roleMemories ?? {};
   const buckets: RoleMemoryBucket[] = [];
   if (all[roleKey]) buckets.push(all[roleKey]);
@@ -147,7 +155,7 @@ export function recallRoleMemoriesForTool(this: AgentRuntime,
 }
 
 export function ensureRoleProfiles(this: AgentRuntime, task: TaskRecord): void {
-  const slots = this.db.getRigSlots();
+  const slots = this.getRigSlots();
   const models = this.db.getModels();
   const coreSlots: AnatomicalSlotId[] = ['head', 'right_arm', 'torso', 'legs'];
   if (slots.left_arm?.modelId || task.slotAssignments?.left_arm?.modelId) coreSlots.push('left_arm');
@@ -247,13 +255,13 @@ export function bumpRoleTokens(this: AgentRuntime,
       : rp;
   });
   if (!customRoleId) {
-    const slots = this.db.getRigSlots();
+    const slots = this.getRigSlots();
     if (slots[slotId]) {
       slots[slotId] = {
         ...slots[slotId],
         usedContextTokens: (slots[slotId].usedContextTokens ?? 0) + tokens,
       };
-      this.db.saveRigSlots(slots);
+      this.saveRigTelemetry(slots);
     }
   }
 }

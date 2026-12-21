@@ -10,7 +10,7 @@ import { Snapshots, workspaceRevision } from '../../server/snapshots';
 import { Budget, parsePreferences } from '../../server/budget';
 import { newBoard } from '../../server/lifecycle';
 import { tournament, type Candidate } from '../../server/tournament';
-import type { Delivery } from '../types/domain';
+import type { Delivery,TaskRecord } from '../types/domain';
 import { INITIAL_TASKS } from './initialTasks';
 import { INITIAL_MODELS } from './models';
 
@@ -359,4 +359,102 @@ it('keeps in-flight reservations separate for simultaneous workers using the sam
   next.release(80,0.08);
   b.limitNode('right_arm');
   expect(b.reserve('right_arm',model,1,1000).maxOutputTokens).toBe(1000);
+});
+
+it('runs the first joined interface before its consumer and isolates the trial from the immutable inputs', async () => {
+  const nodes=build();
+  const pool=new Snapshots(root);
+  const joins:string[]=[];
+  try {
+    const result=await runGraph({nodes,pool,base:pool.fork(),wave:1,signal:new AbortController().signal,
+      progress:()=>{},checkpoint:async()=>{},redact:String,
+      async inspectMerge(dir, members) {
+        joins.push(members.map(n=>n.id).join(','));
+        expect(fs.readFileSync(path.join(dir,'api.ts'),'utf8')).toBe('api');
+        expect(fs.readFileSync(path.join(dir,'client.ts'),'utf8')).toBe('client');
+        fs.writeFileSync(path.join(dir,'api.ts'),'ignored test side effect');
+        return 'client.ts:1 expected total, observed undefined';
+      },
+      async execute(dir, {node, mergeFeedback}) {
+        if (node.id==='join') {
+          expect(mergeFeedback).toContain('observed undefined');
+          expect(fs.readFileSync(path.join(dir,'api.ts'),'utf8')).toBe('api');
+        }
+        fs.writeFileSync(path.join(dir,node.output),node.id);
+        return {dir,authors:[node.id]};
+      },
+    });
+    expect(joins).toEqual(['api,client']);
+    expect(fs.readFileSync(path.join(result.dir,'api.ts'),'utf8')).toBe('api');
+    expect(fs.readdirSync(root)).toEqual([]);
+  } finally { pool.close(); }
+});
+
+it('holds a sibling before journaling when only provisional tokens are missing and rechecks actual spend',async()=>{
+  const task = {...structuredClone(INITIAL_TASKS[0]),budgetCny:1,spentCny:0,ledger:[] as TaskRecord['ledger']};
+  task.runtime = newBoard(task, 'request', root, workspaceRevision(root));
+  task.preferences = parsePreferences({tokenLimit:2000});
+  const m={...INITIAL_MODELS[0],inputPricePer1M:0,outputPricePer1M:0};
+  const budget=new Budget(task);
+  const a=budget.reserve('right_arm',m,1000,900);
+  const ctl=new AbortController();
+  const pending=budget.pendingTokens(180,ctl.signal);
+  expect(pending).toBeInstanceOf(Promise);
+  expect(budget.pendingTokens(90,ctl.signal)).toBeUndefined();
+  const cancelled=budget.pendingTokens(180,ctl.signal);
+  ctl.abort();
+  await expect(cancelled).rejects.toMatchObject({name:'AbortError'});
+  await expect(pending).rejects.toMatchObject({name:'AbortError'});
+  const final=budget.pendingTokens(180,new AbortController().signal);
+  task.ledger.push({type:'usage',tokens:1300} as TaskRecord['ledger'][number]);
+  a.release(1300,0);
+  await expect(final).resolves.toBeUndefined();
+  expect(budget.pendingTokens(900,new AbortController().signal)).toBeUndefined();
+  expect(()=>budget.reserve('left_arm',m,900,100)).toThrow(/预算/);
+  expect(budget.reserve('left_arm',m,180,900).maxOutputTokens).toBe(520);
+});
+
+const focus={criterion:'C2',action:'重开查看清单',expected:'最后一次保存仍可见',
+  risk:'写入还未提交',impact:'退出后丢失内容',experiment:'写入后立即关闭再启动'};
+
+it('freezes one owned critical workflow without admitting a new check, command or authority',()=>{
+  const graph=build([specs[0],{...specs[1],focus},specs[2]]);
+  expect(reviseGraph(graph,[{id:'client',input:'reload'}],root,['C1','C2'])[1]).toHaveProperty('focus',focus);
+  for(const wrong of [null,{...focus,experiment:' '},{...focus,criterion:'C1'},{...focus,action:'X'.repeat(600)},
+    {...focus,command:'unscheduled'}, {criterion:'C2'}]){
+    expect(()=>build([specs[0],{...specs[1],focus:wrong},specs[2]])).toThrow(/关键流程/);
+  }
+  expect(()=>build([specs[0],{...specs[1],focus},{...specs[2],focus}])).toThrow(/关键流程/);
+});
+
+it('starts the critical dependency chain first, probes its actual result before unrelated work and reuses it downstream',async()=>{
+  const raw=['labels','theme','read','write','open','report'].map((id,i)=>({...specs[0],id,
+    files:[id+'.ts'],output:id+'.ts',acceptance:['C1','C2'],...(id==='open'?{focus}:{}),
+    dependencies:[[],['labels'],[],['read'],['write'],['open']][i]}));
+  const nodes=compileGraph(raw,root,6,['C1','C2']);
+  const pool=new Snapshots(root),order:string[]=[];
+  try{
+    await runGraph({nodes,pool,base:pool.fork(),workers:1,wave:1,signal:new AbortController().signal,
+      progress:()=>{},checkpoint:async()=>{},redact:String,
+      async inspectMerge(dir, members){
+        if(members.some(n=>n.id==='open')){
+          expect(fs.readFileSync(path.join(dir,'open.ts'),'utf8')).toBe('open');
+          fs.writeFileSync(path.join(dir,'open.ts'),'experiment');
+          order.push('probe');
+        }
+        return 'observed';
+      },
+      async execute(dir,{node,mergeFeedback}){
+        if(node.id==='report'){
+          expect(mergeFeedback).toBe('observed');
+          expect(fs.readFileSync(path.join(dir,'open.ts'),'utf8')).toBe('open');
+        }
+        order.push(node.id);
+        fs.writeFileSync(path.join(dir,node.output),node.id);
+        return {dir,authors:[node.id]};
+      }});
+    expect(order.slice(0,4)).toEqual(['read','write','open','probe']);
+    expect(order.filter(x=>x==='probe')).toHaveLength(1);
+    expect(order).toHaveLength(7);
+  }finally{pool.close()}
 });

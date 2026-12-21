@@ -74,7 +74,17 @@ export interface RequirementHistory {
   versions: RequirementVersionEntry[];
 }
 
+export interface CriticalWorkflow {
+  criterion:string;
+  action:string;
+  expected:string;
+  risk:string;
+  impact:string;
+  experiment:string;
+}
+
 export interface WorkNode {
+  focus?:CriticalWorkflow;
   id: string;
   input: string;
   output: string;
@@ -148,7 +158,56 @@ export interface ProjectStrategy {
   models: string[];
 }
 
+export interface SteeringInput {
+  runId:string;
+  version:number;
+  key:string;
+  content:string;
+}
+export interface ExecutorRecord {
+  id:string;
+  kind:'native'|'pi';
+  version:string;
+  operation:string;
+  slot:AnatomicalSlotId;
+  state:'ready'|'running'|'returned'|'interrupted';
+  generation:number;
+  requirement:number;
+  provider?:string;
+  model?:string;
+  feedback?:number;
+  requests:number;
+  tools:number;
+  files:string[];
+  stop?:string;
+}
+export type Capability='messages'|'claims'|'facts'|'integration'|'competition'|'independentReview'|'memory'|'takeover';
+export type PublicScope={request:string;base:string;command:string;targets:string[];fresh?:true};
+export interface RunProfile {
+  arm:'first'|'product'|'one'|'independent'|'single';
+  scope?:PublicScope;
+  disabled:readonly Capability[];
+}
 export interface RunBoard {
+  profile?: RunProfile;
+  sessions?:ExecutorRecord[];
+  compactions?:{operation:string;step:number;archive:string;before:number;after:number;removed:number}[];
+  steering?:{from:string;version:number;changes:SteeringInput[];reused:string[];reopened:string[];removed:string[];elapsedMs:number};
+  superseded?:boolean;
+  team?: import('./team').TeamSnapshot;
+  channel?: {
+    model: string;
+    endpoint: string;
+    /** Terminal tasks lose recovery controls but must retain outstanding bills. */
+    unresolvedModel?: boolean;
+    rateChangedAt?: number;
+    freeUntil?: number;
+    receipts: {verified?:boolean;observed:string;quotaModel?:string;originalCredit?:number;gatewayRequest?:number; checkedAt:number; responseCredit:0|null; rateCheckedAt:number; zeroSampleAt:number}[];
+  };
+  diagnostics?: import('./engineering').DiagnosticSet;
+  defects?: import('./engineering').Defect[];
+  trials?: import('./engineering').Trial[];
+  refinements?: import('./engineering').Refinement[];
   /** Local command, single executor with checks, or the multi-role workflow. */
   executionPath?: 'solo' | 'team' | 'local';
   strategyProfile?: ProjectStrategy;
@@ -176,6 +235,8 @@ export interface RunBoard {
   permissionState?: RunState;
   recovery?: { reason: string; unresolved: string[]; previousState: RunState };
   nodes: WorkNode[];
+  packageProtocol?:1;
+  graphChanges?:{wave:number;reason:string;before:string;after:string;retired:string[];reopened:string[]}[];
   assignments: Partial<Record<AnatomicalSlotId, string>>;
   executionModels?: Partial<Record<AnatomicalSlotId, string>>;
   errors: { cause: FailureCause; message: string; action: string; retryable?: boolean }[];

@@ -42,7 +42,13 @@ export function describeTarget(c: VerificationCheck): string {
         case 'spatial': return parts(p.file, p.left, ({above:'位于上方',contains:'包含',separated:'分离'})[p.relation], p.right);
         case 'api': return parts(p.file, p.method + ' ' + p.url, p.body && '请求体 ' + p.body, '状态码 ' + p.status,
           p.pointer !== undefined && p.pointer + ' = ' + JSON.stringify(p.expected), limit(p.maxMs,p.comparison));
-        case 'performance': return parts(p.file,p.command,limit(p.maxMs,p.comparison));
+        case 'fullstack': return parts('保存并重开',p.file,p.width+' × '+p.height,p.handler,
+          'POST '+p.url+' → '+p.status,'GET '+p.url+' → 200',p.pointer+' = '+JSON.stringify(p.value),
+          '从 '+p.input+' 输入并点击 '+p.click,p.target+' 由 '+p.beforeText+' 变为 '+p.text,'核对错误响应反例');
+        case 'performance': return parts(p.file,p.command,limit(p.maxMs,p.comparison),
+          p.samples!==undefined&&('预热 '+p.warmups+' 次，采样 '+p.samples+' 次，取 '+p.statistic),
+          p.maxRssMiB!==undefined&&('峰值 RSS ≤ '+p.maxRssMiB+' MiB'),
+          p.expectedOutput!==undefined&&('预期输出 '+JSON.stringify(p.expectedOutput)));
         case 'desktop': case 'interaction': case 'viewport':
           return parts(({desktop:'桌面交互',interaction:'页面交互',viewport:'视口'})[p.kind],
             p.file, p.width + ' × ' + p.height, '目标 ' + p.target,

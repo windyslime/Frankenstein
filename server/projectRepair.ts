@@ -116,9 +116,9 @@ function errorLines(item:Evidence) {
 // Parse diagnostic locations, never natural-language task intent. Nothing
 // from these untrusted strings is opened, executed or added to the scope.
 function reportedLine(value:string) {
-  const text=value.trim();
+  const text=value.trim().replace(/^(?:#\s+)+/,'');
   const python=/^File "([^"]+)", line ([1-9]\d*)\b/.exec(text);
-  if(python)return {file:python[1],line:Number(python[2])};
+  if(python)return {file:python[1].replace(/^\.\//,''),line:Number(python[2])};
   const frame=text.startsWith('at ')?text.endsWith(')')?
     text.slice(text.lastIndexOf('(')+1,-1):text.slice(3):text;
   const location=/^(.+?):([1-9]\d*)(?::\d+)?(?::\s|$)/.exec(frame);
@@ -136,8 +136,12 @@ function reportedLine(value:string) {
 
 /** Keep the full diagnostics and manifest. When a local stack identifies
  * changed sources, send those in call order instead of unrelated bodies. */
-export function repairContext(evidence:Evidence[],failed:Evidence[],files:string[],window:number) {
+export function diagnosticLocations(evidence:Evidence[],failed:Evidence[],files:string[]) {
   const targets=new Set(evidence.filter(e=>e.kind==='diff'&&e.target&&files.includes(e.target)).map(e=>e.target));
+  return scopedLocations(failed,targets);
+}
+
+export function scopedLocations(failed:Evidence[],targets:ReadonlySet<string|undefined>) {
   const locations:{source:string;file:string;line:number}[]=[];
   const seen=new Set<string>();
   for(const item of failed)for(const row of errorLines(item)){
@@ -148,6 +152,11 @@ export function repairContext(evidence:Evidence[],failed:Evidence[],files:string
     seen.add(key);
     locations.push({source:item.id,...at});
   }
+  return locations;
+}
+
+export function repairContext(evidence:Evidence[],failed:Evidence[],files:string[],window:number) {
+  const locations=diagnosticLocations(evidence,failed,files);
   const focus=[...new Set(locations.map(at=>at.file))];
   const text=repairFiles(evidence,focus.length?focus:files,window,focus);
   return {locations,text};

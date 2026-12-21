@@ -6,6 +6,7 @@ import { verdict } from '../../scripts/swe-pro/docker';
 import { benchmarkModels, benchmarkRig, confirmResponse } from '../../scripts/swe-pro/rig';
 import { report } from '../../scripts/swe-pro/report';
 import { localRig } from '../../scripts/swe-pro/relay';
+import * as legacy from '../../scripts/legacyModels';
 import * as workBuddy from '../../server/localWorkBuddy';
 import { FrankensteinDatabase } from '../../server/db';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
@@ -57,7 +58,18 @@ it('uses the application default and refuses a gateway substitute for direct Fla
   expect(roles.every(s => s.locked && !s.backupModelId)).toBe(true);
 });
 
-it('keeps direct Flash separate from the gateway even without a fingerprint', async () => {
+it('rejects retired relay setup before opening any credentials or database',()=>{
+  const root=mkdtempSync(join(tmpdir(),'retired-swe-'));
+  try{
+    vi.stubEnv('FRANKENSTEIN_DATA_DIR',root);
+    expect(()=>localRig()).toThrow(/旧版派发已停用/);
+  }finally{
+    vi.unstubAllEnvs();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+it('keeps direct Flash separate from the gateway in the historical transport fixture', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pro-routing-'));
   const db = new FrankensteinDatabase(root, root);
   try {
@@ -80,6 +92,8 @@ it('keeps direct Flash separate from the gateway even without a fingerprint', as
       calls.push([url, model, key].join(' '));
       return new Response('data: ' + JSON.stringify({model,choices:[{}]}) + '\n');
     });
+    // Only this in-memory historical routing example overrides retirement.
+    vi.spyOn(legacy,'retiredDispatch').mockImplementation(()=>{});
     const rig = localRig();
     expect(JSON.stringify(rig.config)).not.toContain('fixture');
     for (const { modelId } of pool) {

@@ -23,13 +23,13 @@ VIAddVersionKey "LegalCopyright" "Frankenstein"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${ASSETS}/panel.bmp"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装弗兰肯斯坦$\r$\n内测版 ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "在同一个项目里，让你选择的模型分工协作。$\r$\n$\r$\n本程序仅为当前用户安装，包含本地引擎。更新前请先退出正在运行的内测版。$\r$\n$\r$\n安装包不含账号、API Key、模型目录或预设分工。首次启动时可自行配置，也可暂时跳过。"
+!define MUI_WELCOMEPAGE_TEXT "在同一个项目里，由多个角色分工协作。$\r$\n$\r$\n本程序仅为当前用户安装，包含本地引擎。更新前请先退出正在运行的内测版。$\r$\n$\r$\n本版仅使用本机 WorkBuddy 的 HY4 Flash 免费版。安装包不含账号和密钥，可以先跳过配置。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "已安装弗兰肯斯坦"
-!define MUI_FINISHPAGE_TEXT "从开始菜单打开 Frankenstein Beta，选择“添加服务商”，填写协议和接口地址。保存后设置自己的密钥，再同步目录或手动添加模型。$\r$\n$\r$\n建议先用测试项目试运行，留意文件修改和服务商用量计费。"
+!define MUI_FINISHPAGE_TEXT "从开始菜单打开 Frankenstein Beta，在“添加服务商”中选择 WorkBuddy 网关，填入本机 /v1 地址，保存后设置密钥并同步模型。$\r$\n$\r$\n建议先用测试项目试运行。无法核对免费条件时，应用会停止新请求。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP}.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 Frankenstein Beta"
 !insertmacro MUI_PAGE_FINISH

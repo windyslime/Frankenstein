@@ -113,6 +113,7 @@ it.runIf(process.env.FRANKENSTEIN_WORKBENCH_E2E === '1' && process.platform === 
     const requests: string[] = [];
     const model = createServer((req, res) => {
       let body = '';
+      req.setEncoding('utf8');
       req.on('data', (chunk) => {
         body += chunk;
       });

@@ -1,8 +1,10 @@
 import { terminalWindow } from './textWindow';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { bindChildLifetime, separateProcessGroup } from './childLifetime';
+import os from 'node:os';
+import { bindChildLifetime, runtimeLibraries, separateProcessGroup } from './childLifetime';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type {
   ApprovalAction,
   CompetitionMeasurement,
@@ -298,6 +300,8 @@ export function evaluateCommandPolicy(
 }
 
 export interface CommandExecutionResult {
+  peakRssBytes?:number;
+  install?:string;
   command: string;
   exitCode: number;
   durationMs: number;
@@ -385,10 +389,13 @@ export function commandShellArgs(command: string, platform = process.platform) {
 
 function verificationProfile(cwd: string) {
   const root = fs.realpathSync(cwd);
-  const runtime = path.dirname(path.dirname(fs.realpathSync(process.execPath)));
+  const executable=fs.realpathSync(process.execPath);
+  const runtime = path.dirname(path.dirname(executable));
   const readable = [root, '/System', '/usr', '/bin', '/sbin', '/dev', '/private/etc', '/Library/Apple',
     '/Library/Developer', '/Library/Frameworks/Python.framework', '/opt/homebrew', '/private/var/db/timezone'];
   if (runtime.endsWith('/node') || /\/versions\/node\/[^/]+$/.test(runtime)) readable.push(runtime);
+  if(process.versions.electron&&process.platform==='darwin')
+    readable.push(path.dirname(executable),...runtimeLibraries(executable));
   const deps = path.join(root, 'node_modules');
   if (fs.existsSync(deps)) {
     const actual = fs.realpathSync(deps);
@@ -409,6 +416,8 @@ export function executeWorkspaceCommand(
   timeoutMs = 20000,
   signal?: AbortSignal,
   isolate = false,
+  onTranscript?: (text:string,truncated:boolean)=>void,
+  measureProcess = false,
 ): Promise<CommandExecutionResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -423,6 +432,12 @@ export function executeWorkspaceCommand(
       return;
     }
     const profile = isolate ? verificationProfile(cwd) : '';
+    // Stack traces refer to the disposable process root. Retain relative
+    // filenames for diagnosis without retaining user-specific temp paths.
+    const roots=isolate?new Set([fs.realpathSync(cwd),path.resolve(cwd)]):new Set<string>();
+    // Finder doesn't source shell profiles. Run approved simple Node argv
+    // with the engine runtime and keep the original isolation boundary.
+    const directNode=isolate&&/^node(?: +[\p{L}\d_./=-]+)+$/u.test(command);
 
     let spawnBin: string;
     let spawnArgs: string[];
@@ -450,7 +465,8 @@ export function executeWorkspaceCommand(
       ];
     } else if (isolate) {
       spawnBin = '/usr/bin/sandbox-exec';
-      spawnArgs = ['-p', profile, shell, '-c', command];
+      spawnArgs = directNode?['-p',profile,fs.realpathSync(process.execPath),...command.split(/ +/).slice(1)]:
+        ['-p', profile, shell, '-c', command];
     } else {
       spawnBin = shell;
       spawnArgs = args;
@@ -461,16 +477,24 @@ export function executeWorkspaceCommand(
     const toolPath = isolate && /^(?:vitest run(?: --pool=threads --no-cache)?|tsc --noEmit)(?: [\p{L}\d_./-]+)*$/u.test(command)
       ? [path.join(cwd,'node_modules','.bin'),process.env.PATH].join(path.delimiter)
       : process.env.PATH;
+    // The sampler lives outside the candidate's sandbox. Only the OS timing
+    // tool can write its output. A line printed by the program is not a metric.
+    const record=measureProcess&&isolate&&process.platform==='darwin'?
+      fs.mkdtempSync(path.join(os.tmpdir(),'frank-rss-')):undefined;
+    if(record){
+      spawnArgs=['-l','-o',path.join(record,'stats'),spawnBin,...spawnArgs];
+      spawnBin='/usr/bin/time';
+    }
     const child = spawn(spawnBin, spawnArgs, {
       cwd,
       // zsh uses TMPPREFIX for here-documents, independently of TMPDIR.
-      env: { ...(isolate ? { PATH: toolPath, HOME: cwd, TMPDIR: cwd, TMPPREFIX: path.join(cwd,'.verify-') }
-        : process.env), CI: '1', FORCE_COLOR: '0' },
+      env: { ...(record?{LC_ALL:'C'}:{}), ...(isolate ? { PATH: toolPath, HOME: fs.realpathSync(cwd), TMPDIR: fs.realpathSync(cwd), TMPPREFIX: path.join(cwd,'.verify-') }
+        : process.env), ...(directNode&&process.versions.electron?{ELECTRON_RUN_AS_NODE:'1'}:{}), CI: '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });
 
-    const HEAD_MAX = 32 * 1024;
+    const HEAD_MAX = onTranscript ? 960 * 1024 : 32 * 1024;
     const TAIL_MAX = 64 * 1024;
     let headBuf = '';
     let tailBuf = '';
@@ -500,15 +524,30 @@ export function executeWorkspaceCommand(
 
     child.on('close', (code) => {
       const durationMs = Date.now() - started;
+      let peakRssBytes:number|undefined;
+      if(record){
+        try{
+          const stats=fs.readFileSync(path.join(record,'stats'),'utf8');
+          const rss=Number(/^\s*(\d+)\s+maximum resident set size\s*$/m.exec(stats)?.[1]);
+          if(Number.isSafeInteger(rss)&&rss>0)peakRssBytes=rss;
+        }catch{ /* missing host measurement stays unknown */ }
+        finally{fs.rmSync(record,{recursive:true,force:true})}
+      }
       const combined = overflowed
-        ? `${headBuf}\n... (中间输出超过 96KB 已截断，以下为尾部关键输出) ...\n${tailBuf.slice(-TAIL_MAX)}`
+        ? `${headBuf}\n... (中间输出超过 ${(HEAD_MAX+TAIL_MAX)/1024}KB 已截断，以下为尾部关键输出) ...\n${tailBuf.slice(-TAIL_MAX)}`
         : headBuf;
-      const sanitized = vault.redact(combined).trimEnd();
+      let diagnostic=combined;
+      if(code!==0)for(const root of roots){
+        diagnostic=diagnostic.replaceAll(pathToFileURL(root).href+'/','./').replaceAll(root+path.sep,'./');
+      }
+      const sanitized = vault.redact(diagnostic).trimEnd();
       const output = commandOutput(sanitized, timedOut);
+      if(output.truncated||overflowed)onTranscript?.(sanitized,overflowed);
 
       resolve({
         command,
         exitCode: signal?.aborted ? 130 : timedOut ? 124 : (code ?? 1),
+        ...(peakRssBytes!==undefined&&{peakRssBytes}),
         durationMs,
         ...output,
         ...(overflowed && {truncated:true}),

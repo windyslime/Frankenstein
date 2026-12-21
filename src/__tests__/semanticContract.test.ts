@@ -129,7 +129,10 @@ it('compiles a separate screenshot for a second criterion alongside a bound inte
     {text:'外观', checks:[{kind:'browser',entry:'report.html?lang=zh#top',visualReview:true}]},
   ] });
   const spec = freezeRequirement(task, 'rev');
-  const plan = compileVerification(spec, {verificationCommands:['node --check x.js']});
+  const plan = compileVerification(spec, {verificationCommands:['node --check x.js'],probes:[{
+    kind:'fullstack',criterion:'C1',file:'report.html',handler:'service.mjs',width:360,height:640,url:'/api/title',
+    pointer:'/title',input:'#title',click:'#save',target:'#last',status:201,value:'A',beforeText:'None',text:'A',
+  }]});
   expect(plan.probes).toEqual([{...click,criterion:'C1'}]);
   expect(plan.pages).toMatchObject([{id:'K2',entry:'report.html?lang=zh#top'}]);
   expect(plan.commands).toEqual([]);

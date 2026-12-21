@@ -10,8 +10,9 @@ import { readBenchmarkConfig } from './config';
 import {
   freeTransport,
   checkFreeChannel,
+  matchesFreeReceipt,
   freeModel,
-  localFreeRate,
+  activeFreeRate,
   type Receipt,
   type Rate,
 } from './workBuddyFree';
@@ -69,8 +70,7 @@ export function gridProof(
     reply.toolCalls.length ||
     reply.tokens <= 0 ||
     reply.responseModels?.length !== 1 ||
-    reply.responseModels[0] !== receipt.model ||
-    receipt.observed !== receipt.model ||
+    !matchesFreeReceipt(reply.responseModels[0],receipt) ||
     provider.id + ':' + receipt.model !== freeModel ||
     seen !== colors
   )
@@ -97,7 +97,7 @@ export function visionForTest(
     model.providerId !== provider.id ||
     proof.model !== model.modelId ||
     proof.model !== rate.model ||
-    proof.observed !== rate.model ||
+    !matchesFreeReceipt(proof.observed,proof) ||
     proof.freeUntil !== rate.freeUntil ||
     proof.credit !== 0 ||
     (proof.responseCredit !== null && proof.responseCredit !== 0) ||
@@ -127,7 +127,7 @@ async function checkScreenshots(root: string) {
   const vault = new SecretVault(dataDir);
   const key = vault.getSecret(provider.apiKeyRef);
   if (!key) throw Error(invalid);
-  const model = await checkFreeChannel(provider, models[0], key);
+  const model = await checkFreeChannel(provider, models[0], key, activeFreeRate);
   const colors = Array.from({ length: 10 }, () => Object.keys(palette)[randomInt(4)]).join('');
   const image = colorChart(colors);
   fs.writeFileSync(path.join(dir, 'free-vision-input.png'), image, { flag: 'wx', mode: 0o600 });
@@ -139,9 +139,10 @@ async function checkScreenshots(root: string) {
     sent = true;
     return send(input, init);
   };
-  globalThis.fetch = freeTransport(provider, once, localFreeRate, (r) => receipts.push(r));
-  try {
+  const transport = freeTransport(provider, once, activeFreeRate, (r) => receipts.push(r));
+  {
     const reply = await streamModelCompletion({
+      transport,
       model,
       provider,
       vault,
@@ -154,11 +155,9 @@ async function checkScreenshots(root: string) {
     });
     if (receipts.length !== 1) throw Error(invalid);
     const evidence = gridProof(provider, colors, reply, receipts[0]);
-    visionForTest(model, provider, localFreeRate(), evidence);
+    visionForTest(model, provider, activeFreeRate(), evidence);
     fs.writeFileSync(out, JSON.stringify(evidence, null, 2), { flag: 'wx', mode: 0o400 });
     console.log({ model: freeModel, matched: colors.length, responseCredit: evidence.responseCredit });
-  } finally {
-    globalThis.fetch = send;
   }
 }
 

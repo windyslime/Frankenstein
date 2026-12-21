@@ -13,8 +13,10 @@ import { isDirectDeepSeek } from '../../src/data/availableModels';
 import type { ProviderConfig } from '../../src/types/domain';
 import { benchmarkModels, benchmarkRig, confirmResponse, flashUrl } from './rig';
 import type { Config } from './worker';
+import { retiredDispatch } from '../legacyModels';
 
 export function localRig() {
+  retiredDispatch();
   const dataDir = process.env.FRANKENSTEIN_DATA_DIR || join(homedir(), '.frankenstein');
   const db = new DatabaseSync(join(dataDir, 'frankenstein.db'), { readOnly: true });
   try {
@@ -51,6 +53,7 @@ export function localRig() {
     const flash = { url: flashUrl, model: 'deepseek-flash', fingerprint };
     // Credentials and the choice of upstream stay outside the task image.
     async function relay(body: Record<string, unknown>, signal: AbortSignal) {
+      retiredDispatch();
       const { model, messages, tools, max_tokens } = body;
       if (!models.some(m => m.modelId === model) || !Array.isArray(messages)) throw new Error('请求不在白名单');
       const allowedTools = Array.isArray(tools)
@@ -77,6 +80,7 @@ export function localRig() {
 }
 
 export async function runEngine(container: string, imageId: string, rig: ReturnType<typeof localRig>, instruction: string, out: string) {
+  retiredDispatch();
   const child = spawn('docker', ['exec', '-i', '-e', 'FRANKENSTEIN_LONG_COMMANDS=1', container, 'bash', '-c',
     'cd /app 2>/dev/null || cd /testbed || exit 2; exec timeout -k 5 3000 /tmp/frank/node /tmp/frank/agent.mjs']);
   const closed = once(child, 'close');

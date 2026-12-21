@@ -14,7 +14,8 @@ function catalog(db: FrankensteinDatabase) {
     db.getProviders().map(p=>[p.id,p.protocol,p.baseUrl,...(p.gateway ? [p.gateway] : [])]).sort(),
     db.getModels().filter(isChatModel).map(m=>[m.id,m.modelId,m.providerId,m.version,m.capabilities,
       m.maxContextTokens,m.effectiveContextTokens,m.maxConcurrency,m.inputPricePer1M,m.outputPricePer1M,m.cachedInputPricePer1M,
-      ...(m.maxOutputTokens === undefined ? [] : [m.maxOutputTokens])]).sort(),
+      ...(m.maxOutputTokens === undefined ? [] : [m.maxOutputTokens]),
+      ...(m.defaultContextTokens===undefined?[]:[{defaultContextTokens:m.defaultContextTokens}])]).sort(),
   ];
 }
 
@@ -29,5 +30,5 @@ export function admissionVersion(db: FrankensteinDatabase) {
 export function configuration(db: FrankensteinDatabase, task: TaskRecord, slots: Rig | undefined,
   profile: import('../src/types/runtime').ProjectStrategy | undefined) {
   return digest([task.runtime?.policyOverride ?? db.getSettings().activePermissionTier, db.getPolicyRules(),...catalog(db),
-    Object.values(slots ?? db.getRigSlots()).map(s=>[s.modelId,s.locked,s.backupModelId]),task.preferences,...(profile?[profile]:[])]);
+    Object.values(slots ?? db.getRigSlots()).map(s=>[s.modelId,s.locked,s.backupModelId]),task.preferences,...(profile?[profile]:[]),...(task.runtime?.profile?[task.runtime.profile]:[])]);
 }

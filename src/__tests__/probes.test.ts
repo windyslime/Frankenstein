@@ -329,3 +329,149 @@ it('fails closed when a page probe lacks a real screenshot or a non-blank verdic
   expect(renderedPage({...probe,loadErrors:['load failed']})).toBe(false);
   expect(renderedPage({...probe,visualCheck:{...probe.visualCheck,nonBlank:false}})).toBe(false);
 });
+
+it.runIf(process.platform==='darwin')('checks repeated submissions, persisted data and recovery using a new handler process, with no host residue',async()=>{
+  const program=`import fs from 'node:fs'
+let seen=new Set(fs.existsSync('items.json')?JSON.parse(fs.readFileSync('items.json','utf8')):[])
+export async function handle(req){
+ const key=new URL(req.url).searchParams.get('id')
+ if(req.method==='POST'&&!key)return Response.json({ok:false},{status:400})
+ if(req.method==='POST'){
+   seen.add(key)
+   fs.writeFileSync('items.json',JSON.stringify([...seen]))
+ }
+ return Response.json({total:seen.size,unrelated:'NEVER_EXPOSE'},{status:200})
+}`;
+  fs.writeFileSync(path.join(root,'route.mjs'),program);
+  const create={method:'POST',url:'/list?id=x',status:200,pointer:'/total',expected:1};
+  const next=[{...create,concurrent:true},{method:'POST',url:'/list',status:400,pointer:'/ok',expected:false},
+    {method:'GET',url:'/list',status:200,restart:true,pointer:'/total',expected:1}];
+  const [spec]=parseProbes([{file:'route.mjs',criterion:'C1',kind:'api',...create,next}],root,['C1']);
+  const pool=new Snapshots(root);
+  const run=(dir:string)=>collectEvidence(pool,dir,undefined,[],{commands:[],noCommands:false,
+    browser:false,replay:false,probes:[spec]},ctx,root,async()=>{});
+  try{
+    const copy=pool.fork();
+    const [pass]=await run(copy);
+    expect(pass.ok,pass.log).toBe(true);
+    expect(pass.observation?.responses?.map(r=>[r.stage,r.status,r.actual])).toEqual([[0,200,1],[0,200,1],[0,400,false],[1,200,1]]);
+    expect(JSON.stringify(pass)).not.toContain('NEVER_EXPOSE');
+    const {criterion:_,...definition}=spec;
+    const c=criterion('Check all responses',probeCheck(definition));
+    const proof=sample(definition,pass.observation);
+    expect(supportsCheck(c,[proof],['E1'])).toBe(true);
+    expect(supportsCheck(c,[{...proof,observation:{...proof.observation,responses:undefined}}],['E1'])).toBe(false);
+    const forged=structuredClone(proof);forged.observation!.responses![3].stage=0;
+    expect(supportsCheck(c,[forged],['E1'])).toBe(false);
+    const broken=pool.fork();
+    fs.writeFileSync(path.join(broken,'route.mjs'),program.replace("fs.writeFileSync('items.json',JSON.stringify([...seen]))","void 0"));
+    const [failed]=await run(broken);
+    expect(failed.ok).toBe(false);
+    expect(failed.observation?.responses?.at(-1)?.actual).toBe(0);
+    for(const dir of [root,copy,broken])expect(fs.existsSync(path.join(dir,'items.json'))).toBe(false);
+  } finally{pool.close()}
+});
+it('requires every follow-up to be a local request within the same file with mutually exclusive sequencing',()=>{
+  const a={file:'handler.mjs',criterion:'C1',kind:'api',method:'GET',url:'/x',status:200};
+  const valid={method:'GET',url:'/y',status:204};
+  for(const next of [[],[a],[{...valid,concurrent:true,restart:true}],[{...valid,url:'https://invalid.invalid/'}],
+    [{...valid,next:[valid]}],Array(25).fill(valid),[{...valid,restart:'yes'}],
+    Array(4).fill({...valid,concurrent:true})]){
+    expect(()=>parseProbes([{...a,next}],root,['C1'])).toThrow();
+  }
+  expect(parseProbes([{...a,next:[valid]}],root,['C1'])).toHaveLength(1);
+});
+
+it.runIf(process.platform==='darwin').each(['strong','weak','irrelevant','crash'] as const)(
+  'checks sensitivity in a separate copy and never credits a loader error or empty assertion · %s',async mode=>{
+    const pool=new Snapshots(root);
+    const source='export function pick(value){return value+1}\n';
+    try{
+      const dir=pool.fork();
+      fs.writeFileSync(path.join(dir,'lib.mjs'),source);
+      const call={strong:'assert.equal(pick(3),4)',weak:'pick(3);assert.ok(true)',irrelevant:'assert.ok(true)',
+        crash:'pick(3).toFixed(2)'}[mode];
+      fs.writeFileSync(path.join(dir,'lib.test.mjs'),"import assert from 'node:assert/strict'\nimport {pick} from './lib.mjs'\n"+call);
+      const files=pool.diff(dir);
+      const evidence=await collectEvidence(pool,dir,undefined,files,{
+        commands:['node --test'],noCommands:false,browser:false,replay:false,challengeTests:true,
+      },{...ctx,cleanPackage:true},root,async()=>{});
+      const control=evidence.find(e=>e.observation?.negativeControl?.kind==='wrongResult');
+      expect(evidence.find(e=>e.command==='node --test')?.ok).toBe(true);
+      expect(control?.ok,control?.log).toBe(mode==='strong');
+      expect(control?.observation?.negativeControl).toMatchObject({kind:'wrongResult',detected:mode==='strong'});
+      expect(fs.readFileSync(path.join(dir,'lib.mjs'),'utf8')).toBe(source);
+      expect(fs.readdirSync(root)).toEqual([]);
+      expect(JSON.stringify(evidence)).not.toContain('frank-counterexample-');
+    } finally {pool.close()}
+});
+
+it.runIf(process.platform==='darwin')('checks both independent Python test targets and preserves unchanged implementation inputs',async()=>{
+  const write=(dir:string,file:string,text:string)=>fs.writeFileSync(path.join(dir,file),text);
+  const source='def adjusted(v):\n    return v + 3\n';
+  write(root,'base.py',source);
+  const pool=new Snapshots(root);
+  try {
+    const dir=pool.fork();
+    write(dir,'fee.py',source);
+    for(const name of ['base','fee']){
+      const action=name==='fee'?'self.assertEqual(adjusted(7),10)':'adjusted(7)';
+      write(dir,'test_'+name+'.py','import unittest\nfrom '+name+' import adjusted\nclass Rules(unittest.TestCase):\n    def test_output(self):\n        '+action+'\n');
+    }
+    const evidence=await collectEvidence(pool,dir,undefined,pool.diff(dir),{
+      commands:['python3 -m unittest'],noCommands:false,browser:false,replay:false,challengeTests:true,
+    },{...ctx,cleanPackage:true},root,async()=>{});
+    expect(evidence.find(e=>e.command==='python3 -m unittest')?.ok).toBe(true);
+    const controls=evidence.filter(e=>e.observation?.negativeControl?.kind==='wrongResult');
+    expect(controls.map(e=>[e.target,e.ok]).sort()).toEqual([['base.py',false],['fee.py',true]]);
+    expect(fs.readFileSync(path.join(dir,'base.py'),'utf8')).toBe(source);
+    expect(fs.readFileSync(path.join(root,'base.py'),'utf8')).toBe(source);
+    expect(JSON.stringify(evidence)).not.toContain('frank-counterexample-');
+  } finally {pool.close()}
+});
+
+it.runIf(process.platform==='darwin').each([true,false])('measures a fresh process series only after correct output and excludes warmups · correct=%s',async correct=>{
+  const pool=new Snapshots(root);
+  try {
+    const dir=pool.fork();
+    // A repeated process must see the exact same clean input.
+    fs.writeFileSync(path.join(dir,'sort.cjs'),[
+      "const fs=require('node:fs'); if(fs.existsSync('already-ran')) process.exit(1)",
+      "fs.writeFileSync('already-ran','yes');",
+      "console.log([4, -3, 0].sort((a,b)=>a-b).join(','))",
+    ].join('\n'));
+    const probe={kind:'performance',criterion:'C1',file:'sort.cjs',command:'node sort.cjs',
+      maxMs:5000,samples:5,warmups:1,statistic:'p95',maxRssMiB:1024,expectedOutput:correct?'-3,0,4':'0,4,-3'};
+    for(const invalid of [{samples:0},{samples:2},{warmups:-1},{statistic:'fastest'},{maxRssMiB:0},{expectedOutput:''},{file:'unrelated.js'}])
+      expect(()=>parseProbes([{...probe,...invalid}],root,['C1'])).toThrow();
+    const probes=parseProbes([probe],root,['C1']);
+    const {criterion:_,...spec}=probes[0];
+    const results=await collectEvidence(pool,dir,undefined,pool.diff(dir),{
+      probes,commands:[],noCommands:false,browser:false,replay:false,
+      obligations:[{criterion:'C1',check:{id:'K1',kind:'assertion',probe:spec}}],
+    },{...ctx,cleanPackage:true},root,async()=>{});
+    const timed=results.find(e=>e.validator==='performance')!;
+    const observation=timed.observation!;
+    expect(timed.ok,timed.log).toBe(correct);
+    expect(fs.existsSync(path.join(dir,'already-ran'))).toBe(false);
+    expect(results.filter(e=>e.kind==='command')).toHaveLength(1);
+    if(!correct){
+      expect(observation.actualMs).toBeUndefined();
+      expect(observation.series).toBeUndefined();
+      expect(results.find(e=>e.kind==='command')?.log).toContain('输出');
+      return;
+    }
+    const series=observation.series!;
+    expect(series.samples).toHaveLength(5);
+    expect(series.warmups).toBe(1);
+    expect(series.rssBytes).toHaveLength(5);
+    expect(Math.min(...series.rssBytes)).toBeGreaterThan(1000);
+    expect(observation.actualMs).toBe(Math.max(...series.samples));
+    expect(series.median).toBe([...series.samples].sort((a,b)=>a-b)[2]);
+    expect(supportsCheck(criterion('耗时',probeCheck(spec)),[timed],[timed.id])).toBe(true);
+    for(const altered of [{samples:[0]},{p95:0},{rssBytes:[0]},{warmups:0},{outputDigest:'invented'}]){
+      const forged={...timed,observation:{...observation,series:{...series,...altered}}};
+      expect(supportsCheck(criterion('耗时',probeCheck(spec)),[forged],[forged.id])).toBe(false);
+    }
+  }finally{pool.close()}
+},15000);

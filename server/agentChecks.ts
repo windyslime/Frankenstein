@@ -1,3 +1,4 @@
+import {emptySuite,noTests} from './testDiscovery';
 import { projectCheckName } from './projectVerifier';
 import { pairedTests, testPath } from './localInputs';
 import { runProbe, type Probe } from './probes';
@@ -6,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { evaluateCommandPolicy } from './policy';
-import { Snapshots } from './snapshots';
+import { Snapshots,type ArchivedFile } from './snapshots';
 import {
   executeAgentTool,
   type ToolDefinition,
@@ -83,7 +84,7 @@ export function checkTool(commands: string[]): ToolDefinition {
 export function isolatedCheck(command: string, workspacePath: string, ctx: ToolExecutionContext) {
   const origin = ctx.originWorkspacePath ?? ctx.workspacePath;
   const deps = path.join(origin, 'node_modules');
-  if (!ctx.isolatedCommand && fs.existsSync(deps) && process.platform === 'darwin') {
+  if (!ctx.cleanPackage && !ctx.isolatedCommand && fs.existsSync(deps) && process.platform === 'darwin') {
     fs.symlinkSync(deps, path.join(workspacePath, 'node_modules'), 'dir');
   }
   return executeAgentTool(
@@ -97,17 +98,23 @@ export function isolatedCheck(command: string, workspacePath: string, ctx: ToolE
   );
 }
 
-export async function tryCheck(command: string, ctx: ToolExecutionContext): Promise<ToolExecutionOutput> {
+export async function tryCheck(command: string, ctx: ToolExecutionContext, peers:ArchivedFile[]=[]): Promise<ToolExecutionOutput> {
   ctx.signal.throwIfAborted();
   const pool = new Snapshots(ctx.workspacePath);
   try {
-    const result = await isolatedCheck(command, pool.fork(), {
+    const result = await isolatedCheck(command, pool.forkWithPatch(peers), {
       ...ctx,
       onCommandResult: undefined,
       requestPermission: async () => false,
     });
+    if(result.status==='done'&&emptySuite(command,result.outputForModel))return {
+      label:'独立试跑 · '+command,status:'error',detail:noTests,emptySuite:true,
+      previewExitCode:result.commandResult?.exitCode,
+      outputForModel:noTests+'\n'+ctx.vault.redact(result.outputForModel),durationMs:result.durationMs,
+    };
     return {
       label: '独立试跑 · ' + command,
+      previewExitCode:result.commandResult?.exitCode,
       durationMs: result.durationMs,
       status: result.status,
       detail: ctx.vault.redact(result.detail),

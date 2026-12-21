@@ -1,3 +1,6 @@
+import {freeModel,billingStatus} from './freeChannel';
+import { requirementTrace } from '../src/services/requirementTrace';
+import { controlOwner } from './runControls';
 import { admissionVersion, roleBindings } from './configuration';
 import { isPermissionTier } from '../src/data/initialPolicies';
 import { createEmptyRig } from '../src/data/anatomicalSlots';
@@ -34,9 +37,10 @@ import { FrankensteinOrchestrator } from './orchestrator';
 import { buildModelSkillSummaries } from './scoring';
 import { inspectWorkspace } from './workspace';
 import { buildRequirementHistory } from './requirementHistory';
-import { modelAllowed, workBuddyModelError } from '../src/services/workbuddy';
+import { freeCatalog, modelAllowed, workBuddyModelError } from '../src/services/workbuddy';
 
-export interface CreateServerOptions {
+import type { EngineOptions } from './agentRuntime';
+export interface CreateServerOptions extends EngineOptions {
   dataDir?: string;
   defaultWorkspace?: string;
   port?: number;
@@ -177,11 +181,14 @@ export function createFrankensteinServer(options: CreateServerOptions = {}) {
 // Dependency injection is local to the process. HTTP messages cannot select
 // an engine or opt into a historical protocol.
 export function createEngineServer(options: CreateServerOptions, Engine: typeof FrankensteinOrchestrator) {
-  const workBuddyModelIds = options.serveDist || process.env.NODE_ENV === 'production'
+  const configured = options.serveDist || process.env.NODE_ENV === 'production'
     ? undefined : options.workBuddyModelIds;
+  const workBuddyModelIds = options.channel==='hy4-free' ? freeCatalog(configured) : configured;
   const db = new FrankensteinDatabase(options.dataDir, options.defaultWorkspace, workBuddyModelIds);
   const vault = new SecretVault(db.dataDir, options.secretStorage);
-  const orchestrator = new Engine(db, vault, options.isolatedCommand, options.competitionObjective);
+  const orchestrator = new Engine(db, vault, options.isolatedCommand, options.competitionObjective, {
+    channel: options.channel, transport: options.transport, executor:options.executor, profile:options.profile,
+  });
   const sseClients = new Set<http.ServerResponse>();
 
   orchestrator.events.on('sse', (evt: { type: string; payload: unknown }) => {
@@ -358,6 +365,12 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
         return;
       }
 
+      if (method==='GET' && pathname==='/api/channel/status' && options.channel==='hy4-free'){
+        res.setHeader('Cache-Control','no-store');
+        sendJson(res,200,billingStatus(()=>db.runs.lastUnconfirmedModel(freeModel)));
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/bootstrap') {
         const settings = db.getSettings();
         let workspace = null;
@@ -373,7 +386,8 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
           workBuddyModelIds,
           providers: enrichProviders(db.getProviders()),
           models: db.getModels(),
-          rigSlots: db.getRigSlots(),
+          rigSlots: orchestrator.getRigSlots(),
+          executionChannel: options.channel,
           policyRules: db.getPolicyRules(),
           benchmarks: db.getBenchmarks(),
           modelScores: buildModelSkillSummaries(db.getModels(), db.getRawModelSkillScores()),
@@ -419,6 +433,12 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
           } catch(error) { return sendJson(res,422,{error:vault.redact(String(error))}); }
         }
         return sendJson(res,200,db.knowledge.inspect(project));
+      }
+
+      const trace = pathname.match(/^\/api\/tasks\/([^/]+)\/trace$/);
+      if(method==='GET'&&trace){
+        const task=db.getTask(decodeURIComponent(trace[1]));
+        return task?sendJson(res,200,{trace:requirementTrace(task)}):sendJson(res,404,{error:'任务不存在'});
       }
 
       const runtimeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runtime$/);
@@ -519,7 +539,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
         if (orchestrator.hasRunningTasks()) {
           if (body.policyRules && JSON.stringify(body.policyRules)!==JSON.stringify(db.getPolicyRules()))
             return sendJson(res, 409, { error: '任务运行中无法修改权限规则' });
-          if (body.rigSlots && JSON.stringify(roleBindings(body.rigSlots))!==JSON.stringify(roleBindings(db.getRigSlots())))
+          if (body.rigSlots && JSON.stringify(roleBindings(body.rigSlots))!==JSON.stringify(roleBindings(orchestrator.getRigSlots())))
             return sendJson(res, 409, { error: '任务运行中无法修改角色分配' });
         }
         if (body.providers) {
@@ -572,7 +592,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
             payload: buildModelSkillSummaries(body.models, db.getRawModelSkillScores()),
           });
         }
-        if (body.rigSlots && !orchestrator.hasRunningTasks()) {
+        if (body.rigSlots && !options.channel && !orchestrator.hasRunningTasks()) {
           db.saveRigSlots(body.rigSlots);
         }
         if (body.policyRules) db.savePolicyRules(body.policyRules);
@@ -587,7 +607,7 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
             ...(body.activePermissionTier
               ? { activePermissionTier: body.activePermissionTier }
               : {}),
-            ...(body.activePresetId ? { activePresetId: body.activePresetId } : {}),
+            ...(body.activePresetId && !options.channel ? { activePresetId: body.activePresetId } : {}),
             ...(body.activeTaskId ? { activeTaskId: body.activeTaskId } : {}),
           });
         }
@@ -861,6 +881,17 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
         return sendJson(res, 200, { ok: true, task });
       }
 
+      const steer = pathname.match(/^\/api\/tasks\/([^/]+)\/steer$/);
+      if (method === 'POST' && steer) {
+        const change=await readJsonBody<import('../src/types/runtime').SteeringInput>(req);
+        try {
+          const result=orchestrator.steerTask(decodeURIComponent(steer[1]),change);
+          return sendJson(res,202,{ok:true,...result,key:change.key,runId:change.runId});
+        } catch(error) {
+          return sendJson(res,409,{error:vault.redact(error instanceof Error ? error.message : String(error))});
+        }
+      }
+
       const msgMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages$/);
       if (method === 'POST' && msgMatch) {
         const taskId = decodeURIComponent(msgMatch[1]);
@@ -964,9 +995,20 @@ export function createEngineServer(options: CreateServerOptions, Engine: typeof 
         }
         if (action === 'abort' && current.runtime?.recovery && !current.running) {
           current.runtime.recovery = undefined;
+          current.runtime.superseded = undefined;
           db.runs.record(current, 'TaskCancelled', '用户取消中断任务', { next: 'Cancelled' });
           orchestrator.events.emit('sse', { type: 'task_updated', payload: current });
           return sendJson(res, 200, { ok: true, aborted: true, task: current });
+        }
+        if(current.running && !orchestrator.isTaskRunning(taskId)) {
+          try{
+            await controlOwner(db,current,action==='abort'?'cancel':action==='pause'?'pause':'resume');
+            const task=db.getTask(taskId);
+            orchestrator.events.emit('sse',{type:'task_updated',payload:task});
+            return sendJson(res,200,{ok:true,task,...(action==='abort'?{aborted:true}:{})});
+          }catch{
+            return sendJson(res,409,{error:'另一进程尚未确认操作，请刷新状态核对'});
+          }
         }
         const ok = action === 'abort' ? await orchestrator.abortTaskRun(taskId)
           : action === 'pause' ? await orchestrator.pauseTaskRun(taskId)
@@ -1103,7 +1145,7 @@ const isMain =
 if (isMain) {
   const port = Number(process.env.FRANKENSTEIN_PORT || 8787);
   const { server, db } = createFrankensteinServer({
-    port,
+    channel:'hy4-free',port,
     workBuddyModelIds: loadWorkBuddyModelIds(),
     serveDist: process.env.NODE_ENV === 'production',
   });

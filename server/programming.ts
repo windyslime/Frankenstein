@@ -1,4 +1,6 @@
+import {focusSchema} from './criticalPath';
 import { namesPath, type WorkspaceAction } from './workspaceAction';
+import {sameCheck,usesCommand,usesBrowser,type DraftCheck} from './contract';
 import { projectCheckName } from './projectVerifier';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,6 +8,7 @@ import type { ModelConfig, TaskRecord } from '../src/types/domain';
 import type { FrozenRequirement } from '../src/types/runtime';
 import { textPageBytes } from './textWindow';
 import { canOverlap } from './budget';
+import { maximumOutput } from './modelLimits';
 import { RunFailure } from './failures';
 import { safePath } from './snapshots';
 import { forbidsEdits, isGuide, mentionedPaths, routingRequest, substantialGuide, testPath } from './localInputs';
@@ -125,7 +128,7 @@ export function allowsMixedEdits(request:string,root:string,files:string[],read:
 
 /** Require two agreeing readers, a closed verification policy and either
  * fresh entries or a complete read of every explicitly authorized source. */
-export function automaticProject(task:TaskRecord,rules:string[],agreed:string[],registeredCheck?:string,read:string[]=[],fromGuide=false,choice?:WorkspaceAction) {
+export function automaticProject(task:TaskRecord,rules:string[],agreed:string[],registeredCheck?:string,read:string[]=[],fromGuide=false,choice?:WorkspaceAction,agreedProbes:DraftCheck[]=[]) {
   const a=task.alignment;
   if(!a||!task.workspacePath||!['auto','sandbox','turbo'].includes(task.runtime?.tier??'')||
     !codingRequest(task,a.request,fromGuide,choice)||task.brief.openQuestions.length||
@@ -158,6 +161,16 @@ export function automaticProject(task:TaskRecord,rules:string[],agreed:string[],
     if(c.kind==='diff')return mixed
       ?c.operation===(mixed.create.includes(c.target)?'create':'modify')
       :c.operation!==(create?'modify':'create');
+    if(c.kind==='assertion'){
+      const {id:_,...draft}=c;
+      if(!agreedProbes.some(check=>sameCheck(check,draft))||!entries.has(c.probe.file))return false;
+      if(usesBrowser(c)&&a.constraints!.browser!=='permitted')return false;
+      if(usesCommand(c)&&(choice?.verify==='none'||a.constraints!.commands!=='permitted'||
+          a.constraints!.apiOnly&&c.probe.kind!=='api'))return false;
+      if(c.probe.kind==='fullstack')return entries.has(c.probe.handler);
+      if(c.probe.kind==='performance')return a.request.includes(c.probe.command);
+      return true;
+    }
     if(c.kind==='browser'||c.kind==='replay')return a.constraints!.browser==='permitted'&&
       !!c.entry&&entries.has(c.entry.split(/[?#]/)[0]);
     if(c.kind==='command')return a.constraints!.commands==='permitted'&&a.request.includes(c.command)&&
@@ -188,11 +201,23 @@ export function graphCapacity(task:TaskRecord,main:ModelConfig,extra:ModelConfig
   // A paid request can reserve its complete provider limit. Do not widen
   // concurrency past the existing two lanes when costs compete for that cap.
   const free=[main,extra].every(m=>!m.inputPricePer1M&&!m.outputPricePer1M);
-  const workers=task.preferences?.tokenLimit ? 1 : free ? capacity : concurrent ? Math.min(2,capacity) : 1;
+  let workers=free ? capacity : concurrent ? Math.min(2,capacity) : 1;
+  const limit=task.preferences?.tokenLimit;
+  if(limit){
+    // Admit two communicating roles only with space for a full reply
+    // and two observed prompts. Budget.reserve still owns every token.
+    const usage=(task.ledger??[]).filter(e=>e.type==='usage');
+    const left=limit-usage.reduce((sum,e)=>sum+e.tokens,0);
+    const input=Math.max(1,...usage.slice(-16).map(e=>e.estimatedInput??e.inputTokens??e.tokens));
+    const full=Math.max(maximumOutput(main),maximumOutput(extra));
+    workers=free&&same&&capacity>=2&&left>=full+2*input+1?2:1;
+  }
   return {workers:Math.min(override??workers,workers),parallelism:{right_arm,left_arm}};
 }
 
 const projectReadingRules = [
+  '已有明确输入、接口或测量标准时可用 kind=assertion 及嵌套 probe，填 kind、file 和专属参数。不要推测接口或选择器。可选 data(pointer,expected)、api(method,url,status,body,pointer,expected,next)、performance(command,maxMs,comparison)、interaction(width,height,target,input,value,click,text)。',
+  '本地 api 可在 next 中给连续请求，restart 或 concurrent 二选一。fullstack 限已约定 HTML 入口与 JS handler 的 handle(Request) 同一路径 /api/ POST 保存、GET 重读，需浏览器及命令许可。给宽高、handler、url、status、pointer、三个不同 #id(input,click,target)、合成 value、beforeText 和含一次 value 的 text。多次计时须有原命令、固定 expectedOutput、samples、warmups、statistic(median 或 p95)。',
   '此任务属于完整软件交付。两位阅读者各自从用户原文提炼可独立验收的行为组，明确输入、状态变化、可观察输出和不可违反的边界。省略可自行决定的实现选择和工具建议。',
   '把必交的程序入口及用户明示必须新增或修改的文件列为 diff。新建网页默认入口 index.html，用户指定的路径优先。暂不替开发者选择源文件拆分，不把资料、第三方库、用户给的测试或检查器当交付物。多条行为可以引用相同的入口。',
   '界面任务需要在本地实际渲染。允许浏览器时加独立的 browser 检查，entry 指向实际 HTML 入口，视觉要求用 visualReview:true，保留全部视觉和交互要求，其他细节写入 text。不要预测尚不存在的选择器、事件名或交互后文案。可在浏览器中自测的产品功能不等于要求录制回放。',
@@ -231,6 +256,7 @@ export function codingPlan(project:CodingProject) {
     project.single?'单文件交付。只有一个 right_arm 节点。用 executionBrief 写清整体算法和实现策略，其他角色只做独立推导、查错和验证。':
       '按稳定边界拆分可独立实现的文件。优先安排可并行的核心模块，给 left_arm 分配有实质内容的辅助模块。仅当必须读取上游实际产物才用 dependencies。定义共同契约后独立开发，无需用串行依赖模拟顺序。',
     'executionBrief 由全队共享，写成可直接开发的技术设计。列出模块相对路径、导入导出、准确参数与返回结构、状态和数据的唯一所有者、事件顺序、初始化与异常路径。预想最难的用户操作如何贯穿各层，指明由谁集成它。明确正确性依据、复杂度和性能瓶颈，避免同名异义或互相等待。',
+    '把最难跑通的一条用户流程放到能串通它的一个节点的 focus。criterion 填该节点实际必验编号，action 填用户操作，expected 填可观察结果，risk 填风险最高的假设，impact 填失败代价，experiment 填最小判别实验。只写短句。声明必要上游，让无关工作并行。先在已有权限内验证假设，失败就换路线并通报受影响成员。',
     '有界面时还要协调布局尺度、字体与视觉层次、核心场景物体与交互反馈。根据用途选择工具和风格，追求可真正操作、经得住近看的成品。优先做最重要的真实行为和效果。使用本地已经提供的库，禁止把截图或静态样例代替实现。',
     '用 contract 给各自的模块写精确的双向约定。包含所有必验编号，节点中不需要验证和审查分工。主机负责分配节点预算与超时，保留测试和修复时间。verificationCommands 只可重复已冻结的命令，probes 留空。不要自动改动角色或权限。',
   ].join('\n');
@@ -276,7 +302,7 @@ export function projectPlanTool(criteria: string[]): import('./tools').ToolDefin
       type:'object',additionalProperties:false,required:['message','executionBrief','nodes'],
       properties:{
         message:text,executionBrief:text,
-        nodes:{type:'array',items:{type:'object',additionalProperties:false,required:Object.keys(fields),properties:fields}},
+        nodes:{type:'array',items:{type:'object',additionalProperties:false,required:Object.keys(fields),properties:{...fields,focus:focusSchema(criteria)}}},
       },
     },
   };

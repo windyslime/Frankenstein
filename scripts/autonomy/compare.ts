@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 // Live, metered, opt-in CLI benchmark. No provider keys are written to the project or logs.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +18,7 @@ import { createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const args = process.argv.slice(2);
+if (args.includes('--live')) retiredDispatch();
 const option = (key: string, fallback: string) =>
   args.find((v) => v.startsWith(key + '='))?.slice(key.length + 1) ?? fallback;
 const directOnly=args.includes('--direct-only');

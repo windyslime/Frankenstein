@@ -131,6 +131,8 @@ export interface ModelConfig extends ModelPrices {
   };
   maxContextTokens: number;
   effectiveContextTokens: number;
+  /** Active route window when it is smaller than the advertised maximum. */
+  defaultContextTokens?: number;
   /** Per-response ceiling reported by the provider, separate from the total context. */
   maxOutputTokens?: number;
   maxConcurrency: number;
@@ -273,7 +275,21 @@ export interface CompetitionMeasurement {
   feedback: string;
 }
 
+export interface PackageReceipt {
+  version:1;
+  source:string;
+  tree:string;
+  patch:string;
+  count:number;
+  bytes:number;
+  scope:'project'|'selected';
+  environment:string;
+  observations:string[];
+  install?:string;
+}
 export interface Evidence extends Partial<EvidenceBinding> {
+  package?:PackageReceipt;
+  install?:string;
   /** Comparison to a protected input. Never qualifies an edit or test. */
   inputSnapshot?: true;
   /** Issued by the registered verifier and covered by the command evidence digest. */

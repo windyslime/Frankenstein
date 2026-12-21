@@ -18,7 +18,8 @@ export function participantScorer(runtime: AgentRuntime, task: TaskRecord,
   const scoreParticipants = (passedOverall: boolean, completedWave: number,
     evalResult: { verificationFailed: boolean; eyesFailed?: boolean; eyesScore?: number },
     llmScoreByRoleKey: Map<string,{score:number;lesson:string}>) => {
-    if (task.workspacePath && !runtime.db.knowledge.enabled(task.workspacePath)) return;
+    if ((task.runtime?.strategyProfile?.settings.recall??'normal')!=='normal'||
+        task.workspacePath && !runtime.db.knowledge.enabled(task.workspacePath)) return;
     const reports = task.delivery?.candidates ?? [];
     const selected = reports.find(c=>c.id===task.delivery?.selected);
     if (task.runtime?.requirement && (!selected || !measurableOutcome(selected, task.runtime.requirement))) return;

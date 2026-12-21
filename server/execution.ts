@@ -1,8 +1,15 @@
+import {testPath} from './localInputs';
+import type {ExecutionDriver} from './executors';
+import { WorkContext, projectQuery } from './workContext';
+import {extensionTool,extensionTools} from './extensions';
+import {debugCommand,debugTool,logTool,previewCommand} from './workspaceDebug';
+import { collaborationTools, directMail, admitFrame, teamTool, type TeamSeat } from './teamTools';
 import { trackReads, turnTime } from './projectProgress';
+import { recordPreview } from './engineeringEvidence';
 import { readablePaths, scopedReadTools, type WorkspaceAction } from './workspaceAction';
 import { availableChecks, checkTool, scopedWriteTool, tryCheck, pageChecks, pageTool, tryPage } from './agentChecks';
 import { pairedTests } from './localInputs';
-import { workspaceRevision } from './snapshots';
+import { safePath, workspaceRevision } from './snapshots';
 import path from 'node:path';
 import { RunFailure, modelFailure } from './failures';
 import fs from 'node:fs';
@@ -51,24 +58,27 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   sources?: string[];
   candidateId?: string;
   workspacePath: string;
-  maxSteps: number;
+  /** An explicit caller limit for historical or resource-matched sessions. */
+  maxSteps?: number;
   maxOutputTokens?: number;
   explicitFallbackCommand: string | null;
   allowOffline?: boolean;
   operation?: string;
   candidate?: { checks?: string[]; files?: string[]; document?: string; allowFetch: boolean; restrictWrites?:boolean };
   arenaSandbox?: boolean;
-  finishOnWrite?: string[];
-  finishAfterChecks?: boolean;
+  draftTargets?: string[];
+  handoffOnChecks?: boolean;
   registeredCheck?: string;
   iterationEffort?: 'low';
   projectProgress?: boolean;
+  seat?: TeamSeat;
+  teamBrief?: string;
   onExecutedCommand?: (command: string, result: CommandExecutionResult) => void;
   changes: WorkspaceChanges;
   signal: AbortSignal;
   touchedFiles: Set<string>;
   onRequestRoleSpawn?: ToolExecutionContext['onRequestRoleSpawn'];
-}): Promise<{
+},driver?:ExecutionDriver): Promise<{
   itemId: string;
   usedRealApi: boolean;
   usedModel: ModelConfig;
@@ -77,6 +87,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   totalCostCny: number;
   costUnknown: boolean;
   finalText: string;
+  stopReason?:string;
   hadToolCalls: boolean;
   anyBlocked: boolean;
   lastBlockedReason: string;
@@ -99,7 +110,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     systemPrompt,
     initialUserPrompt,
     workspacePath,
-    maxSteps,
+    maxSteps = Infinity,
     maxOutputTokens,
     explicitFallbackCommand,
     signal,
@@ -129,15 +140,16 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
 
   const independentFilesOnly =
     !params.candidate && !params.arenaSandbox && slotId === 'left_arm' && task.mode === 'frankenstein';
+  const selection=params.candidate&&task.runtime?this.db.runs.get<WorkspaceAction>(task.runtime.runId,'workspaceAction'):undefined;
   const access=params.candidate&&task.runtime?readablePaths(
-    this.db.runs.get<WorkspaceAction>(task.runtime.runId,'workspaceAction'),
+    selection,
     [...task.runtime.nodes.flatMap(n=>n.files),...params.candidate.files??[]],
   ):undefined;
   const tools = scopedReadTools(getToolsForRole(task.mode, roleKind, { allowRoleSpawn, independentFilesOnly }),access)
     .filter(t => !params.candidate ||
       ['list_files','read_file','search_files','write_file','edit_file','write_deliverable'].includes(t.name) ||
       (t.name === 'fetch_url' && params.candidate.allowFetch))
-    .map(t => scopedWriteTool(t, params.finishOnWrite || params.finishAfterChecks || params.candidate?.restrictWrites ? params.candidate?.files : undefined));
+    .map(t => scopedWriteTool(t, params.draftTargets || params.handoffOnChecks || params.candidate?.restrictWrites ? params.candidate?.files : undefined));
   if (params.candidate && primary.provider.protocol === 'local-cli') throw new RunFailure('model', '候选隔离需要支持工具调用的 API 模型');
   if (independentFilesOnly && primary.provider.protocol === 'local-cli') {
     const item = task.stream.find(s => s.id === itemId)!;
@@ -295,21 +307,42 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     onRequestRoleSpawn,
   });
 
+  const seat=params.seat;
+  const mailSeen=new Set<string>();
+  if(seat)tools.push(...collaborationTools(seat));
+  const workContext=task.runtime && params.operation && params.candidate && roleKind==='executor'
+    ? new WorkContext(this.db.runs,task,params.operation,workspacePath,access,makeToolCtx().rules,
+      value=>this.vault.redact(value),seat?.lease.id??(params.operation.includes('/integration-')?'@lead':params.operation))
+    : undefined;
+  if(workContext && (task.runtime?.executionPath!=='solo'||task.runtime?.profile?.arm==='single')){
+    const constraints=task.runtime?.requirement?.constraints;
+    const experiments=constraints?.commands==='permitted'&&!constraints.apiOnly&&
+      (!selection||selection.verify==='related')&&!this.isolatedCommand?.projectCheck;
+    tools.push(projectQuery,...extensionTools(experiments));
+    if(experiments&&!access&&makeToolCtx().activeTier!=='review')tools.push(debugTool);
+  }
   const checks = params.candidate?.checks ? availableChecks(params.candidate.checks,makeToolCtx()) : [];
   if (checks.length) tools.push(checkTool(checks));
+  if(workContext&&(checks.length||tools.includes(debugTool)))tools.push(logTool);
   const pages=params.candidate && task.runtime?.requirement ? pageChecks(task.runtime.requirement) : [];
   if (pages.length) tools.push(pageTool(pages));
   // Only fast-forward one unambiguous, policy-approved test of this node
   // or the host's registered test of the complete submission.
   // Whole-suite and unrelated commands stay under the normal verifier.
-  const pairedCheck = params.finishAfterChecks && !pages.length && checks.length === 1 &&
+  const pairedCheck = params.handoffOnChecks && !pages.length && checks.length === 1 &&
     (params.registeredCheck === checks[0] || params.candidate?.files?.some(file => pairedTests(file).some(test =>
       checks[0] === (test.endsWith('.py') ? 'python3 -m unittest ' : 'node --test ') + test)))
     ? checks[0] : undefined;
-  let checkCount=0;
-  // A registered experiment has one fixed verifier. Its retries are bounded
-  // per source revision as well as by the task's time, cost and step budgets.
-  const registeredAttempts = new Map<string,number>();
+  // The same observation is reusable only within one executor, on identical
+  // bytes and with the same frozen parameters. A new revision always gets
+  // its own opportunity to run, including after many successful corrections.
+  const previews = new Map<string, ToolExecutionOutput>();
+  const failedPreviews = new Set<string>();
+  const emptyChecks = new Set<string>();
+  const observations = new Set<string>();
+  const start = performance.now();
+  let stalled = 0;
+  let stopReason = '';
   const readProgress=params.projectProgress?trackReads():undefined;
   for (let step = 0; step < maxSteps; step += 1) {
     if (signal.aborted) break;
@@ -317,11 +350,50 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     // A paid call can end with a write. Keep that candidate for local
     // verification even when another inference would exceed the budget.
     if (params.candidate && hadToolCalls && task.spentCny >= task.budgetCny) break;
+    // Anonymous sessions must not run an unmetered loop indefinitely.
+    // Explicit task deadlines and per-node signals remain authoritative.
+    if (params.candidate && task.preferences?.timeoutMs === undefined &&
+        performance.now() - start >= 3_600_000) {
+      stopReason = '未指定任务时限，单个执行会话达到一小时守护上限，保留草稿交由独立验证';
+      break;
+    }
+    let refreshAt:number|undefined;
+    if(seat&&params.operation&&task.runtime) {
+      seat.board.assertMember(seat.lease);
+      const frame=admitFrame(seat,this.db.runs,task.runtime.runId,params.operation,step,params.teamBrief??'');
+      if(frame.refresh){
+        // An interface may change while the model is working. A status read
+        // from after the change can carry the only pending acknowledgement.
+        // Keep that single pair only if the entire observation is current.
+        const answer=messages.at(-1),question=messages.at(-2);
+        const current=answer?.role==='tool'&&answer.name==='team_status'&&digest(answer.content)===frame.status&&
+          question?.role==='assistant'&&!question.content&&question.toolCalls?.length===1&&
+          question.toolCalls[0].name==='team_status'&&question.toolCalls[0].id===answer.toolCallId&&
+          Object.keys(question.toolCalls[0].arguments).length===0;
+        refreshAt=messages.length-(current?2:0);
+      }
+      messages[1].content=initialUserPrompt+'\n'+frame.text;
+      const key='mail/'+params.operation+'/'+step;
+      const note=directMail(seat,this.db.runs,task.runtime.runId,key,mailSeen);
+      if(note) {
+        messages.push({role:'user',content:note});
+        returnedSources.push(key);
+      }
+    }
+    if(workContext && step>0){
+      const fitted=workContext.fit(messages,activePair.model,tools,step,refreshAt);
+      if(fitted!==messages){
+        messages.splice(0,messages.length,...fitted);
+        if(!tools.includes(projectQuery))tools.push(projectQuery);
+        returnedSources.push('context/'+params.operation+'/'+step);
+      }
+    }
     const textBeforeStep = accumulatedCleanText;
     let stepStreamedText = '';
 
     const isFinalSummaryStep =
       slotId === 'chest' && maxSteps >= 3 && step === maxSteps - 1 && hadToolCalls;
+    await driver?.request(step,messages,tools);
     const { res, usedModel: actualModel, usedProvider, costCny } = await this.completeForSlot(
       task,
       slotId,
@@ -339,11 +411,11 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         cwd: workspacePath,
         signal,
         maxOutputTokens,
-        onDelta: ({ text, reasoning }) => {
+        onDelta: ({ text }) => {
           if (signal.aborted) return;
           const item = task.stream.find((s) => s.id === itemId);
           if (!item) return;
-          if (reasoning && !params.candidate) item.reasoningText = (item.reasoningText ?? '') + reasoning;
+
           if (text) {
             stepStreamedText += text;
             if (
@@ -387,6 +459,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       break;
     }
     usedRealApi = true;
+    await driver?.answer(res);
 
     if (res.text.trim()) {
       accumulatedCleanText = [textBeforeStep, res.text.trim()]
@@ -422,7 +495,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         if (item) Object.assign(item, { content: message, streaming: false, tokens: totalTokens, latencyMs: totalLatencyMs });
         throw new RunFailure('model',message,true);
       }
-      const missing = params.finishOnWrite?.filter(file=>!localTouchedFiles.has(path.normalize(file)));
+      const missing = params.draftTargets?.filter(file=>!localTouchedFiles.has(path.normalize(file)));
       if (!remindedToAct && missing?.length && !anyBlocked && !consecutiveErrors && step+1<maxSteps) {
         remindedToAct=true;
         messages.push(assistantTurn(res),{role:'user',
@@ -481,12 +554,14 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     hadToolCalls = true;
     messages.push(assistantTurn(res, true));
 
+    const observedBefore = observations.size;
     const stepScreenshots: string[] = [];
     const passedChecks=new Set<string>();
     const actions = [...res.toolCalls];
     for (const [callIndex, tc] of actions.entries()) {
       if (signal.aborted) break;
       const automatic = callIndex >= res.toolCalls.length;
+      if(!automatic)await driver?.action(tc);
       const previewArg =
         typeof tc.arguments.path === 'string'
           ? tc.arguments.path
@@ -508,37 +583,88 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       toolItems.push(tcUi);
       this.persistAndPushTask(task);
 
-      const candidateDenied = params.candidate && !allowedCall(
+      if(seat)seat.board.assertMember(seat.lease);
+      const staleContract=seat && ['write_file','edit_file','write_deliverable'].includes(tc.name)&&!seat.board.canWrite(seat.lease);
+      const debug=tc.name==='debug_run'&&tools.includes(debugTool)?debugCommand(tc.arguments,makeToolCtx()):undefined;
+      const candidateDenied = staleContract || tc.name==='debug_run'&&!debug || params.candidate && !allowedCall(
         tc, tools, workspacePath, params.candidate.files, task.workspacePath,
       );
       const page = tc.name==='preview_page' && !candidateDenied ? pages.find(p=>p.id===tc.arguments.checkId) : undefined;
-      const preview = !!page || (tc.name==='run_check' && !candidateDenied && checks.includes(String(tc.arguments.command)));
-      const journal = params.operation && task.runtime && !candidateDenied && (tc.name==='fetch_url' || preview)
-        ? (preview?'check/':'fetch/') + params.operation + '/' + step + '/' + toolItems.length : '';
-      const checkedRevision = preview ? workspaceRevision(workspacePath) : undefined;
+      const command=debug??String(tc.arguments.command);
+      const preview = !!page || (!candidateDenied && (!!debug||tc.name==='run_check' && checks.includes(command)));
+      const extension=workContext&&(tc.name==='skill_read'||tc.name==='mcp_schema');
+      const journal = params.operation && task.runtime && !candidateDenied && (tc.name==='fetch_url' || preview || extension)
+        ? (preview?'check/':extension?'extension/':'fetch/') + params.operation + '/' + step + '/' + toolItems.length : '';
+      const peers=preview&&!page&&seat&&!seat.disabled?.includes('integration')?seat.board.preview(seat.lease,journal):undefined;
+      const sourceRevision = preview||extension ? workspaceRevision(workspacePath) : undefined;
+      const checkedRevision = peers?.inputs.length ? digest([sourceRevision,peers.inputs]) : sourceRevision;
       const ticket = journal ? this.db.runs.begin<ToolExecutionOutput>(task.runtime!.runId, journal,
-        preview ? [tc.name,tc.arguments,page?.probe,checkedRevision] : tc.arguments) : undefined;
+        preview||extension ? [tc.name,tc.arguments,page?.probe,checkedRevision] : tc.arguments) : undefined;
       let out: ToolExecutionOutput;
-      let attempts=0;
-      if (preview && checkedRevision && tc.name==='run_check' && params.registeredCheck===tc.arguments.command) {
-        attempts=(registeredAttempts.get(checkedRevision) ?? 0)+1;
-        registeredAttempts.set(checkedRevision,attempts);
-      } else if (preview) attempts=++checkCount;
+      const scenario = preview ? digest([tc.name,canonicalize(tc.arguments),page?.probe]) : '';
+      const previewKey = scenario + '/' + checkedRevision;
+      const reused = preview && previews.get(previewKey);
       try {
         if (candidateDenied) {
-          out = {status:'blocked',label:tc.name,detail:'超出候选权限',durationMs:0,
+          out = staleContract ? {status:'blocked',label:tc.name,detail:'需要确认新接口',durationMs:0,
+            outputForModel:'有未确认的接口变更。先 team_status，核对更正后用 team_ack 回复，再依照最新约定继续。'} :
+            {status:'blocked',label:tc.name,detail:'超出候选权限',durationMs:0,
             outputForModel:'工具、参数或路径不在当前授权范围内。请核对可用工具及本人负责的文件，禁止绕过限制。'};
         } else if (ticket?.replay) out = ticket.result;
-        else if (preview) out = attempts>4
-          ? {status:'error',label:'独立试跑',detail:'已达试跑上限',durationMs:0,outputForModel:'本轮已试跑四次。请完成改动，交给统一验证。'}
-          : page ? await tryPage(page,makeToolCtx(),path.join(this.db.dataDir,'evidence',task.runtime!.runId,'previews'))
-            : await tryCheck(String(tc.arguments.command),makeToolCtx());
-        else out = await executeAgentTool(tc,makeToolCtx());
+        else if (reused) out = {...reused, durationMs:0, detail:'同版试跑记录 · '+reused.detail};
+        else if (preview) out = page ? await tryPage(page,makeToolCtx(),path.join(this.db.dataDir,'evidence',task.runtime!.runId,'previews'))
+            : workContext ? await previewCommand(command,makeToolCtx(),workContext,checkedRevision!,peers?.files??[])
+            : await tryCheck(command,makeToolCtx(),peers?.files);
+        else if(workContext&&tc.name==='read_log')out=workContext.readLog(tc.arguments);
+        else if(extension&&workContext)out=await extensionTool(tc.name,tc.arguments,workContext,signal);
+        else if(workContext&&tc.name==='project_query')out=workContext.observe(tc.arguments,step+'/'+callIndex);
+        else if(seat&&tc.name.startsWith('team_')) {
+          const id=params.operation+'/'+step+'/'+callIndex;
+          const key='team-call/'+id;
+          const store=this.db.runs,runId=task.runtime!.runId;
+          const saved=store.get<{hash:string;result:ToolExecutionOutput}>(runId,key);
+          const hash=digest([tc.name,canonicalize(tc.arguments)]);
+          if(saved&&saved.hash!==hash)throw new RunFailure('conflict','协作操作与检查点不一致');
+          out=saved?.result??teamTool(seat,tc,id,workspacePath,value=>this.vault.redact(value));
+          if(!saved)store.put(runId,key,{hash,result:out});
+          if(out.status==='done'&&tc.name==='team_message'&&tc.arguments.to==='@lead')
+            await seat.consult?.(id);
+        } else if(seat&&tc.name==='write_file'&&typeof tc.arguments.path==='string'&&
+            localTouchedFiles.has(path.normalize(tc.arguments.path))&&safePath(workspacePath,tc.arguments.path)&&
+            typeof tc.arguments.content==='string'&&fs.existsSync(path.join(workspacePath,tc.arguments.path))&&
+            fs.readFileSync(path.join(workspacePath,tc.arguments.path)).equals(Buffer.from(tc.arguments.content))) {
+          out={label:tc.name,status:'done',durationMs:0,detail:'内容一致，无需重新写入',outputForModel:'已核对内容，未重复写入。'};
+        } else out = await executeAgentTool(tc,makeToolCtx());
       } catch (error) {
-        if (preview && journal && !ticket?.replay) this.db.runs.settle(task.runtime!.runId,journal,'failed');
+        if ((preview||extension) && journal && !ticket?.replay) this.db.runs.settle(task.runtime!.runId,journal,'failed');
         throw error;
       }
-      if (params.finishAfterChecks) {
+      if(params.projectProgress&&task.runtime&&journal&&tc.name==='run_check'&&preview&&checkedRevision&&
+          !ticket?.replay&&!reused&&!out.outcomeUnknown){
+        recordPreview(task.runtime,checkedRevision,makeToolCtx(),seat?.lease.id??'@lead',journal,command,out);
+      }
+      if(workContext&&preview&&!ticket?.replay&&!reused&&out.status==='error'&&!out.outcomeUnknown){
+        const help=this.db.knowledge.diagnose(task,workContext,out.outputForModel);
+        if(help)out={...out,outputForModel:out.outputForModel+'\n'+help};
+      }
+      if(peers?.inputs.length&&!ticket?.replay&&!reused)out={...out,
+        outputForModel:'在一次性副本合入已接收的同伴补丁 '+peers.inputs.map(p=>p.id).join('、')+'，本人的写入权限不变。\n'+out.outputForModel};
+      if (preview) {
+        if (!out.outcomeUnknown && out.status !== 'blocked' && !reused) previews.set(previewKey,out);
+        if (out.emptySuite) emptyChecks.add(scenario);else emptyChecks.delete(scenario);
+        if (out.status === 'done') failedPreviews.delete(scenario);
+        else failedPreviews.add(scenario);
+      }
+      if (params.candidate && out.status !== 'blocked') {
+        const written = out.status === 'done' && ['write_file','edit_file'].includes(tc.name);
+        // Re-reading the same bytes or re-writing the same contents is not progress.
+        const file = written && typeof tc.arguments.path==='string' && safePath(workspacePath,tc.arguments.path)
+          ? path.join(workspacePath,tc.arguments.path) : undefined;
+        observations.add(digest([tc.name, file ? tc.arguments.path : canonicalize(tc.arguments),
+          file && fs.existsSync(file) ? digest(fs.readFileSync(file,'utf8')) : checkedRevision,
+          written ? undefined : out.outputForModel]));
+      }
+      if (params.handoffOnChecks) {
         if (tc.name==='run_check' && preview && out.status==='done')
           passedChecks.add(String(tc.arguments.command));
         else if (out.status!=='done'||['write_file','edit_file'].includes(tc.name))
@@ -546,7 +672,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       }
       if (journal && !ticket?.replay) {
         // A failed test is a known observation and must replay as such.
-        const state = out.outcomeUnknown ? 'unknown' : preview || out.status==='done' ? 'done' : 'failed';
+        const state = out.outcomeUnknown ? 'unknown' : preview || extension || out.status==='done' ? 'done' : 'failed';
         this.db.runs.settle(task.runtime!.runId, journal, state, out, task);
       }
       await this.activeRuns.get(task.id)!.checkpoint();
@@ -565,11 +691,12 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
             : typeof tc.arguments.command === 'string' && tc.arguments.command.trim()
               ? tc.arguments.command
               : undefined;
+      driver?.result(tc,out,automatic);
       const completedSeq=recordToolLedger(`step-${step}-${automatic ? 'auto' : 'call'}-${callIndex}`, tc.name, tcUi.label, out.detail,
         out.status, out.durationMs, target, tc.arguments, automatic);
       // Errors and denials are also passed to the next model invocation.
       // Never include arbitrary shell input, URL parameters or raw output.
-      const resource = page?.id ?? (preview ? String(tc.arguments.command) :
+      const resource = page?.id ?? (preview ? command :
         !candidateDenied && typeof tc.arguments.path==='string' ? this.vault.redact(tc.arguments.path).slice(0,256) : '.');
       returnedSources.push('tool/'+tc.name+'/'+resource+'/'+out.status+'/ledger-'+(completedSeq??'local'));
       toolCallRecords.push({
@@ -615,7 +742,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
         // A partial edit of an already valid incumbent can still compile. In
         // measured experiments, wait for the author to finish the edit sequence.
         const partial = params.registeredCheck && tc.name === 'edit_file';
-        if (pairedCheck && !partial && callIndex === res.toolCalls.length - 1 && checkCount < 4 &&
+        if (pairedCheck && !partial && callIndex === res.toolCalls.length - 1 &&
             !anyBlocked && out.status === 'done' && ['write_file','edit_file'].includes(tc.name) &&
             params.candidate?.files?.every(f => localTouchedFiles.has(path.normalize(f)))) {
           actions.push({ id: 'auto-check-' + step, name: 'run_check', arguments: { command: pairedCheck } });
@@ -626,11 +753,24 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
 
     // A verified, completely written node needs no final summary call.
     // Only the independent merged check can authorize publication.
-    if (params.finishAfterChecks && !anyBlocked && !pages.length && checks.length &&
+    const newMail=seat&&(!seat.board.canWrite(seat.lease)||seat.board.inbox(seat.lease).some(m=>!mailSeen.has(m.id)));
+    if (!newMail && params.handoffOnChecks && !failedPreviews.size && !anyBlocked && !pages.length && checks.length &&
         checks.every(c=>passedChecks.has(c)) && params.candidate?.files?.length &&
         params.candidate.files.every(f=>localTouchedFiles.has(path.normalize(f)))) break;
-    if (params.finishOnWrite?.length && !anyBlocked && !consecutiveErrors &&
-        params.finishOnWrite.every(file => localTouchedFiles.has(path.normalize(file)))) break;
+    if (!newMail && params.draftTargets?.length && !failedPreviews.size && !anyBlocked && !consecutiveErrors &&
+        params.draftTargets.every(file => localTouchedFiles.has(path.normalize(file)))) break;
+
+    // A missing test suite is not a pass. If those tests belong to a
+    // pending peer, hand off the draft instead of polling our private copy.
+    if(seat&&params.handoffOnChecks&&!anyBlocked&&!newMail&&params.candidate?.files?.length&&
+        params.candidate.files.every(f=>!testPath.test(f)&&localTouchedFiles.has(path.normalize(f)))&&
+        failedPreviews.size===1&&res.toolCalls.some(tc=>tc.name==='run_check')&&
+        emptyChecks.size===1&&seat.board.snapshot().tasks.some(n=>
+          n.id!==seat.lease.id&&['claimed','ready','waiting'].includes(n.state)&&n.files.some(f=>testPath.test(f)))){
+      const message='本副本尚无测试，测试由同伴负责，待合并复验';
+      if(task.runtime&&!task.runtime.warnings.includes(message))task.runtime.warnings.push(message);
+      break;
+    }
 
     const last=messages.at(-1);
     if (params.projectProgress && params.operation && task.runtime && last?.role==='tool' && step+1<maxSteps) {
@@ -652,12 +792,25 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
       });
     }
 
+    if (params.candidate) {
+      stalled = observations.size === observedBefore ? stalled + 1 : 0;
+      // Repeating an already applied, byte-identical draft adds no evidence.
+      // The graph can run the next independent integration check instead.
+      if (seat&&stalled&&!newMail&&!failedPreviews.size&&!anyBlocked&&!consecutiveErrors&&
+          res.toolCalls.every(c=>c.name==='write_file')&&params.candidate.files?.length&&
+          params.candidate.files.every(f=>localTouchedFiles.has(path.normalize(f)))) break;
+      if (stalled === 2) messages.push({role:'user',content:'连续两轮没有新观测。换用能区分原因的实验、核对调用方、修复或明确说明阻塞。'});
+      if (stalled >= 4) {
+        stopReason = '连续四轮没有新的文件版本、工具反馈或观测，已交回当前草稿和未决检查';
+        break;
+      }
+    }
     const maxRepeat = Math.max(0, ...seenErrorSignatures.values());
     // One explicit correction opportunity. Spend the rest of the budget
     // on fresh evidence or replanning, never an identical failing call.
     if (params.candidate && maxRepeat >= 3) {
       repeatErrorLoops += 1;
-      if (item) item.content = '连续重复同一失败操作，本轮已停止，保留实际结果供验证。';
+      stopReason = '连续重复同一失败操作，本轮已停止，保留实际结果供验证。';
       break;
     }
     if (consecutiveErrors >= 3 || (consecutiveErrors && maxRepeat >= 2)) {
@@ -690,6 +843,10 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
   if (finalItem) {
     if (usedRealApi && !finalItem.content?.trim() && hadToolCalls) {
       finalItem.content = `已完成本阶段 ${toolItems.length} 项工具操作（改动文件 ${localTouchedFiles.size} 个）。`;
+    }
+    if (stopReason) {
+      finalItem.content = [finalItem.content,stopReason].filter(Boolean).join('\n');
+      if (task.runtime && !task.runtime.warnings.includes(stopReason)) task.runtime.warnings.push(stopReason);
     }
     finalItem.tokens = totalTokens;
     finalItem.latencyMs = totalLatencyMs || finalItem.latencyMs;
@@ -727,6 +884,7 @@ export async function runAgentToolLoop(this: AgentRuntime, params: {
     totalTokens,
     totalLatencyMs,
     totalCostCny, costUnknown,
+    stopReason:stopReason||undefined,
     finalText: finalItem?.content ?? '',
     hadToolCalls,
     anyBlocked,

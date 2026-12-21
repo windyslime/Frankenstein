@@ -5,11 +5,12 @@ import {
   CONSTRAINT_NAMES,
   CONSTRAINT_VALUES,
   DIFF_OPERATIONS,
+  PROBE_KINDS, API_METHODS, PROBE_RELATIONS, TIMING_COMPARISONS,
   ROUTING_MODES,
   ROUTING_SCOPES,
 } from '../src/types/verification';
 import type { ModelToolCall, ToolDefinition } from './tools';
-import { allowedCall, type ResponseForm } from './protocol';
+import { allowedCall, exampleValueSchema, type ResponseForm } from './protocol';
 
 const permissions = {
   type: 'object',
@@ -28,6 +29,21 @@ const object = (properties: Record<string, unknown>, required: readonly string[]
   required,
   additionalProperties: false,
 });
+
+// This wire shape advertises the union of fields. The ordinary per-kind
+// validator remains authoritative for paths, bounds and field combinations.
+const requestFields={
+  method:{...string,enum:API_METHODS},url:string,status:integer,body:string,pointer:string,expected:exampleValueSchema,
+  maxMs:{type:'number'},comparison:{...string,enum:TIMING_COMPARISONS},
+};
+const probe=object({
+  kind:{...string,enum:PROBE_KINDS},file:string,...requestFields,
+  next:{type:'array',items:object({...requestFields,restart:boolean,concurrent:boolean},['method','url','status'])},
+  left:string,right:string,relation:{...string,enum:PROBE_RELATIONS},handler:string,
+  width:integer,height:integer,target:string,click:string,input:string,value:string,text:string,
+  beforeText:string,repeatText:string,separateFrom:string,command:string,samples:integer,warmups:integer,
+  statistic:{...string,enum:['median','p95']},maxRssMiB:{type:'number'},expectedOutput:string,
+},['kind','file']);
 
 // Each row carries its own check. Only the shape changes on conversion to
 // the shared alignment protocol. No default path, permission or command.
@@ -63,7 +79,8 @@ export const projectIntake: ToolDefinition = {
         items: object(
           {
             text: { ...string, description: '原文要求的一组相关行为、边界和预期结果。' },
-            kind: { type: 'string', enum: ['diff', 'browser', 'replay', 'command', 'workflow'] },
+            kind: { type: 'string', enum: ['diff', 'browser', 'replay', 'command', 'workflow', 'assertion'] },
+            probe,
             target: { ...string, description: 'diff 必填，用户要求交付的新文件或更改的现有文件相对路径。' },
             operation: { type: 'string', enum: DIFF_OPERATIONS },
             entry: { ...string, description: 'browser 或 replay 必填，页面入口。' },

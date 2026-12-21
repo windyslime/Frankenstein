@@ -1,3 +1,4 @@
+import { FREE_RIG } from '../data/anatomicalSlots';
 import { isStaleTask, runtimeTask } from '../services/runtimeApi';
 import type { RunEvent } from '../types/runtime';
 import { create } from 'zustand';
@@ -14,7 +15,7 @@ import {
 import { INITIAL_POLICY_RULES } from '../data/initialPolicies';
 import { cleanBenchmarks, cleanCatalog, cleanModels, cleanSlots, cleanTask } from '../data/legacyData';
 import { availableModels } from '../data/availableModels';
-import { isWorkBuddy, modelAllowed, workBuddyModelError } from '../services/workbuddy';
+import { roleCeiling, isWorkBuddy, modelAllowed, workBuddyModelError,freeEndpoint,freeGatewayId,freeUpstream } from '../services/workbuddy';
 import { useMemo } from 'react';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
 import {
@@ -30,6 +31,7 @@ import {
   apiResolvePermission,
   apiSaveProviderSecret,
   apiSendTaskMessage,
+  apiSteerTask,
   apiSyncProviderModels,
   apiTestProvider,
   fetchBootstrap,
@@ -82,6 +84,7 @@ interface NewProviderInput {
 export type SessionReservation = Pick<TaskRecord, 'id' | 'workspacePath'>;
 
 export interface AppState {
+  executionChannel?: 'hy4-free' | 'offline';
   activeNav: NavSection;
   mode: WorkMode;
   theme: ThemeMode;
@@ -111,7 +114,7 @@ export interface AppState {
   taskControls: Record<string, { action: TaskControlAction; error?: string } | undefined>;
   nextCoordinators: Record<string, string | undefined>;
   drafts: Record<string, { text: string } | undefined>;
-  sends: Record<string, { pending: boolean; error?: string } | undefined>;
+  sends: Record<string, { pending: boolean; error?: string; queued?: number } | undefined>;
   setDraft: (taskId: string, text: string, workspacePath?: string) => void;
 
   activePermissionTier: PermissionTierId;
@@ -199,6 +202,7 @@ export interface AppState {
 }
 
 export function coordinatorForTask(state: AppState, task: TaskRecord) {
+  if(state.executionChannel==='hy4-free')return FREE_RIG.assignments.head.modelId;
   return state.nextCoordinators[task.id] ?? task.pendingCoordinatorModelId ??
     (task.coordinatorModelId || state.rigSlots.head.modelId);
 }
@@ -320,6 +324,8 @@ function selectMode(state: AppState, mode: WorkMode, task?: TaskRecord) {
   };
 }
 
+// A lost receipt must not silently retarget the same edit at a newer run.
+const submittedChanges = new WeakMap<{text:string}, import('../types/runtime').SteeringInput>();
 export const draftKey = (task: Pick<TaskRecord, 'id' | 'workspacePath'>) =>
   JSON.stringify([task.id,task.workspacePath ?? '']);
 
@@ -523,12 +529,13 @@ export const useAppStore = create<AppState>()(
           set((state) => ({
             backendConnected: true,
             backendReconnecting: false,
+            executionChannel: data.executionChannel,
             supportsModelEdits: Boolean(data.supportsModelEdits),
             workBuddyModelIds: data.workBuddyModelIds,
             defaultWorkspacePath: data.settings.workspacePath,
             ...selectTask(state, mode, active, data.settings.workspacePath),
             activePermissionTier: safeTier,
-            activePresetId: data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
+            activePresetId: data.executionChannel==='hy4-free'? FREE_RIG.id : data.models.length === catalog.models.length ? data.settings.activePresetId : ASSEMBLY_PRESET_ID,
             ...catalog,
             policyRules: Array.isArray(data.policyRules) ? data.policyRules : INITIAL_POLICY_RULES,
             benchmarks: cleanBenchmarks(data.benchmarks),
@@ -823,6 +830,7 @@ export const useAppStore = create<AppState>()(
       assignModelToSlot: (slotId, modelId) => {
         let assigned = false;
         set((state) => {
+          if (state.executionChannel) return state;
           const model = availableModels(state).find(m => m.id === modelId);
           if (!model) return state;
           assigned = true;
@@ -855,6 +863,7 @@ export const useAppStore = create<AppState>()(
 
       assignBackupModel: (slotId, backupModelId) =>
         set((state) => {
+          if (state.executionChannel) return state;
           const slot = state.rigSlots[slotId];
           if (backupModelId && backupModelId === slot.modelId) return state;
           return {
@@ -870,7 +879,7 @@ export const useAppStore = create<AppState>()(
         }),
 
       toggleSlotLock: (slotId) =>
-        set((state) => ({
+        set((state) => state.executionChannel ? state : ({
           activePresetId: CUSTOM_PRESET_ID,
           rigSlots: {
             ...state.rigSlots,
@@ -883,6 +892,7 @@ export const useAppStore = create<AppState>()(
 
       swapSlots: (fromSlot, toSlot) =>
         set((state) => {
+          if (state.executionChannel) return state;
           if (fromSlot === toSlot) return state;
           const from = state.rigSlots[fromSlot];
           const to = state.rigSlots[toSlot];
@@ -923,6 +933,7 @@ export const useAppStore = create<AppState>()(
 
       clearSlot: (slotId) =>
         set((state) => {
+          if (state.executionChannel) return state;
           const nextSlots = {
             ...state.rigSlots,
             [slotId]: {
@@ -945,7 +956,7 @@ export const useAppStore = create<AppState>()(
           };
         }),
 
-      clearAllSlots: () => set((state) => ({
+      clearAllSlots: () => set((state) => state.executionChannel ? state : ({
         activePresetId: ASSEMBLY_PRESET_ID,
         rigSlots: createEmptyRig(),
         selectedCandidateModelId: null,
@@ -956,6 +967,7 @@ export const useAppStore = create<AppState>()(
       })),
 
       applyRigPreset: (presetId) => {
+        if(get().executionChannel)return;
         if (presetId === ASSEMBLY_PRESET_ID) {
           get().clearAllSlots();
           return;
@@ -976,7 +988,11 @@ export const useAppStore = create<AppState>()(
       },
 
       addProvider: (input) => {
-        const id = `custom-${Date.now()}${String(++customProviderSeq).padStart(2, '0')}`;
+        const pinned=get().executionChannel==='hy4-free'&&input.gateway==='workbuddy';
+        if(pinned&&!freeEndpoint(input))throw Error('免费通道只支持本机 WorkBuddy 的 /v1 地址。');
+        if(pinned&&get().providers.some(p=>p.id===freeGatewayId))
+          throw Error('已有免费通道，请在原有 WorkBuddy 网关上更新配置。');
+        const id = pinned?freeGatewayId:`custom-${Date.now()}${String(++customProviderSeq).padStart(2, '0')}`;
         const created: ProviderConfig = {
           id,
           name: input.name,
@@ -995,7 +1011,8 @@ export const useAppStore = create<AppState>()(
             notes: '用户自定义接入端点',
           },
         };
-        if (isWorkBuddy(created)) created.allowedModelIds = get().workBuddyModelIds;
+        if (isWorkBuddy(created)) created.allowedModelIds = pinned?
+          (get().workBuddyModelIds??[freeUpstream]).filter(id=>id===freeUpstream):get().workBuddyModelIds;
         editCatalog((state) => ({ providers: [...state.providers, created] }));
         return created;
       },
@@ -1096,9 +1113,13 @@ export const useAppStore = create<AppState>()(
 
       addModel: (input) => {
         const provider = get().providers.find((p) => p.id === input.providerId);
-        if (!modelAllowed(provider, input.modelId)) throw new Error(workBuddyModelError);
+        const pinned=get().executionChannel==='hy4-free'&&input.providerId===freeGatewayId;
+        if (!modelAllowed(provider, input.modelId)||pinned&&(!provider||input.modelId!==freeUpstream))
+          throw new Error(workBuddyModelError);
+        if(pinned&&get().models.some(m=>m.providerId===input.providerId&&m.modelId===input.modelId))
+          throw Error('已有免费模型，请使用同步目录更新。');
         const created: ModelConfig = {
-          id: `model-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: pinned?FREE_RIG.assignments.head.modelId:`model-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           providerId: input.providerId,
           providerName: provider?.name ?? '自定义',
           name: input.name,
@@ -1146,8 +1167,8 @@ export const useAppStore = create<AppState>()(
           models: state.models.map((m) => {
             if (m.id !== modelId) return m;
             if (!Number.isFinite(effectiveContextTokens) || effectiveContextTokens <= 0) return m;
-            const minCtx = Math.min(8000, m.maxContextTokens);
-            const clamped = Math.round(Math.max(minCtx, Math.min(m.maxContextTokens, effectiveContextTokens)));
+            const ceiling=roleCeiling(m),minCtx=Math.min(8000,ceiling);
+            const clamped = Math.round(Math.max(minCtx, Math.min(ceiling, effectiveContextTokens)));
             return { ...m, effectiveContextTokens: clamped };
           }),
         })),
@@ -1441,7 +1462,7 @@ export const useAppStore = create<AppState>()(
       selectNextCoordinatorModel: (taskId, modelId) =>
         set(state => {
           const task = state.tasks.find(t => t.id === taskId);
-          if (!task || state.sends[taskId]?.pending) return state;
+          if (state.executionChannel || !task || state.sends[taskId]?.pending) return state;
           const current = task.coordinatorModelId || state.rigSlots.head.modelId;
           return {
             nextCoordinators: {
@@ -1455,12 +1476,26 @@ export const useAppStore = create<AppState>()(
       sendUserMessage: async (taskId, content) => {
         const snap = get();
         const task = snap.tasks.find(t => t.id === taskId);
-        if (!task || task.running || task.runtime?.recovery) return;
+        if (!task || task.runtime?.recovery) return;
         const key = draftKey(task);
         const draft = content === undefined ? snap.drafts[key] : undefined;
         const trimmed = typeof content === 'object' ? content : (content ?? draft?.text ?? '').trim();
         if (typeof trimmed === "object" && "optionId" in trimmed && trimmed.optionId === "custom" && !trimmed.customAnswer?.trim()) return;
         if (!trimmed || !snap.backendConnected || snap.sends[taskId]?.pending || snap.changingRun[taskId]) return;
+        const retry = draft && submittedChanges.get(draft);
+        if (task.running || retry) {
+          if (!task.runtime || typeof trimmed !== 'string' || (!retry && task.runtime.publishedRevision)) return;
+          const change = retry ?? { key:crypto.randomUUID(), runId:task.runtime.runId,
+            version:task.runtime.requirementVersion, content:trimmed };
+          if (draft) submittedChanges.set(draft,change);
+          set({sends:{...snap.sends,[taskId]:{pending:true}}});
+          const error = await apiSteerTask(taskId,change);
+          set(state=>({
+            sends:{...state.sends,[taskId]:error ? {pending:false,error} : {pending:false,queued:change.version+1}},
+            ...(!error && draft && state.drafts[key] === draft ? {drafts:{...state.drafts,[key]:undefined}} : {}),
+          }));
+          return;
+        }
         const coordinatorModelId = coordinatorForTask(snap, task);
         if (!coordinatorModelId || !availableModels(snap).some(m => m.id === coordinatorModelId)) return;
         set({ sends: { ...snap.sends, [taskId]: { pending: true } } });
@@ -1832,5 +1867,7 @@ useAppStore.subscribe((state, prev) => {
 export function useAvailableModels() {
   const models = useAppStore(s => s.models);
   const providers = useAppStore(s => s.providers);
-  return useMemo(() => availableModels({ models, providers }), [models, providers]);
+  const channel = useAppStore(s=>s.executionChannel);
+  return useMemo(() => availableModels({ models, providers }).filter(m=>!channel||
+    channel==='hy4-free'&&m.id===FREE_RIG.assignments.head.modelId), [models, providers, channel]);
 }

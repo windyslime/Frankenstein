@@ -1,7 +1,7 @@
 import { buildProjectVerifier, projectCheckName, type ProjectObjective } from '../../server/projectVerifier';
 import { verifiedReport, submissionDelta } from './projectReport';
 import { containerVerifier } from '../../server/containerVerifier';
-import { buildAssignmentsFromPreset, FLASH_RIG } from '../../src/data/anatomicalSlots';
+import { retiredDispatch } from '../legacyModels';
 /** A first-run recorder. The only contestant interface is runTaskTurn.
  * The working tree and instructions are supplied before this process starts.
  * No solution-specific prompts, optimizer, automatic "confirm" or fallback. */
@@ -9,14 +9,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EvaluationEngine,usage } from './engine';
-import { checkFreeChannel, freeModel, freeRig, freeTransport, localFreeRate } from '../autonomy/workBuddyFree';
-import { readBenchmarkConfig,teamIds } from '../autonomy/config';
+import { checkFreeChannel, freeModel, freeRig, freeTransport, activeFreeRate } from '../autonomy/workBuddyFree';
+import { readBenchmarkConfig } from '../autonomy/config';
 import { FrankensteinDatabase } from '../../server/db';
 import { SecretVault } from '../../server/keychain';
-import { isDirectDeepSeek } from '../../src/data/availableModels';
 import { workspaceRevision } from '../../server/snapshots';
 import type { TaskRecord } from '../../src/types/domain';
-import { hash, manifest, read, save, models, stamp } from './decathlon/session';
+import { hash, manifest, read, save, stamp } from './decathlon/session';
 
 export interface Trial {
   name:string;
@@ -59,38 +58,30 @@ export async function firstRun(local:string,record:string,trial:Trial) {
   if(JSON.stringify(manifest(ws))!==JSON.stringify(trial.material))throw Error('Unexpected input files');
   const free=trial.freeOnly===true;
   if(trial.freeOnly!==undefined && (!free||trial.directOnly!==false))throw Error('Conflicting provider selection');
-  const pinned=free||trial.directOnly;
-  const config=readBenchmarkConfig(undefined,free?'workbuddy-free-only':'default');
+  if(!free)retiredDispatch();
+  const config=readBenchmarkConfig(undefined,'workbuddy-free-only');
   const vault=new SecretVault(config.dataDir);
-  const flash=free?freeModel:teamIds[0];
-  const allowed=pinned?[flash]:teamIds;
-  const slots=free?freeRig():trial.directOnly?buildAssignmentsFromPreset(FLASH_RIG):structuredClone(config.slots);
-  const rig=pinned?Object.fromEntries(Object.values(slots).map(s=>[s.slotId,s.modelId])):models;
-  if(pinned&&Object.values(slots).some(s=>s.modelId!==flash||!s.locked||s.backupModelId))
+  const flash=freeModel,allowed=[flash],slots=freeRig();
+  const rig=Object.fromEntries(Object.values(slots).map(s=>[s.slotId,s.modelId]));
+  if(Object.values(slots).some(s=>s.modelId!==flash||!s.locked||s.backupModelId))
     throw Error('Invalid pinned preset');
-  config.models=config.models.filter(m=>allowed.includes(m.id));
-  config.providers=config.providers.filter(p=>config.models.some(m=>m.providerId===p.id));
-  if((free ? config.providers.length!==1 : !isDirectDeepSeek(config.providers.find(p=>p.id==='deepseek')))||config.models.length!==allowed.length||
-    !allowed.every(id=>config.models.some(m=>m.id===id&&m.capabilities.toolCalls))||
-    !config.providers.every(p=>vault.getSecret(p.apiKeyRef))) throw Error('Missing direct or auxiliary channel');
-  if(free){
+  if(config.providers.length!==1||config.models.length!==1||config.models[0].id!==flash||
+    !config.models[0].capabilities.toolCalls||!vault.getSecret(config.providers[0].apiKeyRef))
+    throw Error('Missing HY4 Flash channel');
+  {
     const p=config.providers[0];
-    config.models=[await checkFreeChannel(p,config.models[0],vault.getSecret(p.apiKeyRef)!)];
+    config.models=[await checkFreeChannel(p,config.models[0],vault.getSecret(p.apiKeyRef)!,activeFreeRate)];
     p.allowedModelIds=[config.models[0].modelId];
     const file = path.join(path.dirname(path.dirname(record)),'registrations','free-vision.json');
     if (fs.existsSync(file)) {
       const {visionForTest}=await import('../autonomy/freeVision');
-      config.models=[visionForTest(config.models[0],p,localFreeRate(),JSON.parse(read(file)))];
+      config.models=[visionForTest(config.models[0],p,activeFreeRate(),JSON.parse(read(file)))];
     } else {
       config.models[0].capabilities={...config.models[0].capabilities, vision:false};
     }
   }
   fs.mkdirSync(path.dirname(record),{recursive:true,mode:0o700});
   fs.mkdirSync(record,{mode:0o700});
-  if(!pinned)for(const slot of Object.values(slots)){
-    slot.modelId=rig[slot.slotId as keyof typeof models]??flash;
-    slot.locked=true;
-  }
   const db=new FrankensteinDatabase(data,ws);
   db.saveProviders(config.providers);
   db.saveModels(config.models);
@@ -113,18 +104,18 @@ export async function firstRun(local:string,record:string,trial:Trial) {
   };
   const send=globalThis.fetch;
   let freeCalls=0, freeReceipts=0;
-  const dispatch=free?freeTransport(config.providers[0],send,localFreeRate,event=>{
+  const dispatch=freeTransport(config.providers[0],send,activeFreeRate,event=>{
     freeReceipts++;
     log({...event,event:'free-receipt'});
-  }):send;
-  globalThis.fetch=async(input,init)=>{
+  });
+  engine.engineOptions.transport=async(input,init)=>{
     const body=typeof init?.body==='string'?JSON.parse(init.body):undefined;
     if(init?.method!=='POST'||!config.models.some(m=>m.modelId===body?.model))throw Error('Unregistered transport');
     const images=(body.messages??[]).reduce((sum:number,m:{content:unknown})=>sum+(
       Array.isArray(m.content)?m.content.filter(c=>c.type==='image_url').length:0),0);
     const entry={event:'model',model:body.model,images,cap:body.max_tokens??body.max_completion_tokens??null,
       effort:body.reasoning_effort??body.thinking?.type??'default'};
-    if(free)freeCalls++;
+    freeCalls++;
     const response=await dispatch(input,{...init,redirect:'error'});
     log({...entry,status:response.status});
     return response;
@@ -172,7 +163,7 @@ export async function firstRun(local:string,record:string,trial:Trial) {
       role:e.slotId,input:e.inputTokens,cached:e.cachedInputTokens,cacheCreated:e.cacheCreationTokens,output:e.outputTokens,tokens:e.tokens,ms:e.latencyMs,unknown:e.outcomeUnknown}));
     const checked=!trial.check||chosen?.evidence.some(e=>e.kind==='command'&&e.command===projectCheckName&&e.ok&&e.exitCode===0);
     const admitted=published&&!!checked&&closed<=deadline&&!summary.identityUnconfirmed&&!unresolved.length&&
-      (!free||(freeReceipts===freeCalls&&freeReceipts>0))&&
+      freeReceipts===freeCalls&&freeReceipts>0&&
       calls.every(c=>c.model&&allowed.includes(c.model)&&!c.unknown);
     const submission=path.join(record,'submission');
     fs.cpSync(ws,submission,{recursive:true,errorOnExist:true,force:false,mode:fs.constants.COPYFILE_FICLONE});
@@ -190,7 +181,7 @@ export async function firstRun(local:string,record:string,trial:Trial) {
     process.off('SIGINT',stop);process.off('SIGTERM',stop);
     clearTimeout(timer);
     await engine.stopAll();
-    globalThis.fetch=send;
+
     db.close();
   }
 }

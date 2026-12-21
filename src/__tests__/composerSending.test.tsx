@@ -294,3 +294,29 @@ it.each(['model', 'provider', 'catalog'])('blocks fallback after removing the ch
   fireEvent.change(screen.getByLabelText('切换主控模型'), { target: { value: original.id } });
   expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
 });
+
+it('routes a running draft to the exact live version and retries a lost receipt idempotently', async () => {
+  const {newBoard}=await import('../../server/lifecycle');
+  const runtime=newBoard(task,'请改两个页面','/project','rev');
+  runtime.state='Executing';
+  useAppStore.setState({tasks:[{...task,running:true,runtime}]});
+  const sent:{key:string;version:number;runId:string;content:string}[]=[];
+  vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{
+    expect(url).toBe('/api/tasks/a/steer');
+    const change=JSON.parse(String(init.body));
+    sent.push(change);
+    if(sent.length===1)throw new Error('lost');
+    return Response.json({ok:true,accepted:true,key:change.key,runId:change.runId,version:change.version+1});
+  });
+  render(<WorkbenchPage/>);
+  edit('列表页还要支持键盘操作');
+  await act(async()=>open(/^补充要求$/));
+  expect(input()).toHaveValue('列表页还要支持键盘操作');
+  expect(screen.getByRole('button',{name:'停止'})).toBeEnabled();
+  await act(async()=>fireEvent.keyDown(input(),{metaKey:true,key:'Enter'}));
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[0]).toMatchObject({runId:runtime.runId,version:runtime.requirementVersion,content:'列表页还要支持键盘操作'});
+  expect(input()).toHaveValue('');
+  expect(screen.getByText(/补充已接收/)).toBeVisible();
+});

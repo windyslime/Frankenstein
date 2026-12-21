@@ -8,6 +8,7 @@ interface OnboardingPageProps {
 }
 
 export function OnboardingPage({ onFinish }: OnboardingPageProps) {
+  const pinned=useAppStore(s=>s.executionChannel==='hy4-free');
   const providers = useAppStore((s) => s.providers);
   const backendConnected = useAppStore((s) => s.backendConnected);
   const hydrateFromBackend = useAppStore((s) => s.hydrateFromBackend);
@@ -78,12 +79,12 @@ export function OnboardingPage({ onFinish }: OnboardingPageProps) {
         <div className="onboarding-content">
           <div className="onboarding-intro">
             <h1 id="onboarding-title" ref={heading} tabIndex={-1}>欢迎使用弗兰肯斯坦</h1>
-            <p>从你自己的模型开始。这里没有预设服务商或模型，你也可以先浏览工作台。</p>
+            <p>{pinned?'本版只使用本机 WorkBuddy 提供的 HY4 Flash 免费版。也可以先浏览工作台。':'从你自己的模型开始。这里没有预设服务商或模型，你也可以先浏览工作台。'}</p>
           </div>
           <ol className="onboarding-setup">
-            <li><Plug aria-hidden="true" /><div><strong>添加服务商</strong><p>选择协议，填写接口地址，保存后再设置自己的 API Key。</p></div></li>
-            <li><Network aria-hidden="true" /><div><strong>添加模型</strong><p>从服务商同步目录，或手动填写模型 ID。</p></div></li>
-            <li><MessageSquare aria-hidden="true" /><div><strong>开始会话</strong><p>在分工中指定主控模型，再选择项目并创建任务。</p></div></li>
+            <li><Plug aria-hidden="true" /><div><strong>添加服务商</strong><p>{pinned?'选择 WorkBuddy 网关，填写本机接口地址，保存后设置密钥。':'选择协议，填写接口地址，保存后再设置自己的 API Key。'}</p></div></li>
+            <li><Network aria-hidden="true" /><div><strong>添加模型</strong><p>{pinned?'同步模型目录。服务商连接成功后，每次调用仍会核对费用和额度。':'从服务商同步目录，或手动填写模型 ID。'}</p></div></li>
+            <li><MessageSquare aria-hidden="true" /><div><strong>开始会话</strong><p>{pinned?'选择项目并创建任务。所有角色使用同一免费模型，无法核实时暂停。':'在分工中指定主控模型，再选择项目并创建任务。'}</p></div></li>
           </ol>
           <div className="onboarding-actions">
             <button type="button" className="chrome-button" onClick={() => onFinish()}>暂时跳过</button>

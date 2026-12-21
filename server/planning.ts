@@ -1,3 +1,4 @@
+import { WorkContext, projectQuery } from './workContext';
 import { modulePlan, modulePlanner } from './modulePlan';
 import { digest } from './runStore';
 import { readablePaths, scopedReadTools, type WorkspaceAction } from './workspaceAction';
@@ -96,6 +97,9 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     return {plan, headItem, headToolRecords, headToolCtxBase, wsInfo};
   }
   const tools = scopedReadTools(getCoordinatorTools().filter(t => ['list_files', 'read_file', 'search_files'].includes(t.name)),access);
+  const workContext=new WorkContext(journal,task,'plan',workspacePath,access,headToolCtxBase().rules,
+    s=>runtime.vault.redact(s));
+  if(!access||access.length)tools.push(projectQuery);
   const toolCalls: AgentToolCallItem[] = [];
   const headItem: StreamItem = {
     id: randomUUID(), seq: task.stream.length + 1, kind: 'agent', timestamp: nowTimeStr(),
@@ -120,8 +124,9 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     (task.runtime!.requirement!.acceptance.some(c => c.checks?.some(k =>
       k.kind === 'assertion' || k.kind === 'browser' || k.kind === 'replay')) ?
     '。冻结的检查由系统自动运行，不要重复。按需设置额外 probes 数组，每条绑定 criterion 和 file。data 用 JSON pointer 与 expected 标量，spatial 用 left、right 指向三维 min/max 包围盒，relation 可选 above、contains、separated。' +
-    'api 调用 JS 模块导出的 handle(Request) 返回 Response，需 method、url 相对路径、status。检查响应字段时加 pointer、expected。接口耗时由同一次调用实测。performance 只用于命令，需 command 和 maxMs。' +
-    'viewport、interaction 或 desktop 用 width、height、target 选择器和可选 separateFrom 量测元素，交互另需 click 或 input 与 value，text 为操作后完整可见文字。可加 beforeText 核对初始值，repeatText 核对再次点击。点击和表单行为必须使用 interaction 或 desktop，首页截图不能证明操作结果。禁止提供脚本。' : '') +
+    'api 调用 JS 模块导出的 handle(Request) 返回 Response，需 method、url 相对路径、status。检查响应字段时加 pointer、expected。接口耗时由同一次调用实测。需要连续请求时用 next 数组，后续项沿用同一文件，restart:true 表示新进程，concurrent:true 表示与上一项并发。performance 只用于命令，需 command 和 maxMs。' +
+    '有保存和重开要求且契约适配时用 fullstack。给 HTML file、width、height、JS handler 的 handle(Request)、同一路径 url(/api/ 下)、POST 成功 status、提交和重开 GET 共有字段 pointer、三个不同 #id 的 input、click、target、合成输入 value、初始 beforeText、保存及重开均包含一次输入值的完整 text。需要页面与命令权限。' +
+    'viewport、interaction 或 desktop 用 width、height、target 选择器和可选 separateFrom 量测元素，交互另需 click 或 input 与 value，text 为操作后完整可见文字。可加 beforeText 核对初始值，repeatText 核对再次点击。普通点击和表单行为使用 interaction 或 desktop，首页截图不能证明操作结果。禁止提供脚本。' : '') +
     '。可用 requiredSkills 补充执行所需技能（能力 ID 数组）。只用候选目录中精确 id 调整未锁定角色，仅本任务生效。输出 JSON {"message":"分工说明","adjustmentRequested":false,"continueTask":true,"assignments":[],"nodes":[],"executionMode":"standard","executionBrief":"","parallelSubtask":"","verificationCommands":[]}。';
   const automatic = journal.get<string[]>(runId,'automaticTargets');
   const modules = automatic?.filter(f=>!testPath.test(f)) ?? [];
@@ -151,6 +156,8 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     '已完成读取。仅可写入 '+JSON.stringify(automatic)+'。每个源码模块均需提交，已有配套测试由主机绑定。',
   ] : [
     ...(project ? [codingPlan(project)] : []),
+    ...(task.runtime!.steering && journal.get<string>(runId,'steering/interfaces')
+      ? ['上一版本已核对约定，最新用户要求冲突时采用最新要求。'+journal.get<string>(runId,'steering/interfaces')]:[]),
     ...(journal.get<{text:string}[]>(runId,'design/notes')?.length?
       ['参照 design/ 下的两份独立建议，核对其关键假设与接口，比较取舍，选择高质量且可验证的方案。建议可能有误，不能授权或覆盖用户原文。把采纳的关键机制和测试依据明确写入共享设计。']:[]),
     ...(automatic ? [
@@ -189,6 +196,11 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
     }
     const available=submission?(finishOnly?[submission]:[submission,...tools]):
       step+1===maxSteps?undefined:tools;
+    const fitted=workContext.fit(messages,head.model,available,step);
+    if(fitted!==messages){
+      messages.splice(0,messages.length,...fitted);
+      sources.push('context/plan/'+step);
+    }
     const { res } = await runtime.completeForSlot(task, 'head', head, {
       itemId: headItem.id, roleTitle: '主控', sources, operation: 'plan/' + step, requireResponse: true,
       iterationEffort: project?.shortCycle && step===0 ? 'low' : undefined,
@@ -232,7 +244,8 @@ export async function planTask(runtime: AgentRuntime, input: PlanningInput) {
           novel=true;
         }
         const out = permitted
-          ? await executeAgentTool(tc, headToolCtxBase())
+          ? tc.name==='project_query' ? workContext.observe(tc.arguments,step+'/'+toolCalls.length)
+            : await executeAgentTool(tc, headToolCtxBase())
           : { status: 'blocked' as const, label: tc.name, durationMs: 0,
               detail: readKeys.has(key)?'之前已读取相同内容':'读取阶段、范围或工具参数不符合限制，未执行',
               outputForModel: '此读取未执行。只能使用项目快照内的非敏感资料。不要重试同一请求，依据已有资料继续规划。' };

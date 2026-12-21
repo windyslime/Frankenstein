@@ -2,7 +2,7 @@ import readline from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import type { Readable, Writable } from 'node:stream';
 import { isPermissionTier } from '../src/data/initialPolicies';
-import { workBuddyConfigError } from '../src/services/workbuddy';
+import { workBuddyConfigError,freeEndpoint,freeGatewayId } from '../src/services/workbuddy';
 import { normalizeSecretKey } from '../server/keychain';
 import type { PermissionTierId, TaskRecord } from '../src/types/domain';
 
@@ -14,7 +14,9 @@ export function parseProviderAdd(args: string[]) {
     throw new Error('用法 frankenstein provider add <名称> <BaseURL> [钥匙串引用] [--workbuddy]');
   const error = workBuddyConfigError({gateway, baseUrl, protocol:'openai-compatible'});
   if (error) throw new Error(error);
-  const id = `custom-${Date.now()}`;
+  if(gateway&&!freeEndpoint({gateway,baseUrl,protocol:'openai-compatible'}))
+    throw Error('免费通道只支持本机 WorkBuddy 的 /v1 地址');
+  const id = gateway?freeGatewayId:`custom-${Date.now()}`;
   const apiKeyRef = explicitRef ?? `KEYCHAIN://${id}_API_KEY`;
   normalizeSecretKey(apiKeyRef);
   return { id, name, baseUrl, apiKeyRef, gateway };
@@ -25,6 +27,7 @@ export function parseRun([prompt, ...args]: string[]) {
   let policy: PermissionTierId | undefined;
   let workspace: string | undefined;
   let providerId: string | undefined;
+  let tokenLimit:number|undefined,timeoutMs:number|undefined;
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     const eq = token.indexOf('=');
@@ -33,10 +36,14 @@ export function parseRun([prompt, ...args]: string[]) {
     if (!value?.trim() || value.startsWith('--')) throw new Error('参数缺少值 ' + name);
     if (name === '--policy' && policy === undefined && isPermissionTier(value)) policy = value;
     else if (name === '--provider' && providerId === undefined && value.trim() === value && value.length <= 256) providerId = value;
+    else if (name==='--tokens' && tokenLimit===undefined && /^[1-9]\d*$/.test(value)&&Number.isSafeInteger(Number(value)))
+      tokenLimit=Number(value);
+    else if (name==='--timeout-ms' && timeoutMs===undefined && /^[1-9]\d*$/.test(value)&&Number(value)>=100&&Number(value)<=86400000)
+      timeoutMs=Number(value);
     else if (name === '--workspace' && workspace === undefined) workspace = value;
     else throw new Error('无效或重复的参数 ' + name + '。权限支持 review、sandbox、auto、turbo');
   }
-  return { prompt: prompt.trim(), policy, workspace, providerId };
+  return { prompt: prompt.trim(), policy, workspace, providerId,tokenLimit,timeoutMs };
 }
 
 export function ask(input: Readable, output: Writable, question: string, signal?: AbortSignal) {

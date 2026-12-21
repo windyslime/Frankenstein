@@ -2,7 +2,7 @@ import { isDirectDeepSeek } from '../src/data/availableModels';
 import { StrategyStore } from './strategy';
 import { Knowledge } from './knowledge';
 import { modelVersion } from './learning';
-import { RunStore } from './runStore';
+import { RunStore, lastUnconfirmedModel } from './runStore';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +69,17 @@ export interface AppSettings {
   workspacePath: string;
 }
 
+const dataPath=(dir?:string)=>dir||process.env.FRANKENSTEIN_DATA_DIR||path.join(os.homedir(),'.frankenstein');
+
+// A status query before setup must not create a profile, seed providers,
+// perform migrations, start a recovery or read API keys.
+export function readUnconfirmed(model:string,dir?:string){
+  const file=path.join(dataPath(dir),'frankenstein.db');
+  if(!fs.statSync(file,{throwIfNoEntry:false}))return 0;
+  const db=new DatabaseSync(file,{readOnly:true});
+  try{return lastUnconfirmedModel(db,model)}finally{db.close()}
+}
+
 export class FrankensteinDatabase {
   public readonly dataDir: string;
   public readonly dbPath: string;
@@ -78,10 +89,7 @@ export class FrankensteinDatabase {
   readonly strategies: StrategyStore;
 
   constructor(dataDir?: string, defaultWorkspace?: string, private readonly workBuddyModelIds?: readonly string[]) {
-    this.dataDir =
-      dataDir ||
-      process.env.FRANKENSTEIN_DATA_DIR ||
-      path.join(os.homedir(), '.frankenstein');
+    this.dataDir=dataPath(dataDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.dbPath = path.join(this.dataDir, 'frankenstein.db');
     this.db = new DatabaseSync(this.dbPath);
@@ -434,21 +442,31 @@ export class FrankensteinDatabase {
     return next;
   }
 
+  // A cancellation removes the recovery cursor. Retain the billing verdict
+  // independently, including old cancelled tasks loaded from disk.
+  private withBilling(task:TaskRecord) {
+    const b=task.runtime;
+    if(b?.channel&&(b.state==='Cancelled'||b.state==='Failed')&&b.channel.unresolvedModel===undefined&&this.runs)
+      b.channel.unresolvedModel=this.runs.unknown(b.runId).some(key=>key.startsWith('model/'));
+    return task;
+  }
+
   getTasks(): TaskRecord[] {
     const rows = this.db
       .prepare('SELECT record_json FROM tasks ORDER BY updated_at DESC')
       .all() as { record_json: string }[];
-    return rows.map((r) => cleanLocalSummaries(JSON.parse(r.record_json) as TaskRecord));
+    return rows.map((r) => this.withBilling(cleanLocalSummaries(JSON.parse(r.record_json) as TaskRecord)));
   }
 
   getTask(taskId: string): TaskRecord | null {
     const row = this.db
       .prepare('SELECT record_json FROM tasks WHERE id = ?')
       .get(taskId) as { record_json: string } | undefined;
-    return row ? cleanLocalSummaries(JSON.parse(row.record_json) as TaskRecord) : null;
+    return row ? this.withBilling(cleanLocalSummaries(JSON.parse(row.record_json) as TaskRecord)) : null;
   }
 
   saveTask(task: TaskRecord): void {
+    this.withBilling(task);
     const now = new Date().toISOString();
     const result = this.db
       .prepare(

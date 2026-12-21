@@ -1,3 +1,7 @@
+import {testChallenges,challengeTestSuite} from './testSensitivity';
+import {captureSample,measureSeries,type ProcessSample} from './performanceSeries';
+import {emptySuite,noTests} from './testDiscovery';
+import { assertions,challengeSave } from './negativeControls';
 import { compareWithBaseline, readBaseline } from './projectBaseline';
 import { projectCheckName } from './projectVerifier';
 import { exampleProbe } from './publicSurface';
@@ -21,7 +25,7 @@ import { runProbe } from './probes';
 import { bindEvidence, checkEvidence } from './evidence';
 import type { Snapshots } from './snapshots';
 
-import { observedChecks, type TestPlan } from './verificationPlan';
+import { mandatoryProbe, observedChecks, type TestPlan } from './verificationPlan';
 import { pageFile } from './contract';
 import { evaluateFilePolicy } from './policy';
 export { compileVerification, type TestPlan } from './verificationPlan';
@@ -35,7 +39,7 @@ export async function collectEvidence(
   context: ToolExecutionContext,
   outputDir: string,
   checkpoint: () => Promise<void>,
-  journal?: { runs: RunStore; runId: string; binding: EvidenceBinding },
+  journal?: { runs: RunStore; runId: string; binding: EvidenceBinding;environment?:string },
   used?: (id:string) => void,
   walk?: WalkPage,
 ) {
@@ -49,7 +53,7 @@ export async function collectEvidence(
     if (!journal) return;
     const { runs, runId, binding } = journal;
     const ticket = runs.begin<Evidence>(runId, keyFor(label), [binding.workspaceRevision,
-      binding.requirementVersion, label, plan]);
+      binding.requirementVersion, label, plan,...(journal.environment?[journal.environment]:[])]);
     if (!ticket.replay) { pending.add(keyFor(label)); return; }
     const record = ticket.result;
     if (record.id!=='E'+(index+1) || !record.verifiedAt || !checkEvidence([record], { ...binding, verifiedAt: record.verifiedAt }))
@@ -147,7 +151,7 @@ export async function collectEvidence(
     !plan.obligations && !plan.noCommands &&
     !pages.length &&
     !commands.size &&
-    !plan.probes?.some(p=>p.kind==='api') &&
+    !plan.probes?.some(p=>p.kind==='api'||p.kind==='fullstack') &&
     files.some((f) => /\.(?:[cm]?[jt]sx?|py|rs|go|java|cpp|c|rb|swift)$/i.test(f.path))
   ) {
     add({
@@ -162,6 +166,29 @@ export async function collectEvidence(
       await checkpoint();
       const label = 'command-' + i;
       if (restore(label)) continue;
+      const series=plan.probes?.find(p=>p.kind==='performance'&&p.command===command&&p.samples!==undefined);
+      if(series?.kind==='performance'){
+        const record=await measureSeries(series,async(index,host)=>{
+          await checkpoint();
+          const key=keyFor(label+'-sample-'+index);
+          const item=journal?.runs.begin<ProcessSample>(journal.runId,key,
+            [journal.binding.workspaceRevision,journal.binding.requirementVersion,journal.environment,series,host,index]);
+          if(item?.replay)return item.result;
+          pending.add(key);
+          const copy=pool.fork(dir);
+          let sample:ProcessSample;
+          try{
+            sample=captureSample(await isolatedCheck(command,copy,{...context,measureProcess:true}));
+          }finally{fs.rmSync(copy,{force:true,recursive:true})}
+          context.signal.throwIfAborted();
+          journal?.runs.settle(journal.runId,key,'done',sample);
+          pending.delete(key);
+          return sample;
+        });
+        add(record);
+        commit(label);
+        continue;
+      }
       if (plan.soloGuard?.kind === 'examples' && command === plan.soloGuard.command) {
         add(await runModuleCases(plan.soloGuard.cases, pool, dir, context, plan.soloGuard.derived?'derived':true));
         commit(label);
@@ -172,19 +199,43 @@ export async function collectEvidence(
         compareWithBaseline(readBaseline(journal.runs,journal.runId),pool.revision,context.isolatedCommand,out.commandResult.measurement) : '';
       const required = plan.obligations?.find(o => o.check.kind === 'command' && o.check.command === command)?.check;
       const expected = required?.kind === 'command' ? required.exitCode ?? 0 : 0;
+      const empty=files.length>0&&expected===0&&out.commandResult?.exitCode===0&&emptySuite(command,out.outputForModel);
       const blockedBy = commandBlocker(out.commandResult?.exitCode, out.status === 'blocked');
       add({
-        kind: 'command', command, expectedExitCode: expected,
+        kind: 'command', command, expectedExitCode: expected,install:out.commandResult?.install,
         label: command, recipe:recipeNames.get(command),
-        ok: !blockedBy && out.commandResult?.exitCode === expected,
+        ok: !empty && !blockedBy && out.commandResult?.exitCode === expected,
         blocked: !!blockedBy, blockedBy,
-        log: comparison + out.outputForModel,
+        log: (empty?noTests+"\n":"")+comparison + out.outputForModel,
         exitCode: out.commandResult?.exitCode ?? -1,
         truncated: out.commandResult?.truncated,
         durationMs: out.durationMs,
         ...(out.commandResult?.measurement?{measurement:out.commandResult.measurement}:{}),
       });
       commit(label);
+    }
+    if(plan.challengeTests&&!plan.noCommands&&context.cleanPackage){
+      for(const check of evidence.filter(e=>e.kind==='command'&&e.ok&&e.exitCode===0&&e.command)){
+        for(const control of testChallenges(check.command!,files.map(f=>f.path),dir,context)){
+          await checkpoint();
+          const label='sensitivity-'+digest([control.target,check.command]);
+          if(!restore(label)){
+            add(await challengeTestSuite(pool,dir,context,check.command!,control));
+            commit(label);
+          }
+        }
+      }
+    }
+    for(const {id,cases} of plan.bridges??[]){
+      if(plan.noCommands)throw new RunFailure('permission','联调需要已批准的验证命令');
+      for(const [i,rows] of [[cases[0]],[cases[1]],cases].entries()){
+        await checkpoint();
+        const label='interface-'+id+'-'+i;
+        if(restore(label))continue;
+        const probe=await runModuleCases(rows,pool,dir,context,i===2?'bridge':'derived');
+        add({...probe,label:['生产方样例','消费方样例','跨模块联调'][i]+' · '+id.slice(0,10)});
+        commit(label);
+      }
     }
     if (plan.moduleCases?.length && !plan.noCommands) {
       await checkpoint();
@@ -211,10 +262,9 @@ export async function collectEvidence(
       const label='probe-'+i;
       if (restore(label)) continue;
       const workspacePath=pool.fork(dir);
-      const approvedHandler = plan.apiOnly && probe.kind === 'api' && plan.obligations?.some(
-        ({ criterion, check }) => criterion === probe.criterion && check.kind === 'assertion' &&
-          !check.anyOf && isDeepStrictEqual(check.probe, params));
-      add({ ...await runProbe(probe,{...context,workspacePath},outputDir,evidence,plan.noCommands && !approvedHandler), probe: params });
+      const approvedHandler = plan.apiOnly && probe.kind === 'api' && mandatoryProbe(plan,probe);
+      add({ ...await runProbe(probe,{...context,workspacePath},outputDir,evidence,plan.noCommands && !approvedHandler,
+        ()=>pool.fork(dir)), probe: params });
       commit(label);
     }
     const testedInterfaces=new Set<string>();
@@ -342,13 +392,22 @@ export async function collectEvidence(
               const expected=steps.flatMap((s,i)=>s.act==='capture'?[i+1]:[]);
               const complete=(probe.evalResult as Survey|undefined)?.complete===true &&
                 isDeepStrictEqual((probe.moments??[]).map(m=>m.step),expected);
+              const tested=assertions(flow,probe.evalResult).map(a=>({...a,
+                scenario:digest([page.entry,page.width,page.height,steps.slice(0,a.step)])}));
+              const mismatch=tested.some(r=>r.actual!==undefined&&!r.passed);
+              const negativeControl=context.cleanPackage&&complete&&renderedPage(probe)
+                ? await challengeSave(flow,page,pool,dir,outputDir,context.signal):undefined;
               const receipt=entry({kind:'browser',entry:page.entry,
                 label:page.entry+' 操作记录 '+(attempts.length+n+1)+(complete?'':' · 操作未走完'),
-                observation:{flowComplete:complete},ok:renderedPage(probe),log:flowReport(probe),
+                observation:{flowComplete:complete,...(tested.length&&{assertions:tested}),negativeControl},
+                ok:renderedPage(probe)&&!mismatch&&negativeControl?.detected!==false,
+                log:flowReport(probe),
                 ...(probe.moments?.length && {moments:probe.moments}),
                 screenshot:probe.screenshotSaved??undefined,reviewPreview:probe.reviewPreview,
                 ...(probe.mode==='static-fallback'||probe.unavailable?{blocked:true,blockedBy:'environment' as const}:{})
               },evidence.length+n);
+              if(negativeControl)receipt.label+=negativeControl.detected?' · 已检出保存反例':' · 清空存储后未检出差异，需独特输入和重开断言';
+              if(mismatch)receipt.label+=' · 实际结果与期望不同';
               commit(labels[n],receipt);
               return {flow,evidence:receipt};
             }));

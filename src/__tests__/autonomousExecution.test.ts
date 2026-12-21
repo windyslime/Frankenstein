@@ -85,6 +85,7 @@ beforeEach(async () => {
       : JSON.stringify(fileReading('clamp.js', '修改负数处理'));
   server = http.createServer((req, res) => {
     let body = '';
+    req.setEncoding('utf8');
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       const { model, messages, tools = [] } = JSON.parse(body);
@@ -2173,8 +2174,14 @@ it.each([
     const entry=fs.readFileSync(path.join(cwd,'convert.js'),'utf8');
     const before=measured && entry.includes('todo');
     const ok=before||entry.includes('units')&&(src===fixed||parallel);
+    const lines=[ok?'verified':located?'units.js:1:19: negative case failed':'negative case failed'];
+    if(parallel){
+      const {execFileSync}=await import('node:child_process');
+      const output=execFileSync(process.execPath,['convert.js','-7'],{cwd,env:{},encoding:'utf8',timeout:3000});
+      lines.push('convert(-7)='+output.trim());
+    }
     commands.push(before?'initial':ok?'pass':'fail');
-    return {command,exitCode:ok?0:1,durationMs:1,lines:[ok?'verified':located?'units.js:1:19: negative case failed':'negative case failed'],
+    return {command,exitCode:ok?0:1,durationMs:1,lines,
       ...(measured && {measurement:{...objective,value:before?305:21,feedback:before?'initial run sample':'fresh run sample'}})};
   },measured?{objective,reuse:true,timeoutMs:1000}:{});
   runtime=new FrankensteinOrchestrator(db,runtime.vault,checker);
@@ -2252,7 +2259,8 @@ it.each([
     }
     if(parallel&&sys.includes('独立技术验收')&&!q.messages.at(-1)?.content.includes('checked entry'))
       return JSON.stringify({issues:['units.js','convert.js'].map(file=>({
-        files:[file],level:'important',evidence:privateFinding+' '+file,action:'review',test:'run'
+        files:[file],level:'important',evidence:privateFinding+' '+file,action:'review',test:'run',
+        recheck:{command:'project-check',before:'convert(-7)=-7',after:'convert(-7)=0'}
       }))});
     if(mixed&&sys.includes('独立技术验收')&&!q.messages.at(-1)?.content.includes('negative case failed'))
       return JSON.stringify({issues:[{files:['units.js'],level:'polish',evidence:'rename local for clarity',
@@ -2363,10 +2371,20 @@ it.each([
     const inspection=calls.findIndex(q=>q.messages[0].content.includes('独立技术验收'));
     expect(repair).toBeGreaterThan(0);
     expect(inspection).toBeGreaterThan(repair);
+    const team=done?.runtime?.team;
+    expect(team?.tasks.filter(t=>t.state==='submitted')).toHaveLength(2);
+    expect(team?.tasks.every(t=>!!t.revision&&!!t.base&&!!t.patch)).toBe(true);
+    expect(calls.some(c=>c.tools.includes('team_message')&&c.tools.includes('team_status'))).toBe(true);
+    const issue=done?.runtime?.defects?.find(d=>d.file==='units.js');
+    expect(issue).toMatchObject({line:1,owner:'units',status:'verified',scenario:'project-check'});
+    expect(issue?.firstRevision).not.toBe(issue?.verifiedRevision);
+    expect(issue?.verifiedRevision).toBe(done?.runtime?.publishedRevision);
+    expect(issue?.attempts.filter(t=>t.outcome==='failed')).toHaveLength(1);
     expect(JSON.stringify(calls[repair].messages)).toContain('units.js:1:19: negative case failed');
     expect(calls.filter(q=>q.messages[0].content.includes('独立技术验收'))).toHaveLength(1);
   }
   if(parallel){
+    expect(done?.runtime?.refinements?.at(-1)).toMatchObject({selected:true,added:1,lost:0});
     expect(fs.readFileSync(path.join(ws,'convert.js'),'utf8')).toContain('checked entry');
     expect(done?.runtime?.checkpoints.filter(c=>c.lane.includes('/part/'))).toHaveLength(2);
     for(const file of ['units.js','convert.js']){
@@ -3478,9 +3496,9 @@ it.runIf(process.platform==='darwin').each(['both-new','one-new','missing-member
     if(!ok)expect(fs.readFileSync(path.join(ws,names[0]),'utf8')).toBe('exports.trim=s=>s;\n');
   },20000);
 
-it.each(['rows','utf8','clean'] as const)('binds the whole paged reference for both independent readers · %s',async mode=>{
+it.each(['rows','utf8','fragmented','clean'] as const)('binds the whole paged reference for both independent readers · %s',async mode=>{
   if(mode==='clean')fs.rmSync(ws,{recursive:true,force:true});
-  const body=mode==='rows'?Array(2200).fill('row').join('\n'):'🌻'.repeat(13333);
+  const body=mode==='rows'?Array(2200).fill('row').join('\n'):'🌻'.repeat(mode==='fragmented'?22000:13333);
   put('guide.md',body+'\nTAIL_OF_LOCAL_CONTRACT');
   if(mode!=='clean')put('others.md','NEIGHBOR_MUST_STAY_PRIVATE');
   respond=q=>q.tools.includes('open_workspace')?[workspaceChoice({
@@ -3503,3 +3521,358 @@ it.each(['rows','utf8','clean'] as const)('binds the whole paged reference for b
   }
   expect(calls.some(q=>q.tools.includes('write_file'))).toBe(false);
 });
+
+it.runIf(process.platform === 'darwin').each(['native','debug',...(process.env.FRANKENSTEIN_TEST_PI_SDK?['pi']:[])])(
+  'keeps an owner editing after a failed launch, even past four distinct revisions with %s', async backend => {
+  const [model] = db.getModels();
+  db.saveModels([{...model,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:2}]);
+  const rig = createEmptyRig();
+  for (const slot of Object.values(rig)) Object.assign(slot, {modelId:model.id, locked:true});
+  db.saveRigSlots(rig);
+  db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+  fs.rmSync(ws,{recursive:true,force:true});
+  fs.mkdirSync(ws);
+  runtime = new FrankensteinOrchestrator(db, runtime.vault,undefined,undefined,{executor:backend==='pi'?
+    {kind:'pi',root:process.env.FRANKENSTEIN_TEST_PI_SDK!}:{kind:'native'}});
+  const seen:string[]=[];
+  runtime.events.on('executor',e=>seen.push(e.type));
+  const debug=backend==='debug';
+  if(debug)put('settings.json','[{"value":1},{"value":2}]');
+  const text='从零创建完整的命令行程序，创建 counter.js 和 counter.test.js，计数从零开始。运行 node --test，禁止网络和浏览器。';
+  let attempts=0;
+  const logs:string[]=[];
+  respond=q=>{
+    const sys=q.messages[0].content;
+    if(q.tools.includes('submit_requirements')) return [{name:'submit_requirements',args:{
+      what:'计数',why:'从零开始',question:'',
+      requirements:[{kind:'diff',target:'counter.js',text:'入口'},{kind:'diff',target:'counter.test.js',text:'计数回归'},
+        {kind:'command',command:'node --test',text:'运行测试'}],
+      constraints:{commands:'permitted',browser:'forbidden',network:'forbidden'}}}];
+    if(sys.includes('软件工程主控')){
+      const plan={message:'构建计数器',executionBrief:'用 CommonJS 模块',nodes:[{
+        id:'counter',owner:'right_arm',files:['counter.js','counter.test.js'],input:'命令行',output:'计数器',
+        contract:'count()',dependencies:[],acceptance:['C1','C2','C3']}]};
+      return q.tools.includes('submit_project_plan')?[{name:'submit_project_plan',args:plan}]:
+        JSON.stringify({...plan,executionMode:'cooperate',adjustmentRequested:false,assignments:[],continueTask:true,verificationCommands:[]});
+    }
+    if(sys.includes('独立决策审查员'))return JSON.stringify({approved:true,issues:[]});
+    if(q.tools.includes('write_file')){
+      if(sys.includes('集成的资深工程师'))return '检查本轮实现';
+      const result=q.messages.filter(m=>m.role==='tool').at(-1)?.content;
+      if(result)logs.push(result);
+      if(attempts>=6) return '已核验';
+      attempts++;
+      if(debug&&attempts===1)return [
+        {name:'skill_read',args:{name:'trace-contract'}},
+        {name:'mcp_schema',args:{path:'settings.json'}},
+        write('counter.js','throw Error("missing1");'),
+        write('counter.test.js',"require('node:assert/strict').equal(require('./counter')(),0);"),
+        {name:'debug_run',args:{action:'node',path:'counter.js'}}];
+      return [write('counter.js',attempts<6?'module.exports = () => missing'+attempts+';':'module.exports = () => 0;'),
+        ...attempts===1?[write('counter.test.js',"require('node:assert/strict').equal(require('./counter')(),0);")]:[],
+        ...debug&&attempts===6?[{name:'debug_run',args:{action:'node',path:'counter.js'}}]:[],
+        {name:'run_check',args:{command:'node --test'}}];
+    }
+    if(sys.includes('独立盲审'))return JSON.stringify({passed:true,score:97,blockers:[],
+      checks:['C1','C2','C3'].map(id=>({id,status:'passed',reason:'ok',evidence:['E1','E2','E3']}))});
+    return JSON.stringify({issues:[]});
+  };
+  const done=await run(text,{mode:'auto',timeoutMs:600000});
+  expect(attempts,JSON.stringify({errors:done?.runtime?.errors,steps:calls.map(q=>q.messages[0].content.slice(0,24))})).toBe(6);
+  for(let i=1;i<=5;i++)expect(logs[i-1]).toContain('missing'+i);
+  expect(done?.delivery?.published,JSON.stringify(done?.runtime?.errors)).toBe(true);
+  expect(done?.stream.filter(i=>i.kind==='user')).toHaveLength(1);
+  expect(fs.readFileSync(path.join(ws,'counter.js'),'utf8')).toBe('module.exports = () => 0;');
+  expect(done?.runtime?.sessions?.find(s=>s.slot==='right_arm')).toMatchObject({kind:debug?'native':backend,state:'returned',requests:6,tools:debug?16:13});
+  if(debug){
+    const logs=calls.flatMap(q=>q.messages.filter(m=>m.role==='tool').map(m=>m.content)).join('\n');
+    expect(logs).toContain('trace-contract');
+    expect(logs).toContain('"pointer":"/value"');
+    expect(logs).toContain('node --trace-uncaught counter.js');
+  }
+  expect(seen).toEqual(expect.arrayContaining(['start','request','tool','returned']));
+  expect(runtime.executors.size).toBe(0);
+  expect(done?.delivery?.candidates.at(-1)?.evidence.some(e=>e.package?.source===done.runtime?.publishedRevision)).toBe(true);
+},20000);
+
+it('accepts an idempotent steering event during execution, reuses an unaffected producer and publishes only v2',async()=>{
+  const {buildProjectVerifier}=await import('../../server/projectVerifier');
+  const [m]=db.getModels();
+  db.saveModels([{...m,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:1}]);
+  const rig=createEmptyRig();
+  for(const slot of Object.values(rig))Object.assign(slot,{modelId:m.id,locked:true});
+  db.saveRigSlots(rig);
+  db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+  fs.rmSync(ws,{recursive:true,force:true});fs.mkdirSync(ws);
+  const checked:string[]=[];
+  runtime=new FrankensteinOrchestrator(db,runtime.vault,buildProjectVerifier('steer-test',async(command,cwd)=>{
+    const right=fs.readFileSync(path.join(cwd,'right.js'),'utf8');
+    checked.push(right);
+    return {command,exitCode:right.includes('prefix')?0:1,lines:['public interface'],durationMs:2};
+  }));
+  const first='从零开发完整命令行程序，创建 left.js 和 right.js，左边计算输入的两倍，右边打印。必须运行已登记的离线项目检查 project-check，禁用网络与浏览器。';
+  const extra='只调整 right.js 输出，增加 prefix 前缀。';
+  let sent=false;
+  let id='';
+  const writes:string[]=[];
+  const receipts:unknown[]=[];
+  runtime.events.on('sse',event=>{
+    const b=event.type==='task_updated'&&event.payload.runtime;
+    if(sent||!b||b.requirementVersion!==1||!b.nodes.some((n:{id:string;status:string})=>n.id==='left'&&n.status==='done'))return;
+    sent=true; id=b.runId;
+    const change={runId:id,version:1,key:'second',content:extra};
+    receipts.push(runtime.steerTask('local',change),runtime.steerTask('local',change));
+  });
+  respond=q=>{
+    const sys=q.messages[0].content;
+    const v2=q.messages.some(m=>m.content?.includes(extra));
+    if(q.tools.includes('submit_requirements'))return [{name:'submit_requirements',args:{
+      what:'双倍',why:'输出',question:'',requirements:[
+        {kind:'diff',target:'left.js',text:'双倍'},
+        {kind:'diff',target:'right.js',text:v2?'打印并加前缀':'打印'},
+        {kind:'command',command:'project-check',text:'运行检查'}],
+      constraints:{commands:'permitted',browser:'forbidden',network:'forbidden'}}}];
+    if(sys.includes('软件工程主控')){
+      const plan={message:'双倍',executionBrief:'CommonJS',nodes:['left','right'].map((id,i)=>({
+        id,input:id,output:id,owner:i?'left_arm':'right_arm',contract:'twice(n)',files:[id+'.js'],dependencies:i?['left']:[],acceptance:['C'+(i+1),'C3']}))};
+      return q.tools.includes('submit_project_plan')?[{name:'submit_project_plan',args:plan}]:
+        JSON.stringify({...plan,executionMode:'cooperate',adjustmentRequested:false,assignments:[],continueTask:true,verificationCommands:[]});
+    }
+    if(sys.includes('独立决策审查员'))return JSON.stringify({approved:true,issues:[]});
+    if(q.tools.includes('write_file')){
+      if(q.messages.some(m=>m.role==='tool')||sys.includes('集成的资深工程师'))return '已写入';
+      const file=q.writes.write_file?.[0]!;
+      writes.push(file);
+      return [file==='left.js'?write(file,'module.exports=n=>2*n;'):
+        write(file,"console.log('"+(v2?'prefix':'')+"',require('./left')(2));")];
+    }
+    if(sys.includes('独立盲审'))return JSON.stringify({passed:true,score:99,blockers:[],
+      checks:['C1','C2','C3'].map(id=>({id,status:'passed',reason:'ok',evidence:['E1','E2','E3']}))});
+    return JSON.stringify({issues:[]});
+  };
+  const done=await run(first,{mode:'auto',timeoutMs:600000});
+  const b=done?.runtime;
+  expect(sent,JSON.stringify(b?.errors)).toBe(true);
+  expect(receipts).toHaveLength(2);
+  expect(b?.requirementVersion,JSON.stringify({errors:b?.errors,state:b?.state,questions:done?.brief.openQuestions,writes})).toBe(2);
+  expect(done?.stream.filter(m=>m.kind==='user').map(m=>m.content)).toEqual([first,extra]);
+  expect(b?.originalRequest).toContain(first);
+  expect(b?.originalRequest).toContain(extra);
+  expect(writes.filter(f=>f==='left.js')).toHaveLength(1);
+  expect(checked.length).toBeGreaterThan(0);
+  expect(checked.every(s=>s.includes('prefix'))).toBe(true);
+  expect(b?.steering?.reused).toContain('left');
+  expect(b?.state,JSON.stringify(b?.errors)).toBe('Completed');
+  expect(fs.readFileSync(path.join(ws,'right.js'),'utf8')).toContain('prefix');
+  expect(db.runs.requirements('local').map(r=>r.version)).toEqual([1,2]);
+  expect(()=>runtime.steerTask('local',{runId:id,version:1,key:'third',content:'wrong turn'})).toThrow();
+},16000);
+
+it('recovers only by explicit request when the owner exits between two requirement versions',async()=>{
+  const saved=db.getModels();
+  const first='修正 clamp.js 的边界';
+  const extra='同时调整 clamp.test.js 的零值断言';
+  let sent=false,parked=false;
+  runtime.events.on('sse',event=>{
+    const b=event.type==='task_updated'&&event.payload.runtime;
+    if(!b||b.requirementVersion!==1)return;
+    if(!sent&&b.state==='Understanding'){
+      sent=true;
+      runtime.steerTask('local',{runId:b.runId,version:1,key:'late',content:extra});
+    }
+    if(!parked&&b.superseded){parked=true;db.saveModels([])}
+  });
+  respond=()=>JSON.stringify({issues:[]});
+  await run(first,{mode:'auto',timeoutMs:600000});
+  db.saveModels(saved);
+  expect(parked).toBe(true);
+  const prior=db.getTask('local')!;
+  expect(prior.runtime?.recovery?.unresolved).toEqual([]);
+  expect(prior.running).toBe(false);
+  const restart=new FrankensteinOrchestrator(db,runtime.vault);
+  const recovery={runId:prior.runtime!.runId,seq:prior.runtime!.seq,turnCount:prior.turnCount};
+  const stale=await restart.runTaskTurn('local','ignored',{recovery:{...recovery,seq:recovery.seq-1}});
+  expect(stale).toBeNull();
+  const next=await restart.runTaskTurn('local','ignored',{recovery});
+  expect(next?.runtime?.requirementVersion).toBe(2);
+  expect(next?.stream.filter(e=>e.kind==='user').map(e=>e.content)).toEqual([first,extra]);
+  expect(next?.runtime?.originalRequest).not.toContain('ignored');
+});
+
+it('continues a long local document through compaction and edits all three callers of the discovered symbol',async()=>{
+  const {TaskRun}=await import('../../server/taskRun');
+  const {newBoard}=await import('../../server/lifecycle');
+  const {workspaceRevision,Snapshots}=await import('../../server/snapshots');
+  const {WorkspaceChanges}=await import('../../server/workspace');
+  const {execFileSync}=await import('node:child_process');
+  const text='按 docs/guide.md 完成金额迁移，检查全部调用方。';
+  put('docs/guide.md','format reference 0123456789\n'.repeat(2000)+'替换所有旧调用 toCents(1.011) 为 toCents(1.019)。');
+  put('amount.js','exports.toCents = n => Math.round(100*n);');
+  const files=['bill.js','ledger.js','receipt.js'];
+  for(const file of files)put(file,"module.exports = require('./amount').toCents(1.011);");
+  put('amount.test.js',"for(const file of "+JSON.stringify(files)+")require('node:assert/strict').equal(require('./'+file),102)");
+  seed(text);
+  const task=db.getTask('local')!;
+  task.runtime=newBoard(task,text,ws,workspaceRevision(ws));
+  task.running=true;
+  task.runtime.tier='turbo';
+  task.runtime.state='Executing';
+  db.runs.record(task,'TaskCreated','start');
+  const live=new TaskRun(task,()=>{});
+  runtime.activeRuns.set(task.id,live);
+  const pool=new Snapshots(ws);
+  let step=0,partial='',tail='',refs='';
+  respond=q=>{
+    const last=q.messages.at(-1)?.content??'';
+    if(!q.tools.includes('project_query'))return 'missing';
+    if(step++===0)return [{name:'read_file',args:{path:'docs/guide.md'}}];
+    if(step===2){
+      partial=last;
+      const next=Number(/startLine=(\d+)/.exec(last)?.[1]??0);
+      return [{name:'read_file',args:{path:'docs/guide.md',startLine:next}}];
+    }
+    if(step===3){tail=last;return [{name:'project_query',args:{kind:'references',q:'toCents'}}]}
+    if(step===4){
+      refs=last;
+      return files.map(file=>({name:'edit_file',args:{path:file,target:'toCents(1.011)',replacement:'toCents(1.019)'}}));
+    }
+    return '三处修改完毕，核对离线测试。';
+  };
+  try{
+    const dir=pool.fork();
+    const model={...db.getModels()[0],maxContextTokens:16500,effectiveContextTokens:16500};
+    const result=await runtime.runAgentToolLoop({task,workspacePath:dir,slotId:'right_arm',roleKind:'executor',roleKey:'right_arm',
+      roleTitle:'独立实现',allowRoleSpawn:false,primary:{model,provider:db.getProviders()[0]},
+      systemPrompt:'按原文核对全部调用方',initialUserPrompt:text,explicitFallbackCommand:null,signal:live.controller.signal,
+      candidate:{files,allowFetch:false,restrictWrites:true},operation:'execute/1/main',projectProgress:true,
+      changes:new WorkspaceChanges(dir),touchedFiles:new Set()});
+    expect(partial).toContain('startLine=');
+    expect(tail).toContain('1.019');
+    expect(JSON.parse(refs).rows.map((r:{file:string})=>r.file)).toEqual(files);
+    expect(result.localTouchedFiles).toHaveLength(3);
+    expect(task.runtime.compactions?.length).toBeGreaterThan(0);
+    expect(execFileSync(process.execPath,['--test','amount.test.js'],{cwd:dir,encoding:'utf8'})).toContain('# pass 1');
+    expect(fs.readFileSync(path.join(ws,'bill.js'),'utf8')).toContain('1.011');
+  }finally{
+    pool.close();live.finish();runtime.activeRuns.delete(task.id);
+  }
+});
+
+it.each([true,false])('binds an explicit previous scalar to the actual nested value before dispatch (%s)',async matches=>{
+  const input='{"view":{"zoom":2},"locale":"zh"}\n';
+  put('panel.json',input);
+  respond=q=>q.tools.includes('write_file')?[write('panel.json',input.replace('2','6'))] : JSON.stringify(fileReading('panel.json','核对配置'));
+  const t=await run('请将 panel.json 里的 view.zoom 从 '+(matches?'2':'4')+' 改为 6，其余字段保持原值。');
+  expect(fs.readFileSync(path.join(ws,'panel.json'),'utf8')).toBe(matches?input.replace('2','6'):input);
+  expect(calls.filter(q=>q.tools.includes('write_file'))).toHaveLength(matches?1:0);
+  if(matches){
+    expect(t?.runtime?.executionPath).toBe('solo');
+    expect(t?.delivery?.published).toBe(true);
+    expect(calls).toHaveLength(1);
+  }
+});
+
+it.runIf(process.platform==='darwin').each(['product','one','independent'] as const)(
+  'applies %s on a shared multi-file intake through real host checks and clean delivery',async arm=>{
+    const [model]=db.getModels();
+    db.saveModels([{...model,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:2}]);
+    const rig=createEmptyRig();
+    for(const slot of Object.values(rig))Object.assign(slot,{modelId:model.id,locked:true});
+    db.saveRigSlots(rig);
+    db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+    fs.rmSync(ws,{recursive:true,force:true});fs.mkdirSync(ws);
+    const profile={arm,disabled:['memory','messages','facts','claims','integration','independentReview','takeover'] as const};
+    runtime=new FrankensteinOrchestrator(db,runtime.vault,undefined,undefined,{profile});
+    const entries:string[][]=[];
+    const text='从零创建完整的命令行程序，创建 item.js 和 item.test.js，初始库存是 10。运行 node --test，禁止网络和浏览器。';
+    respond=q=>{
+      const sys=q.messages[0].content;
+      if(q.tools.includes('submit_requirements'))return [{name:'submit_requirements',args:{
+        what:'核对库存',why:'核算初值',question:'',
+        requirements:[{kind:'diff',target:'item.js',text:'逻辑'},{kind:'diff',target:'item.test.js',text:'回归'},
+          {kind:'command',command:'node --test',text:'运行测试'}],
+        constraints:{commands:'permitted',browser:'forbidden',network:'forbidden'}}}];
+      if(sys.includes('软件工程主控')){
+        const plan={message:'清单',executionBrief:'CommonJS',nodes:['data','test'].map((id,i)=>({
+          id,owner:i?'left_arm':'right_arm',input:id,output:id,contract:'count()',files:[i?'item.test.js':'item.js'],dependencies:i?['data']:[],acceptance:['C'+(i+1),'C3']}))};
+        return q.tools.includes('submit_project_plan')?[{name:'submit_project_plan',args:plan}]:
+          JSON.stringify({...plan,executionMode:'cooperate',adjustmentRequested:false,assignments:[],continueTask:true,verificationCommands:[]});
+      }
+      if(q.tools.includes('write_file')){
+        if(q.messages.some(m=>m.role==='tool'))return '核对本地结果';
+        const files=q.writes.write_file??[];
+        entries.push(files.slice().sort());
+        const code='module.exports=()=>10;'+(arm==='independent'?' // '+entries.length:'');
+        return files.map(f=>write(f,f==='item.js'?code:"require('node:assert/strict').equal(require('./item')(),10);"));
+      }
+      return JSON.stringify({approved:true,issues:[]});
+    };
+    const task=(await run(text,{mode:'auto',timeoutMs:240000}))!;
+    expect(task.runtime?.profile).toEqual(profile);
+    expect(task.delivery?.published,JSON.stringify({state:task.runtime?.state,errors:task.runtime?.errors,entries,
+        gaps:task.delivery?.candidates[0]?.blockers,ops:task.ledger.filter(l=>l.type==='usage').map(l=>l.operation)})).toBe(true);
+    expect(task.runtime?.strategyProfile?.settings.recall).toBe('off');
+    expect(db.knowledge.entries(ws)).toEqual([]);
+    expect(db.getProjectRoleMemories(ws)).toEqual({});
+    expect(task.ledger.filter(l=>l.type==='usage'&&/^(blind|verification)\//.test(l.operation??''))).toHaveLength(0);
+    expect(calls.some(q=>q.tools.includes('team_claim')||q.tools.includes('team_note'))).toBe(false);
+    expect(task.runtime?.trials?.some(t=>t.phase==='join')).not.toBe(true);
+    const both=['item.js','item.test.js'];
+    expect(entries).toEqual(arm==='product'?[['item.js'],['item.test.js']]:arm==='independent'?[both,both]:[both]);
+    expect(task.delivery?.candidates[0].evidence.some(e=>e.package?.source)).toBe(true);
+  },20000);
+
+it.runIf(process.platform==='darwin').each(['native',...(process.env.FRANKENSTEIN_TEST_PI_SDK?['pi']:[])])(
+  'runs the whole repair as one autonomous %s session with no planner, reader or reviewer dispatch',async backend=>{
+  const {publicScope}=await import('../../server/singleControl');
+  const {readProfile}=await import('../../server/runProfile');
+  const [model]=db.getModels();
+  db.saveModels([{...model,inputPricePer1M:0,outputPricePer1M:0,maxConcurrency:1}]);
+  const rig=createEmptyRig();
+  for(const slot of Object.values(rig))Object.assign(slot,{modelId:model.id,locked:true});
+  db.saveRigSlots(rig);
+  db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+  const entry='lib/group.cjs', test='group.test.cjs';
+  const before='module.exports = (n, size) => Math.floor(n / size);\n';
+  put(entry,before);
+  const suite="const groups=require('./lib/group.cjs'),assert=require('node:assert/strict');"+
+    "assert.equal(groups(5,2),3);assert.equal(groups(0,4),0);assert.equal(groups(6,2),3);";
+  put(test,suite);
+  const request='根据 group.test.cjs 修复 lib/group.cjs 中不足整组的人数处理。先运行 node --test group.test.cjs 复现，再改代码和复测。测试文件保持不变。';
+  const command='node --test group.test.cjs';
+  const contract=publicScope(request,ws,command,[entry]);
+  const profile=readProfile('single',JSON.stringify(contract));
+  runtime=new FrankensteinOrchestrator(db, runtime.vault,undefined,undefined,{profile,executor:backend==='pi'?
+    {kind:'pi',root:process.env.FRANKENSTEIN_TEST_PI_SDK!}:{kind:'native'}});
+  let step=0;
+  respond=()=>{
+    switch(step++){
+      case 0:return [{name:'read_file',args:{path:test}},{name:'read_file',args:{path:entry}}];
+      case 1:return [{name:'run_check',args:{command}}];
+      case 2:return [{name:'edit_file',args:{path:entry,target:'floor',replacement:'ceil'}}];
+      case 3:return [{name:'run_check',args:{command}}];
+      default:return '已按原始需求修复并复测。';
+    }
+  };
+  const t=await run(request,{mode:'auto',timeoutMs:60000,tokenLimit:100000});
+  expect(t?.delivery?.published,JSON.stringify(t?.runtime?.errors)).toBe(true);
+  expect(calls).toHaveLength(5);
+  expect(calls.every(q=>q.tools.includes('project_query')&&q.tools.includes('run_check')&&
+    !q.tools.some(name=>name.startsWith('team_')))).toBe(true);
+  expect(calls[2].messages.at(-1)?.content).toContain('ERR_ASSERTION');
+  expect(calls[4].messages.at(-1)?.content).toContain('# pass 1');
+  expect(t?.runtime?.sessions).toHaveLength(1);
+  expect(t?.runtime?.sessions?.[0]).toMatchObject({kind:backend,requests:5,tools:5});
+  expect(t?.ledger.filter(e=>e.type==='usage').every(e=>e.operation?.startsWith('execute/1/main/'))).toBe(true);
+  expect(fs.readFileSync(path.join(ws,entry),'utf8')).toBe(before.replace('floor','ceil'));
+  expect(fs.readFileSync(path.join(ws,test),'utf8')).toBe(suite);
+  expect(()=>publicScope(request,ws,command,[test])).toThrow();
+  expect(()=>publicScope(request,ws,'node --test; echo 1',[entry])).toThrow();
+  expect(()=>publicScope(request,ws,command,['clamp.js'])).toThrow();
+  const previous=calls.length;
+  db.saveTask({...structuredClone(INITIAL_TASKS[0]),id:'stale-scope',workspacePath:ws,state:'新建',turnCount:0,
+    running:false,stream:[],ledger:[],spentCny:0,coordinatorModelId:model.id});
+  const refused=await runtime.runTaskTurn('stale-scope',request,{policy:'turbo'});
+  expect(refused?.delivery?.published).not.toBe(true);
+  expect(calls).toHaveLength(previous);
+},20000);

@@ -1,3 +1,6 @@
+import {createExecutor,type ExecutionInput,type NativeExecutor,type ExecutorRegistration} from './executors';
+import { freeModel, freeRig } from './freeChannel';
+import { freeGatewayId, freeUpstream } from '../src/services/workbuddy';
 import { configuredVerifier } from './containerVerifier';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -26,7 +29,25 @@ import { applySlotAssignmentList, registerCustomRole } from './assignments';
 import { buildSessionContext } from './roleContext';
 import { loadTaskRoleMemories, recordRoleMemory, formatRoleMemoryForPrompt, recallRoleMemoriesForTool, ensureRoleProfiles, bumpRoleTokens } from './roleContext';
 
+export interface EngineOptions {
+  profile?: import('../src/types/runtime').RunProfile;
+  executor?:ExecutorRegistration;
+  channel?: 'hy4-free' | 'offline';
+  transport?: typeof fetch;
+}
+
 export class AgentRuntime {
+  private liveRig?: Record<AnatomicalSlotId,RigSlotAssignment>;
+  getRigSlots() {
+    if(this.engineOptions.channel!=='hy4-free') return this.db.getRigSlots();
+    return structuredClone(this.liveRig ??= freeRig());
+  }
+
+  saveRigTelemetry(slots:Record<AnatomicalSlotId,RigSlotAssignment>) {
+    if(this.engineOptions.channel==='hy4-free') this.liveRig=slots;
+    else this.db.saveRigSlots(slots);
+  }
+
   requireModelIdentity = false;
   readonly allowCandidateNetwork: boolean = true;
   public readonly events = new EventEmitter();
@@ -45,7 +66,9 @@ export class AgentRuntime {
     readonly isolatedCommand: import('./tools').IsolatedCommand | undefined = configuredVerifier(vault),
     /** Trusted host registration, scoped to a task. No workspace or model supplied scoring code. */
     readonly competitionObjective?: (task: TaskRecord) => import('./competitionObjective').CompetitionObjective | undefined,
+    readonly engineOptions: EngineOptions = {},
   ) {
+    this.requireModelIdentity = !!engineOptions.channel;
     this.db.runs.subscribe(event => this.broadcast('run_event', event));
   }
 
@@ -71,7 +94,7 @@ export class AgentRuntime {
   updateRigTelemetry(
     updates: Partial<Record<AnatomicalSlotId, Partial<RigSlotAssignment>>>,
   ): void {
-    const current = this.db.getRigSlots();
+    const current = this.getRigSlots();
     const next = { ...current };
     for (const [slotId, patch] of Object.entries(updates) as [
       AnatomicalSlotId,
@@ -81,12 +104,12 @@ export class AgentRuntime {
         next[slotId] = { ...next[slotId], ...patch };
       }
     }
-    this.db.saveRigSlots(next);
+    this.saveRigTelemetry(next);
     this.broadcast('rig_telemetry', next);
   }
 
   resetRigIdle(): void {
-    const current = this.db.getRigSlots();
+    const current = this.getRigSlots();
     const models = this.db.getModels();
     const next = { ...current };
     for (const slot of ANATOMICAL_SLOTS) {
@@ -98,7 +121,7 @@ export class AgentRuntime {
         liveLatencyMs: m && slot.id === 'head' ? m.benchLatencyMs : 0,
       };
     }
-    this.db.saveRigSlots(next);
+    this.saveRigTelemetry(next);
     this.broadcast('rig_telemetry', next);
   }
 
@@ -160,10 +183,12 @@ export class AgentRuntime {
   }
 
   getConnectedModels(): ModelConfig[] {
-    const models = this.db.getModels();
+    const free=this.engineOptions.channel==='hy4-free';
+    const models = this.db.getModels().filter(m=>!free||m.id===freeModel);
     const connectedProviders = new Set(
       this.db
         .getProviders()
+        .filter(p=>!free||p.id===freeGatewayId)
         .filter(
           (provider) =>
             provider.protocol !== 'local-cli' &&
@@ -188,7 +213,7 @@ export class AgentRuntime {
   ): { model: ModelConfig; provider: ProviderConfig } {
     const models = this.db.getModels().filter(isChatModel);
     const providers = this.db.getProviders();
-    const rigSlots = this.db.getRigSlots();
+    const rigSlots = this.getRigSlots();
     const slotCfg = rigSlots[slotId];
     const explicitId = slotCfg?.modelId;
     const sessionOverrideId = task?.slotAssignments?.[slotId]?.modelId;
@@ -206,6 +231,13 @@ export class AgentRuntime {
       return { model, provider };
     };
 
+    if(this.engineOptions.channel==='hy4-free') {
+      const free=resolvePair(freeModel);
+      if(!free||free.provider.id!==freeGatewayId||free.model.modelId!==freeUpstream||
+          free.provider.protocol!=='openai-compatible'||free.provider.status==='error')
+        throw new Error('HY4 Flash 免费版不可用，已停用备用模型');
+      return free;
+    }
     const fallbackPair = resolvePair(fallbackModelId);
     // A session's coordinator takes precedence over the shared rig.
     if (slotId === 'head' && fallbackPair) return fallbackPair;
@@ -251,7 +283,7 @@ export class AgentRuntime {
     slotId: AnatomicalSlotId,
     excludeModelId: string,
   ): { model: ModelConfig; provider: ProviderConfig } | null {
-    const rigSlots = this.db.getRigSlots();
+    const rigSlots = this.getRigSlots();
     const backupId = rigSlots[slotId]?.backupModelId;
     if (!backupId || backupId === excludeModelId) return null;
     const models = this.db.getModels();
@@ -346,7 +378,12 @@ export class AgentRuntime {
     return resolution.decision === 'approved';
   }
 
-  runAgentToolLoop = runAgentToolLoop;
+  readonly executors=new Map<string,NativeExecutor>();
+  runAgentToolLoop(input:ExecutionInput){
+    if(!input.candidate||!input.operation||!input.task.runtime||input.roleKind!=='executor')
+      return runAgentToolLoop.call(this,input);
+    return createExecutor(this,input).start();
+  }
 
   public async pauseTaskRun(taskId: string): Promise<boolean> {
     return this.activeRuns.get(taskId)?.requestPause() ?? false;

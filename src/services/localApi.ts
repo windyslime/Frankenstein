@@ -16,6 +16,7 @@ import type {
 } from '../types/domain';
 
 export interface BootstrapPayload {
+  executionChannel?: 'hy4-free' | 'offline';
   supportsModelEdits?: boolean;
   workBuddyModelIds?: readonly string[];
   settings: {
@@ -278,6 +279,21 @@ export async function apiCreateTask(task: TaskRecord): Promise<{ task: TaskRecor
   }
 }
 
+export async function apiSteerTask(taskId: string, change: import('../types/runtime').SteeringInput) {
+  try {
+    const res = await fetchWithTimeout(`/api/tasks/${encodeURIComponent(taskId)}/steer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(change),
+    });
+    const receipt = await readJson<{ok?:boolean;accepted?:boolean;runId?:string;key?:string;version?:number;error?:string}>(res);
+    if (!res.ok || !receipt?.ok || receipt.accepted !== true || receipt.key !== change.key ||
+        receipt.runId !== change.runId || receipt.version !== change.version + 1) {
+      return receipt?.error || '未确认本次补充，请核对需求版本';
+    }
+  } catch {
+    return '未收到补充确认，重试未改动的草稿会沿用原编号';
+  }
+}
+
 export async function apiSendTaskMessage(
   taskId: string, message: string | TaskDecision, selection: { coordinatorModelId: string; turnCount: number }, workspacePath?: string, optionsVersion = 0, configuration?: string,
 ): Promise<string | undefined> {
@@ -430,4 +446,12 @@ export async function apiResetModelScores(
   } catch {
     return { error: '无法重置评分，请检查本地引擎连接；原有数据未改动' };
   }
+}
+
+export async function localBillingStatus(){
+  try{
+    const res=await fetchWithTimeout('/api/channel/status',{cache:'no-store'});
+    if(res.ok)return readJson<import('./freeBilling').BillingStatus>(res);
+  }catch{/* The local engine can be unavailable before setup. */}
+  return null;
 }

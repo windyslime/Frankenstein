@@ -14,6 +14,8 @@ const excluded = new Set([
   '.swe-pro',
   '.swe-verified',
   '.frank-eval',
+  '.release-work',
+  '.local-logs',
   'node_modules',
   '.next',
   '.turbo',

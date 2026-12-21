@@ -113,6 +113,14 @@ export const FLASH_RIG: RigPreset = {
     [id, { ...role(DIRECT_FLASH_ID), locked: true }])) as RigPreset['assignments'],
 };
 
+export const FREE_RIG: RigPreset = {
+  id: 'frankenstein-hy4',
+  name: 'HY4 Flash · 仅免费通道',
+  mode: 'frankenstein',
+  assignments: Object.fromEntries(ANATOMICAL_SLOTS.map(({ id }) =>
+    [id, { ...role(['workbuddy-gateway','hy4flash-free'].join(':')), locked: true }])) as RigPreset['assignments'],
+};
+
 export const RIG_PRESETS: RigPreset[] = isBeta ? [] : [
   {
     id: 'frankenstein-octacore',
@@ -214,7 +222,7 @@ export function availablePresets(models: ModelConfig[]): RigPreset[] {
       })
     )?.id ?? null;
   };
-  return [DEFAULT_RIG, FLASH_RIG, ...RIG_PRESETS].flatMap(preset => {
+  return [FREE_RIG, DEFAULT_RIG, FLASH_RIG, ...RIG_PRESETS].flatMap(preset => {
     const assignments = { ...preset.assignments };
     for (const { id } of ANATOMICAL_SLOTS) {
       const slot = assignments[id];

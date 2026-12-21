@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -181,14 +182,18 @@ export function importBill(root:string, attempt:string, billedCny:number, receip
 // recorded response may have been billed and never becomes a new attempt.
 export async function runSeries(root: string, authorization?: {profile:string;count:number;capCny:number}) {
   const f = readFreeze(root,true);
+  if (authorization) {
+    const {profile,count,capCny}=authorization;
+    if (profile !== fingerprint(f) || !Number.isSafeInteger(count) || count <= 0 || !Number.isFinite(capCny) || capCny <= 0)
+      throw new Error('须明确核准冻结摘要、派发次数和总费用上限');
+    retiredDispatch();
+  }
   const {results,pending} = collect(root,f);
   const graded: Result[] = [];
   for (const {key,stage} of pending) if (stage === 'ungraded')
     graded.push(await score(cell(root,key),f,f.cases.find(c=>c.id === key.id)!,key));
   if (!authorization) return {dispatched:0,graded:graded.length};
   const {profile,count,capCny} = authorization;
-  if (profile !== fingerprint(f) || !Number.isSafeInteger(count) || count <= 0 || !Number.isFinite(capCny) || capCny <= 0)
-    throw new Error('须明确核准冻结摘要、派发次数和总费用上限');
   if (pending.some(p=>p.stage === 'unresolved') || [...results,...graded].some(r=>r.metering.costUnknown && !r.bill))
     throw new Error('存在未结算派发，请核对供应商账单。禁止重发');
   let used = 0;

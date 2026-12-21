@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import {validSeries} from './performanceSeries';
 import type { AcceptanceCheck, Evidence } from '../src/types/domain';
 import type { Bounds3D, VerificationCheck } from '../src/types/verification';
 
@@ -94,9 +95,31 @@ function measurement(check: VerificationCheck, e: Evidence): boolean | undefined
         case 'spatial':
           if (!value?.left || !value.right) return undefined;
           try { return boxRelation(value.left, value.right, p.relation); } catch { return false; }
-        case 'api': return all(compare(value?.status, p.status), timing(p),
-          p.pointer === undefined || compare(value?.actual, p.expected));
-        case 'performance': return timing(p);
+        case 'api': {
+          const first=all(compare(value?.status,p.status),timing(p),p.pointer===undefined||compare(value?.actual,p.expected));
+          if(!p.next)return first;
+          const rows=value?.responses;
+          if(!rows)return undefined;
+          if(rows.length!==p.next.length+1||rows[0].actualMs!==value.actualMs||
+            rows[0].actual!==value.actual||rows[0].status!==value.status)return false;
+          let stage=0;
+          return all(first,...[p,...p.next].map((q,i)=>{
+            if('restart' in q&&q.restart)stage++;
+            const row=rows[i];
+            return all(row.stage===stage,row.status===q.status,Number.isFinite(row.actualMs)&&row.actualMs>=0,
+              q.pointer===undefined||compare(row.actual,q.expected),q.maxMs===undefined||meetsLimit(row.actualMs,q.maxMs,q.comparison));
+          }));
+        }
+        case 'fullstack': {
+          const round=value?.roundTrip,control=value?.negativeControl,checks=value?.assertions;
+          if(!round||!control||!checks)return undefined;
+          return all(viewport(p),value?.flowComplete,round.post===p.status,round.reload===200,
+            round.sent,round.readBack,round.changedRead,control.kind==='wrongResult',control.detected,
+            control.failedAt===7,checks.length===3,...[p.beforeText,p.text,p.text].map((expected,i)=>
+              checks[i]?.step===[1,5,7][i]&&checks[i].expected===expected&&checks[i].actual===expected&&checks[i].passed));
+        }
+        case 'performance': return all(timing(p),p.samples!==undefined&&!value?.series?undefined:
+          validSeries(p,value?.series,value?.actualMs));
         case 'data': return compare(value?.actual, p.expected);
         case 'viewport': case 'interaction': case 'desktop':
           return all(viewport(p), value?.visible, value?.match, !p.separateFrom || value?.separate,

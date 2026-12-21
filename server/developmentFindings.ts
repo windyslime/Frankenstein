@@ -7,6 +7,7 @@ export type Finding = {
   evidence: string;
   action: string;
   test: string;
+  recheck?:{command:string;before:string;after:string};
 };
 
 export function findingsForm(files: string[]): ResponseForm {
@@ -31,6 +32,8 @@ export function findingsForm(files: string[]): ResponseForm {
               evidence: detail,
               action: detail,
               test: detail,
+              recheck:{type:'object',required:['command','before','after'],additionalProperties:false,
+                properties:{command:detail,before:detail,after:detail}},
             },
           },
         },
@@ -62,7 +65,7 @@ function parseReport(text: string, files: string[]) {
     if (
       !issue ||
       typeof issue !== 'object' ||
-      Object.keys(issue).length !== 5 ||
+      Object.keys(issue).length !== (Object.hasOwn(issue,'recheck')?6:5) ||
       !['blocking', 'important', 'polish'].includes(issue.level) ||
       !Array.isArray(issue.files) ||
       !issue.files.length ||
@@ -70,8 +73,11 @@ function parseReport(text: string, files: string[]) {
       ![issue.evidence, issue.action, issue.test].every(valid)
     )
       return [];
-    const { files: targets, level, evidence, action, test } = issue;
-    return [{ files: [...new Set<string>(targets)], level, evidence, action, test }];
+    const { files: targets, level, evidence, action, test, recheck } = issue;
+    if(recheck!==undefined&&(!recheck||typeof recheck!=='object'||Object.keys(recheck).length!==3||
+      ![recheck.command,recheck.before,recheck.after].every(v=>valid(v)&&v.length<=500&&!/[\r\n]/.test(v))||
+      recheck.before===recheck.after))return [];
+    return [{ files: [...new Set<string>(targets)], level, evidence, action, test,...(recheck&&{recheck}) }];
   });
   return { complete: Object.keys(answer).length === 1 && issues.length === answer.issues.length, issues };
 }

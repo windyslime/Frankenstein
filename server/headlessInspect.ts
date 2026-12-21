@@ -2,6 +2,9 @@ import { exampleProbe } from './publicSurface';
 import { replaySession } from './replayChecks';
 import { isBeta } from '../src/data/beta';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import fs from 'node:fs';
 import { bindChildLifetime, separateProcessGroup } from './childLifetime';
 import os from 'node:os';
@@ -18,6 +21,12 @@ export interface WebpageInspectOptions {
   isolatedWorld?: boolean;
   /** Only for the host-defined, isolated interaction generator. */
   driveInput?: boolean;
+  /** A single host-defined local handler. Never passed to page JavaScript. */
+  service?: {
+    route:string;
+    handle(method:'GET'|'POST',body:string,reopened:boolean,signal:AbortSignal):Promise<{status:number;body:string}>;
+  };
+  clearBeforeReopen?:boolean;
   /** A documented, zero-argument method, observed after actual input and capture. */
   readout?: { method: string; allowed: string[] };
   /** Host-built sequential playback. All shots in a segment share one page. */
@@ -36,6 +45,8 @@ export interface WebpageInspectResult {
   viewport?: { width: number; height: number };
   image?: { width: number; height: number };
   loaded?:string[];
+  accessibility?:{role:string;name:string;focused?:boolean;disabled?:boolean}[];
+  network?:{kind:string;status?:number;blocked?:boolean;error?:string}[];
   exports?:{blocked:true;file:string;mime:string;bytes:number;preview?:string;truncated?:boolean;json?:boolean;keys?:string[]}[];
   consoleErrors: string[];
   consoleWarnings: string[];
@@ -79,6 +90,15 @@ export function renderedPage(probe: WebpageInspectResult) {
 }
 
 const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function localElectron():string {
+  // Resolve only the host's installed runtime. Its shell shim depends on a
+  // global node on PATH, which GUI launchers do not supply.
+  try {
+    const runtime:unknown=createRequire(import.meta.url)(path.join(HOST_ROOT,'node_modules','electron'));
+    return typeof runtime==='string'&&path.isAbsolute(runtime)?runtime:'';
+  } catch { return '' }
+}
 
 function runStaticFallback(opts: WebpageInspectOptions): WebpageInspectResult {
   const entry = (opts.entryPath || 'index.html').replace(/^\/+/, '');
@@ -159,12 +179,7 @@ export async function inspectWorkspaceWebpage(
     count: segment.ratios.length,
   };
   const packaged = isBeta && !!process.versions.electron;
-  const electronBin = packaged ? process.execPath : path.join(
-    HOST_ROOT,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'electron.cmd' : 'electron',
-  );
+  const electronBin = packaged ? process.execPath : localElectron();
   const probeScript = path.join(HOST_ROOT, 'server', 'electronPageProbe.cjs');
 
   if (
@@ -175,6 +190,8 @@ export async function inspectWorkspaceWebpage(
     return runStaticFallback(opts);
   }
 
+  const service=opts.service&&opts.driveInput&&opts.isolatedWorld ? opts.service : undefined;
+  const pipeId=randomUUID();
   const specFile = path.join(
     os.tmpdir(),
     `frankenstein-probe-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`,
@@ -190,6 +207,8 @@ export async function inspectWorkspaceWebpage(
       evalScript: opts.evalScript,
       isolatedWorld: opts.isolatedWorld,
       driveInput: opts.driveInput===true&&opts.isolatedWorld===true,
+      ...(service&&{service:{route:service.route,pipeId}}),
+      clearBeforeReopen:opts.clearBeforeReopen===true&&opts.driveInput===true&&opts.isolatedWorld===true,
       afterInput,
       replay,
       screenshotAbsPath: opts.screenshotAbsPath,
@@ -202,10 +221,13 @@ export async function inspectWorkspaceWebpage(
     const cleanEnv = Object.fromEntries(['PATH','HOME','TMPDIR','LANG','DISPLAY','WAYLAND_DISPLAY',
       'XDG_RUNTIME_DIR','SystemRoot'].map(key => [key, process.env[key]]));
 
+    const timeoutMs = inspectionTimeout(opts);
+    const profile=fs.mkdtempSync(path.join(os.tmpdir(),'frank-probe-profile-'));
     const child = spawn(electronBin, [packaged ? '--frankenstein-page-probe' : probeScript, '--', specFile], {
       cwd: packaged ? os.tmpdir() : HOST_ROOT,
-      env: { ...cleanEnv, FRANKENSTEIN_PROBE_OWNER: String(process.pid) },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...cleanEnv, HOME:profile, FRANKENSTEIN_PROBE_PROFILE:profile, FRANKENSTEIN_PROBE_OWNER: String(process.pid),
+        FRANKENSTEIN_PROBE_LIMIT:String(timeoutMs) },
+      stdio: ['pipe', 'pipe', 'pipe'],
       detached: separateProcessGroup,
     });
 
@@ -217,6 +239,7 @@ export async function inspectWorkspaceWebpage(
       if (settled) return;
       settled = true;
       try {
+        fs.rmSync(profile,{force:true,recursive:true,maxRetries:2});
         fs.unlinkSync(specFile);
       } catch {
         // Ignore cleanup failure
@@ -224,15 +247,41 @@ export async function inspectWorkspaceWebpage(
       resolve(res);
     };
 
-    const timeoutMs = inspectionTimeout(opts);
     let timedOut = false;
     bindChildLifetime(child, opts.signal, timeoutMs, () => { timedOut = true; });
 
     // A pipe can split a UTF-8 code point between reads.
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    const stop=new AbortController();
+    const lifetime=AbortSignal.any([opts.signal,stop.signal]);
+    let pending=Promise.resolve();
+    child.stdin.on('error',()=>stop.abort());
+    if(!service){
+      child.stdin.end();
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    }else{
+      // The worker's parent pipe carries a bounded request, never a local
+      // address, executable, response headers or a filesystem reference.
+      const frames=createInterface({input:child.stdout,crlfDelay:Infinity});
+      let count=0;
+      frames.on('line',line=>{
+        if(!line.startsWith(pipeId)){stdout+=line+'\n';return}
+        if(++count>10||line.length>32768){stop.abort();child.stdin.end();return}
+        pending=pending.then(async()=>{
+          const {id,method,body,reopened}=JSON.parse(line.slice(pipeId.length));
+          if(!Number.isSafeInteger(id)||typeof reopened!=='boolean'||typeof body!=='string'||
+            Buffer.byteLength(body)>8192||(method!=='POST'&&method!=='GET')||(method==='GET'&&body))
+            throw Error('Unexpected request frame');
+          lifetime.throwIfAborted();
+          const result=await service.handle(method,body,reopened,lifetime);
+          if(!lifetime.aborted)child.stdin.write(JSON.stringify({id,...result})+'\n');
+        }).catch(()=>{stop.abort();child.stdin.end()});
+      });
+    }
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
 
-    child.on('close', () => {
+    child.on('close', async (code) => {
+      stop.abort();
+      await pending;
       if (opts.signal.aborted || timedOut) {
         finish({
           ok: false, unavailable:true, mode: 'electron-webgl', entryPath: opts.entryPath || 'index.html',
@@ -245,7 +294,7 @@ export async function inspectWorkspaceWebpage(
       // Treat the result as a line. Marker text inside the observed DOM
       // is part of the JSON string and must not become a new frame.
       const frame = stdout.split('\n').reverse().find(line => line.startsWith(marker));
-      if (frame) {
+      if (code===0 && frame) {
         const jsonLine = frame.slice(marker.length);
         try {
           const parsed = JSON.parse(jsonLine) as Omit<WebpageInspectResult, 'mode'>;
@@ -263,7 +312,7 @@ export async function inspectWorkspaceWebpage(
         consoleWarnings: [],
         notFoundPaths: [],
         loadErrors: [
-          `无头浏览器未返回结构化结果：${stderr.trim().slice(0, 260) || 'unknown error'}`,
+          `无头浏览器未返回结构化结果：${stderr.trim().slice(0, 260) || ('exit '+String(code))}`,
         ],
         pageErrors: [],
       });

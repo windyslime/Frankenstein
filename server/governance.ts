@@ -1,3 +1,5 @@
+import { reshapeGraph } from './graphChange';
+import { effectiveNodes,activeInterfaces } from './interfacePlan';
 import { objections, correctProject, planReviewContext } from './projectPlanning';
 import { pinnedSingleModel } from './programming';
 import { reviseGraph } from './dag';
@@ -26,7 +28,8 @@ export function needsMeta(task: TaskRecord, plan: CoordinatorPlan) {
   return highRisk || complex || expensive || budgetPressure || board.coordinatorSwitched === true;
 }
 
-export function chooseMode(task: TaskRecord, plan: CoordinatorPlan, available: number, measured = false): { mode: DeliveryMode; reason: string } {
+export function chooseMode(task: TaskRecord, plan: CoordinatorPlan, available: number, measured = false,
+  pinned = false): { mode: DeliveryMode; reason: string } {
   const board = task.runtime!;
   const selected = task.preferences?.mode;
   const requested = selected && selected !== 'auto' ? selected : board.requirement?.routing?.mode;
@@ -37,7 +40,8 @@ export function chooseMode(task: TaskRecord, plan: CoordinatorPlan, available: n
   const suggested = measured ? 'compete' : route(board.requirement!.acceptance.length, plan.executionMode, plan.parallelSubtask);
   const recent = task.ledger.filter(e => e.type === 'usage' && e.runId === board.runId && e.costCny != null);
   const average = recent.length ? recent.reduce((sum,e) => sum + (e.costCny ?? 0),0) / recent.length : 0;
-  if (suggested === 'compete' && (available < 3 || (average && task.budgetCny - task.spentCny < 3 * average)))
+  const isolated=pinned&&available>=1&&(measured||board.requirement?.routing?.highRisk===true);
+  if (suggested === 'compete' && (available < 3 && !isolated || (average && task.budgetCny - task.spentCny < 3 * average)))
     return { mode: 'standard', reason: '模型数量或余款不足，优先保留验证和独立评审' };
   if (suggested === 'fast' && needsMeta(task, plan))
     return { mode: 'standard', reason: '提高复杂或高风险任务的验证强度' };
@@ -46,7 +50,7 @@ export function chooseMode(task: TaskRecord, plan: CoordinatorPlan, available: n
 
 interface Dispatch {
   operation: string;
-  slot: 'right_arm' | 'left_arm';
+  slot: 'right_arm' | 'left_arm' | 'head';
   primary: ModelConfig;
   pool: ModelConfig[];
   reserved: string[];
@@ -118,13 +122,15 @@ export async function reviewPlan(input: DeliveryInput, runs: RunStore, pool: Mod
   const revised=(value:unknown)=>reviseGraph(board.nodes,value,board.workspace,board.requirement!.acceptance.map(c=>c.id),project);
   if (runs.get<boolean>(board.runId, key)) {
     const revisions=!retry&&split?runs.get<unknown>(board.runId,'plan-revisions'):undefined;
-    if(revisions) board.nodes=revised(revisions);
+    const full=!retry&&project?runs.get<unknown>(board.runId,'approved-graph'):undefined;
+    if(full)board.nodes=reshapeGraph(board.nodes,full,board.workspace,board.requirement!.acceptance.map(c=>c.id)).nodes;
+    else if(revisions) board.nodes=revised(revisions);
     input.executionBrief=executionBriefForRun(input,runs);
     return;
   }
-  // A bounded dependency graph uses the same explicitly pinned rig as a
-  // full project. Distinct calls and read scopes still isolate the review.
-  const sharedModel=split && pinnedSingleModel(input.originalSlots,headModelUsed.id);
+  // Only an explicit lock of the entire rig permits same-model planning.
+  // Each call still gets an independent, read-only review context.
+  const sharedModel=pinnedSingleModel(input.originalSlots,headModelUsed.id);
   const alternatives = pool.filter(m => m.modelId !== headModelUsed.modelId||sharedModel&&m.id===headModelUsed.id);
   const slot=input.originalSlots.chest;
   const locked=isSlotPinned(task,slot);
@@ -139,7 +145,7 @@ export async function reviewPlan(input: DeliveryInput, runs: RunStore, pool: Mod
   const requestSource = 'requirement/' + board.requirementVersion;
   const acceptanceSource = 'acceptance/' + board.requirementVersion;
   const context=planReviewContext(runs,board.runId,model,{ request: board.originalRequest, checks: board.requirement!.acceptance,
-      plan: executionBriefForRun(input,runs), nodes: board.nodes, mode: board.mode, assignments: board.assignments,
+      plan: activeInterfaces(board.team)||executionBriefForRun(input,runs), nodes: effectiveNodes(board), mode: board.mode, assignments: board.assignments,
       budgetCny: task.budgetCny, tier: board.tier, constraints:board.requirement!.constraints, priorFailures: retry });
   const raw = await inference('chest', { model, provider }, split ? '协作规划复核' : '决策复核',
     context.note+'你是独立决策审查员。核对需求理解、覆盖、依赖、角色、重复工作、预算和权限边界。' +

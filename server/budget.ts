@@ -44,6 +44,7 @@ export class Budget {
   private lanes = new Map<AnatomicalSlotId, Quota>();
   private nodes = new Map<AnatomicalSlotId, Map<string, Quota>>();
   private reserved: Quota = { cost: 0, tokens: 0 };
+  private readonly pending=new Set<()=>void>();
   private readonly start = performance.now();
   private refusal = '';
   get refusalReason() { return this.refusal; }
@@ -86,6 +87,24 @@ export class Budget {
     };
   }
 
+  // A hold is not a charge. When a sibling alone prevents admission, park
+  // outside the dispatch journal. A wake-up never grants a reservation.
+  pendingTokens(estimate:number,signal:AbortSignal) {
+    signal.throwIfAborted();
+    const remaining=this.remaining().tokens;
+    if(remaining>estimate||remaining+this.reserved.tokens<=estimate)return;
+    return new Promise<void>((resolve,reject)=>{
+      const wake=()=>{
+        this.pending.delete(wake);
+        signal.removeEventListener('abort',wake);
+        if(signal.aborted)reject(signal.reason);
+        else resolve();
+      };
+      this.pending.add(wake);
+      signal.addEventListener('abort',wake,{once:true});
+    });
+  }
+
   split(sides: number) {
     this.lanes.clear();
     if (!sides) return;
@@ -117,7 +136,7 @@ export class Budget {
     this.nodes.set(slot, limits);
   }
 
-  timeLeft() { return (this.task.preferences?.timeoutMs ?? Infinity) - (performance.now() - this.start); }
+  timeLeft() { return (this.task.preferences?.timeoutMs ?? Infinity) - (this.task.runtime?.steering?.elapsedMs??0) - (performance.now() - this.start); }
 
   limitReason() {
     const left = this.remaining();
@@ -175,6 +194,7 @@ export class Budget {
       released = true;
       this.reserved.cost = Math.max(0, this.reserved.cost - hold.cost);
       this.reserved.tokens = Math.max(0, this.reserved.tokens - hold.tokens);
+      for(const wake of this.pending)wake();
       for (const quota of quotas) {
         quota.cost += hold.cost - (actualCost ?? hold.cost);
         quota.tokens += hold.tokens - actualTokens;

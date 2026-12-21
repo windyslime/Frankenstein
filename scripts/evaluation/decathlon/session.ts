@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../../legacyModels';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -76,6 +77,7 @@ export function papers(lab:string):Entry[]{
   return JSON.parse(read(path.join(lab,'source','topics','十项全能','专题.json'))).tasks;
 }
 export function openTeam(opts: Options){
+  retiredDispatch();
   const {lab,output,key,tag}=opts;
   if(!/^[a-z][a-z0-9-]*$/.test(tag)) throw Error('Invalid trial');
   const scope=JSON.parse(read(path.join(output,'platform.json')));

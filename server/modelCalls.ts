@@ -1,3 +1,4 @@
+import {freeModel} from './freeChannel';
 import { structuralStep } from './programming';
 import { ProviderUnavailable, RunFailure } from './failures';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -36,9 +37,10 @@ export interface ModelIdentityCheck {
 // A provider may echo a different model id (silent substitution) or omit it
 // (some local gateways and proxies). Compare against what was requested
 // instead of attributing the response to the requested model by default.
-export function modelIdentity(model: ModelConfig, responseModels?: string[]): ModelIdentityCheck {
+export function modelIdentity(model: ModelConfig, responseModels?: string[], verifiedRequestModel?:string): ModelIdentityCheck {
   const observed = (responseModels ?? []).filter(m => typeof m === 'string' && m.trim());
-  const confirmed = observed.length === 1 && observed[0] === model.modelId;
+  const confirmed = observed.length === 1 && (observed[0] === model.modelId ||
+    (model.id===freeModel && verifiedRequestModel===model.modelId && observed[0]==='hy4-flash-free'));
   return { unconfirmed: !confirmed, missing: observed.length === 0, mismatch: observed.length > 0 && !confirmed, observed };
 }
 
@@ -48,7 +50,7 @@ export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: Anatom
   if (!res.outcomeUnknown && !res.usedRealApi && !res.tokens && !res.inputTokens && !res.outputTokens && !res.invalidResponse) return 0;
   const slot = ANATOMICAL_SLOTS.find(s => s.id === slotId)!;
   const estimate = estimateUsage(model, res);
-  const identity = modelIdentity(model, res.responseModels);
+  const identity = modelIdentity(model, res.responseModels,res.verifiedRequestModel);
   // Evaluation has always refused unconfirmed identities. A normal run still
   // records the observation: a mismatch is excluded from cost accounting and
   // warned about, while a gateway that omits the model keeps its priced usage
@@ -60,6 +62,7 @@ export function recordUsage(this: AgentRuntime, task: TaskRecord, slotId: Anatom
     estimate.excluded.push(model.name + (res.outcomeUnknown ? ' · 请求结果待核对'
       : identity.mismatch ? ' · 响应模型与请求不符' : ' · 响应模型未确认'));
     estimate.free = false;
+    if(task.runtime?.channel)estimate.costCny=null;
   }
   const identityNote = identityUnconfirmed
     ? identity.missing
@@ -229,6 +232,17 @@ export async function completeForSlot(this: AgentRuntime,
       candidateId, isolation,
     } : undefined;
     const prior = key && runId ? journal.operation<StreamCompletionResult>(runId, key) : undefined;
+    if(this.engineOptions.channel && prior?.state!=='done') {
+      if(!run.free) throw new RunFailure('permission','仅允许已验证的 HY4 Flash 免费版。未配置时只能执行本地检查。');
+      try {
+        pair={...pair,model:await run.free.authorize(pair.provider,pair.model,opts.signal)};
+      } catch {
+        opts.signal.throwIfAborted();
+        // No model operation was opened. Preserve the execution cursor and
+        // stop every lane, without charging the author a repair attempt.
+        throw new ProviderUnavailable('未能核对 HY4 Flash 免费状态、期限、可用额度或模型身份。已暂停，核实渠道后可继续。');
+      }
+    }
     // Keep routing and reasoning separate. Only explicitly marked steps
     // may request a different effort. A blind decision always keeps the
     // provider default and every override is part of the request digest.
@@ -288,6 +302,16 @@ export async function completeForSlot(this: AgentRuntime,
         estimate = estimateRequest(messages,request.tools);
         const input = projectedInput(messages, request.tools);
         if (input >= contextWindow(pair.model)) throw new RunFailure('context', '模型剩余上下文不足，已保留完整需求并停止发送');
+        if(task.preferences?.tokenLimit&&operation?.startsWith('execute/')){
+          const pending=run.budget.pendingTokens(estimate,AbortSignal.any([opts.signal,run.controller.signal,pause]));
+          if(pending){
+            release?.();
+            release=undefined;
+            try{await pending}catch(error){if(!pause.aborted)throw error}
+            attempt--;
+            continue;
+          }
+        }
         quota = run.budget.reserve(slotId, pair.model, estimate,
           fitOutput(pair.model, input, request.maxOutputTokens), operation);
         attemptRequest.maxOutputTokens = quota.maxOutputTokens;
@@ -315,7 +339,8 @@ export async function completeForSlot(this: AgentRuntime,
       const signal = key && Number.isFinite(time)
         ? AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, Math.ceil(time)))]) : request.signal;
       dispatched=true;
-      res = await streamModelCompletion({ ...pair, ...attemptRequest, signal, vault: this.vault });
+      res = await streamModelCompletion({ ...pair, ...attemptRequest, signal, vault: this.vault,
+        transport:run.free?.transport ?? this.engineOptions.transport });
       // Stop queued calls before releasing this lane. The refused request
       // still needs its own final accounting and a settled journal record.
       if(res.deferred)refusal=run.deferProvider(pair.provider.id,pair.model.name,res.httpStatus);
@@ -334,7 +359,7 @@ export async function completeForSlot(this: AgentRuntime,
         res.error = '对话流缺少结束帧';
         res.outcomeUnknown = true;
       }
-      if (this.requireModelIdentity && res.usedRealApi && modelIdentity(pair.model, res.responseModels).unconfirmed) {
+      if (this.requireModelIdentity && res.usedRealApi && modelIdentity(pair.model, res.responseModels,res.verifiedRequestModel).unconfirmed) {
         res.failureCause = 'model';
         res.error = '评测响应模型与登记不符或没有标识';
         res.retryable = false;
@@ -345,7 +370,7 @@ export async function completeForSlot(this: AgentRuntime,
     const beforeIssues = card.requestIssues?.length ?? 0;
     const cost = this.recordUsage(task, slotId, pair.model, res, operation, estimate, candidateId, quota?.reservedCostCny);
     if (!this.requireModelIdentity && res.usedRealApi) {
-      const observed = modelIdentity(pair.model, res.responseModels);
+      const observed = modelIdentity(pair.model, res.responseModels,res.verifiedRequestModel);
       if (observed.mismatch) {
         (card.requestIssues ??= []).push(
           `${pair.model.name} · 响应模型 ${observed.observed.join(' / ')} 与请求 ${pair.model.modelId} 不符，已标记身份未确认`,
@@ -375,7 +400,7 @@ export async function completeForSlot(this: AgentRuntime,
       // the malformed payload, or apply this rule to an actionable tool batch.
       const rejectedReport = advisoryReport && request.tools?.length === 1 && res.error &&
         res.invalidResponse && res.usedRealApi && !unknown && res.incompleteStream === false &&
-        res.failureCause === 'model' && !res.accessDenied && !modelIdentity(pair.model,res.responseModels).unconfirmed;
+        res.failureCause === 'model' && !res.accessDenied && !modelIdentity(pair.model,res.responseModels,res.verifiedRequestModel).unconfirmed;
       if (rejectedReport) {
         res = {...res, rejectedReportDigest: digest(modelInput), usedRealApi: false,
           text:'', reasoning:'', toolCalls:[], retryable:false};
@@ -414,9 +439,9 @@ export async function completeForSlot(this: AgentRuntime,
       throw refusal;
     }
     const waitMs = !repair && pair === primary && res.retryable && attempt < 2 ? 400 * 2 ** attempt : 0;
-    const rig = this.db.getRigSlots()[slotId];
+    const rig = this.getRigSlots()[slotId];
     const pinned = isSlotPinned(task, rig);
-    const alternative = !this.requireModelIdentity && !waitMs && pair === primary && allowBackup && !pinned
+    const alternative = !this.engineOptions.channel && !this.requireModelIdentity && !waitMs && pair === primary && allowBackup && !pinned
       ? this.getBackupModelAndProvider(slotId, primary.model.id) : null;
     const backup = task.runtime?.providerId && alternative?.provider.id !== task.runtime.providerId ? null : alternative;
     const action = waitMs ? `${waitMs}ms 后重试`

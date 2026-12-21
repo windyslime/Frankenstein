@@ -278,3 +278,68 @@ it('keeps a failed local command visible without reporting a review or a saved c
   expect(screen.getByText(/工作区未改动/)).toBeVisible();
   expect(screen.queryByText(/已保留选中版本|已保存候选|仅预览|已选用|个必改|条建议/)).toBeNull();
 });
+
+it('links the original requirement to its owner and evidence without crediting stale versions or unselected work',async()=>{
+  const {requirementTrace}=await import('../services/requirementTrace');
+  const version=3;
+  const bind={requirementVersion:version,workspaceRevision:'exact',candidateId:'mine',verifiedAt:'today'};
+  const check={id:'C1',text:'刷新后显示上次保存的金额',met:false,checks:[{kind:'diff' as const,target:'save.js',id:'D'}]};
+  const demo:TaskRecord={...idle,runtime:{...idle.runtime,originalRequest:'保存金额，重新打开后读取',publishedRevision:'exact',
+    bestCandidateId:'mine',sources:['tool/read_file/spec.md'],requirement:{version,workspace:'/repo',workspaceRevision:'revision',
+      digest:'a',confirmedAt:'now',request:'保存金额，重新打开后读取',acceptance:[check],
+      intent:{what:'金额保存',why:'防止丢失',how:[],constraints:[],preferences:[]}},
+    nodes:[{id:'store',owner:'right_arm',input:'row',output:'saved',files:['save.js'],contract:'money',acceptance:['C1'],
+      dependencies:[],budgetCny:1,timeoutMs:2000,retries:0,attempts:1,status:'done'}]},
+    delivery:{mode:'cooperate',tier:'auto',maxWaves:2,selected:'mine',published:true,candidates:[
+      {id:'mine',...bind,passed:true,score:91,wave:1,blockers:[],checks:[{...check,...bind,met:true,status:'passed',evidence:['E1']}],
+        evidence:[{id:'E1',kind:'command',ok:true,label:'重开并核对',digest:'observed',log:'saved',...bind}]}]}};
+  const good=requirementTrace(demo)!;
+  expect(good.published).toBe(true);
+  expect(good.items[0]).toMatchObject({owners:['store'],files:['save.js'],status:'passed',evidence:[{id:'E1',digest:'observed'}]});
+  render(<RuntimeSummary task={demo}/>);
+  fireEvent.click(screen.getByText(/逐项验收 · 1\/1/));
+  fireEvent.click(screen.getByText(/已验证通过 · 刷新后显示上次保存的金额/));
+  expect(screen.getByText(/责任节点 store/)).toBeVisible();
+  expect(screen.getByText(/E1 · 重开并核对/)).toBeVisible();
+  expect(screen.getByText(/已读取 spec.md/)).toBeVisible();
+  demo.runtime!.requirement!.acceptance[0].checks=[{kind:'assertion',id:'H',probe:{
+    kind:'fullstack',file:'edit.html',handler:'money.mjs',width:840,height:720,
+    url:'/api/money',input:'#amount',click:'#save',target:'#status',pointer:'/amount',
+    status:200,value:'49',text:'已保存 49',beforeText:'尚未保存'}}];
+  expect(requirementTrace(demo)?.items[0].files).toEqual(['edit.html','money.mjs','save.js']);
+  demo.delivery!.candidates[0].evidence[0].requirementVersion=2;
+  expect(requirementTrace(demo)?.items[0].status).toBe('unverified');
+  expect(requirementTrace(demo)?.published).toBe(false);
+  demo.delivery!.selected='other';
+  expect(requirementTrace(demo)?.items[0].evidence).toEqual([]);
+});
+
+it('reports only verified zero-credit receipts and never offers a money increase on a free run',async()=>{
+  const current=useAppStore.getState();
+  useAppStore.setState({executionChannel:'hy4-free'});
+  const model='workbuddy-gateway:hy4flash-free';
+  const receipt={observed:'hy4-flash-free',quotaModel:'hy4flash-free',responseCredit:0 as const,
+    checkedAt:1,rateCheckedAt:1,zeroSampleAt:1,verified:true};
+  const usage={type:'usage' as const,actor:'主执行',modelId:model,model:'HY4',time:'now',seq:0,runId:'run',
+    detail:'核对',costCny:0,tokens:125};
+  const t:TaskRecord={...task,ledger:[usage],runtime:{...board,recovery:{...board.recovery!,unresolved:[]},
+    channel:{model,endpoint:'http://localhost/v1',receipts:[receipt]}}};
+  try{
+    const view=render(<><RuntimeSummary task={t}/><RecoveryControls task={t}/><ExecutionOptions task={t}/></>);
+    await userEvent.setup().click(screen.getByLabelText(/执行选项，当前/));
+    expect(await screen.findByText(/已核实 1 次零扣费/)).toBeVisible();
+    expect(screen.queryByText(/预计剩余|预算（元）|不限定|实际计费/)).toBeNull();
+    expect(screen.queryByLabelText(/仅向此服务商发送/)).toBeNull();
+    view.rerender(<RuntimeSummary task={{...t,ledger:[usage,{...usage,seq:1,costCny:null,outcomeUnknown:true}]}}/>);
+    expect(screen.getByText(/费用待核对/)).toBeVisible();
+    expect(screen.queryByText(/已核实 1 次零扣费/)).toBeNull();
+    view.rerender(<RuntimeSummary task={{...t,ledger:[]}}/>);
+    expect(screen.getByText(/费用待核对/)).toBeVisible();
+    view.rerender(<RuntimeSummary task={{...t,runtime:{...t.runtime!,channel:{...t.runtime!.channel!,receipts:[]}},ledger:[]}}/>);
+    expect(screen.getByText(/尚无推理回执/)).toBeVisible();
+    view.rerender(<RuntimeSummary task={{...t,runtime:{...t.runtime!,state:'Cancelled',recovery:undefined,
+      channel:{...t.runtime!.channel!,unresolvedModel:true}}}}/>);
+    expect(screen.getByText(/费用待核对/)).toBeVisible();
+    expect(screen.queryByText(/已核实 1 次零扣费/)).toBeNull();
+  }finally{useAppStore.setState(current,true)}
+});

@@ -3,6 +3,7 @@ import { useRef, useState } from 'react';
 import { ConfirmDangerDialog } from '../../components/ui/ConfirmDangerDialog';
 import { changeRun, type RunCommand } from '../../services/runtimeApi';
 import { formatCny } from '../../services/pricing';
+import { freeGatewayId } from '../../services/workbuddy';
 import { useAppStore } from '../../store/useAppStore';
 import type { TaskRecord } from '../../types/domain';
 import type { ExecutionPreferences } from '../../types/runtime';
@@ -52,6 +53,7 @@ function useCommand(task: TaskRecord) {
 }
 
 export function ExecutionOptions({ task }: { task: TaskRecord }) {
+  const pinned = useAppStore(s => s.executionChannel === 'hy4-free');
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDetailsElement>(null);
   const { busy, pending, error, submit } = useCommand(task);
@@ -83,10 +85,12 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
       </summary>
       {open && <form className="composer-permission-menu run-form" aria-label="执行选项" onSubmit={async e => {
         e.preventDefault();
-        if (await submit({ action: 'preferences', preferences: options, budgetCny:Number(budget) }, editing.current)) close();
+        const next = pinned ? { ...options, providerId: freeGatewayId } : options;
+        if (await submit({ action: 'preferences', preferences: next, budgetCny:Number(budget) }, editing.current)) close();
       }}>
         <fieldset disabled={busy || !!task.runtime?.recovery}>
           <legend>本会话的执行选项</legend>
+          {pinned?<p>所有角色仅用本机 WorkBuddy 的 HY4 Flash 免费版。计费不明时暂停。</p>:<>
           <label>仅向此服务商发送模型请求
             <select name="providerId" value={options.providerId ?? ''} onChange={e => update({ ...options, providerId:e.target.value || undefined })}>
               <option value="">不限定</option>
@@ -95,7 +99,7 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
               {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {p.id}</option>)}
             </select>
           </label>
-          <p>含首次需求分析。请在发送前选择同一服务商的主控。</p>
+          <p>含首次需求分析。请在发送前选择同一服务商的主控。</p></>}
           <label>执行模式
             <select name="mode" value={mode} onChange={e => update({ ...options, mode: e.target.value as ExecutionPreferences['mode'] })}>
               {Object.entries(modeNames).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -113,10 +117,10 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
               <input type="checkbox" checked={!!options.fusion} onChange={e => update({ ...options, fusion: e.target.checked })} />
             </label>
           </>}
-          <label>会话预算（元）
+          {!pinned&&<label>会话预算（元）
             <input required type="number" min={Math.max(task.spentCny,0.000001)} max={1000000} step="any"
               value={budget} onChange={e => setBudget(e.target.value)} />
-          </label>
+          </label>}
           <label>会话 Token 上限
             <input type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1} placeholder="留空不限总量" value={options.tokenLimit ?? ''}
               onChange={e => update({ ...options, tokenLimit: e.target.value ? Number(e.target.value) : undefined })} />
@@ -127,7 +131,7 @@ export function ExecutionOptions({ task }: { task: TaskRecord }) {
               onChange={e => update({ ...options, timeoutMs: e.target.value ? Math.round(Number(e.target.value) * 1000) : undefined })} />
           </label>
           <p>{task.running || task.runtime?.recovery ? '运行和恢复期间沿用原有设置。' :
-            '预算包含已用费用。服务商实际计费可能与预估有差异。'}</p>
+            pinned?'可限制令牌总量和时长。不会切换付费服务。':'预算包含已用费用。服务商实际计费可能与预估有差异。'}</p>
           <button className="chrome-button primary-button" type="submit">{pending ? '保存中…' : '保存执行选项'}</button>
         </fieldset>
         {error && <p role="alert">{error}</p>}
@@ -144,12 +148,13 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
   const [tokens, setTokens] = useState('');
   const [seconds, setSeconds] = useState('');
   const [confirmation, ask] = useState<'stop' | 'extend' | 'reconcile'>();
+  const pinned=useAppStore(s=>s.executionChannel==='hy4-free')||!!task.runtime?.channel;
   const recovery = task.runtime?.recovery;
   if (!recovery) return null;
   const operation = recovery.unresolved.find(id => !id.startsWith('publish/'));
   const legacy = task.runtime?.requirement && !hasVerificationTargets(task.runtime.requirement);
   const publication = !operation && recovery.unresolved.some(id=>id.startsWith('publish/'));
-  const amount = Number(extra);
+  const amount = pinned?0:Number(extra);
   const additionalTokens = Number(tokens);
   const additionalMs = Math.round(Number(seconds) * 1000);
   const needsApproval = amount > 0 || additionalTokens > 0 || additionalMs > 0;
@@ -165,11 +170,13 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
     <section className="recovery-panel run-panel" aria-label="中断恢复">
       <strong>任务已中断</strong>
       <p>{recovery.reason}</p>
-      {task.runtime?.costShortfall && <p>按当前估算，本次调用至少还需要 ¥{task.runtime.costShortfall}。实际用量以服务商回执为准。</p>}
+      {pinned?<p>恢复时会重新核对免费条件，无法确认就暂停。</p>:
+        task.runtime?.costShortfall && <p>按当前估算，本次调用至少还需要 ¥{task.runtime.costShortfall}。实际用量以服务商回执为准。</p>}
       {task.runtime?.tokenShortfall && <p>本次调用至少还需要 {task.runtime.tokenShortfall} Token。只增加金额无法解除 Token 限制。</p>}
       {task.preferences?.timeoutMs && <p>每次恢复重新计时。当前时限 {task.preferences.timeoutMs / 1000} 秒。</p>}
       <fieldset disabled={busy}>
-        {operation ? <>
+        {task.runtime?.superseded && !operation ? <button className="chrome-button primary-button" type="button"
+          onClick={()=>void submit({action:'recover'})}>接续已收到的补充</button> : operation ? <>
           <p>请核对服务商或操作记录。若已生效或结果不明，请勿重试。</p>
           <p>待核对 {recovery.unresolved.length} 项 · <code>{operation}</code></p>
           <label>未生效依据
@@ -183,11 +190,11 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
           else resume();
         }}>
           {publication && <p>恢复会逐项核对文件，补齐未写入的已审查改动。遇到其他修改会停止并保留现场。</p>}
-          <label>追加预算（元）
+          {!pinned&&<label>追加预算（元）
             <input type="number" min={task.runtime?.costShortfall ?? 0} max={1000000} step="any" required={!!task.runtime?.costShortfall}
               value={extra} placeholder={String(task.runtime?.costShortfall ?? 0)}
               onChange={e => setExtra(e.target.value)} />
-          </label>
+          </label>}
           {task.preferences?.tokenLimit && <label>追加 Token
             <input type="number" min={task.runtime?.tokenShortfall ?? 0} max={Number.MAX_SAFE_INTEGER - task.preferences.tokenLimit}
               step={1} value={tokens} required={!!task.runtime?.tokenShortfall} placeholder={String(task.runtime?.tokenShortfall ?? 0)}
@@ -207,9 +214,9 @@ export function RecoveryControls({ task }: { task: TaskRecord }) {
       <ConfirmDangerDialog open={!!confirmation} onCancel={() => ask(undefined)} onConfirm={approve}
         title={confirmation === 'stop' ? '停止中断的任务？' : confirmation === 'extend' ? '批准追加预算？' : '已确认操作未生效？'}
         consequence={confirmation === 'stop' ? '保留任务记录，停止后不能从本次检查点续跑。' :
-          confirmation === 'extend' ? '本次追加 ' + formatCny(amount) + '，总预算变为 ' + formatCny(task.budgetCny + amount) +
+          confirmation === 'extend' ? (pinned?'只调整当前运行限制':'本次追加 ' + formatCny(amount) + '，总预算变为 ' + formatCny(task.budgetCny + amount)) +
             (additionalTokens ? '，另加 ' + additionalTokens + ' Token' : '') +
-            (additionalMs ? '，单次时限延长 ' + additionalMs / 1000 + ' 秒' : '') + '。恢复后可能继续产生费用。' :
+            (additionalMs ? '，单次时限延长 ' + additionalMs / 1000 + ' 秒' : '') + (pinned?'。仍只允许免费请求。':'。恢复后可能继续产生费用。') :
           '恢复后允许再次执行此操作，错误确认可能导致重复费用。核对依据将写入操作记录。'} />
     </section>
   );

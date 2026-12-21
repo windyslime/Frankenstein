@@ -9,7 +9,10 @@ type PointerOptions = {
 };
 type FixtureFormat='json'|'csv'|'txt';
 type Step=
-  | {act:'capture'}
+  | {act:'capture'|'reopen'}
+  | {act:'motion';target:string;ms:number;minChanges:number}
+  | {act:'resize';width:number;height:number}
+  | {act:'assert';field:'text'|'value'|'checked'|'focused'|'visible';target:string;equals:string|boolean}
   | {act:'wheel';target:string;at?:Point;dy:number}
   | {act:'hover'|'doubleClick';target:string;at?:Point}
   | ({act:'click';target:string;at?:Point} & PointerOptions)
@@ -21,6 +24,9 @@ type Step=
   | {act:'wait';ms:number};
 export interface UserFlow {goal:string;steps:Step[];readout?:string}
 interface StepReceipt extends PointerOptions {
+  motion?:{source:'chromium-compositor';durationMs:number;frames:number;changes:number;updatesPerSecond:number;
+    p95GapMs:number|null;samples:{atMs:number;digest:string}[]};
+  actual?:string|boolean;
   act:string;target?:string;value?:string;dy?:number;ok:boolean;notice?:string;change?:string;
   hit?:{role:string;xy:Point};
   visibleFraction?:number;
@@ -50,7 +56,15 @@ export function validFlowStep(value:unknown):value is Step {
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
   const s=value as Record<string,unknown>;
   const keys=(...fields:string[])=>Object.keys(s).every(k=>k==='act'||fields.includes(k));
-  if(s.act==='capture')return keys();
+  if(s.act==='capture'||s.act==='reopen')return keys();
+  if(s.act==='motion')return keys('target','ms','minChanges')&&small(s.target)&&/^#[\p{L}\p{N}_-]+$/u.test(s.target)&&
+    Number.isInteger(s.ms)&&Number(s.ms)>=500&&Number(s.ms)<=2500&&
+    Number.isInteger(s.minChanges)&&Number(s.minChanges)>=2&&Number(s.minChanges)<=120;
+  if(s.act==='resize')return keys('width','height')&&Number.isInteger(s.width)&&Number(s.width)>=320&&Number(s.width)<=1920&&
+    Number.isInteger(s.height)&&Number(s.height)>=240&&Number(s.height)<=1200;
+  if(s.act==='assert')return keys('target','field','equals')&&small(s.target)&&!!s.target.trim()&&
+    ((['value','text'].includes(String(s.field))&&typeof s.field==='string'&&small(s.equals,320)&&!!s.equals.trim())||
+      (['visible','checked','focused'].includes(String(s.field))&&typeof s.field==='string'&&typeof s.equals==='boolean'));
   if(s.act==='wait')return keys('ms')&&Number.isInteger(s.ms)&&Number(s.ms)>=50&&Number(s.ms)<=2500;
   if(s.act==='key'&&s.holdMs!==undefined)return keys('value','holdMs')&&small(s.value)&&
     /^(?:Arrow(?:Left|Right|Up|Down)| |[a-zA-Z0-9])$/.test(s.value)&&
@@ -79,7 +93,17 @@ export function validFlowStep(value:unknown):value is Step {
 }
 function validFixtures(steps:Step[]){
   let bytes=0,canExport=false;
+  let afterInput=false,sampled=false;
+  const reopen=steps.findIndex(s=>s.act==='reopen');
+  if(reopen>=0&&(!reopen||!steps.slice(reopen+1).some(s=>s.act==='assert')||
+     steps.filter(s=>s.act==='reopen').length>1))return false;
   for(const step of steps){
+    if(step.act==='motion'){
+      if(!afterInput||sampled)return false;
+      sampled=true;
+    }
+    if(['key','click','doubleClick','drag','fill','select','hover','wheel'].includes(step.act))afterInput=true;
+    if(step.act==='reopen')afterInput=false;
     if(step.act==='click'||step.act==='doubleClick'||step.act==='key')canExport=true;
     if(step.act==='restoreExport'&&!canExport)return false;
     if(step.act==='importText'&&(bytes+=Buffer.byteLength(step.value))>4096)return false;
@@ -103,10 +127,12 @@ export function readFlows(text:string,methods:string[]=[]):UserFlow[] {
     Object.keys(f).every(k=>['goal','steps','readout'].includes(k))&&
     (f.readout===undefined||registeredMethod(f.readout,methods))&&
     Array.isArray(f.steps)&&f.steps.length>0&&f.steps.length<=12&&f.steps.every(validFlowStep)&&validFixtures(f.steps)&&usefulCaptures(f.steps)&&
-    f.steps.reduce((n:number,s:Step)=>n+(s.act==='wait'?s.ms:s.act==='key'?s.holdMs??0:0),0)<=6000).slice(0,4);
+    f.steps.reduce((n:number,s:Step)=>n+(s.act==='wait'||s.act==='motion'?s.ms:s.act==='key'?s.holdMs??0:0),0)<=6000).slice(0,4);
 }
 
 export const flowProtocol=[
+  '需要检查持续变化时，可在实际操作后插入一次 {"act":"motion","target":"#stage","ms":1200,"minChanges":3}。选择位置固定、无遮挡的可见容器。采样 500 至 2500 毫秒，要求 2 至 120 次区域画面变化。此数值只反映当前窗口实测变化，不能替代功能断言、导出回放或显示设备帧率。',
+  '根据原始需求给关键结果加入可观察断言，例如 {"act":"assert","target":"#result","field":"text","equals":"实际预期文字"}。仅在预期明确时使用。text、value 精确匹配非空字符串，focused、checked、visible 匹配布尔值。核实保存时在操作后插入一次 {"act":"reopen"}，宿主关闭旧窗口后重新打开同一入口，必须随后断言真实保存内容。resize 用 width 320 至 1920 和 height 240 至 1200 调整窗口。',
   '你是本地产品体验测试工程师。根据实际可见控件和用户目标设计最多四条高价值的操作路径，包含从输入到可见结果的主路径、关键边界或恢复、容易被忽略的交互。每条从全新页面开始。只返回 JSON {"flows":[{"goal":"操作和预期变化","steps":[{"act":"click","target":"标签"}]}]}。',
   'target 只允许唯一的控件文本、#id 或 @编号。后续弹出的控件可按真实标签定位。支持 click、doubleClick、hover、wheel（滚轮带非零整数 dy，负为上，绝对值至多 1200，可选 at:[x,y]），drag（from 和 to），fill、select（value 是字符串），key（value 为键名，方向键、单个字母、数字、空格可加 holdMs 连续按住 50 至 2500 毫秒），wait（只带 ms，50 至 2500），坐标是相对于目标的 0 至 1 比例。每条最多十二步，按住与等待总计不超过六秒。不要输出代码、地址或选择器。明确要求导出时可点本地应用的导出按钮，宿主会拦截下载。禁止提交对外表单、外部导航和文件操作。',
   'click 和 drag 可附 button（默认 left，另有 middle、right）与 modifiers（Shift、Control、Alt、Meta 组成的数组），只对当次操作生效。按应用实际交互核对多选、平移等行为。',
@@ -156,7 +182,8 @@ export function pageSurvey(steps:Step[]=[]) {
       input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
       input.dispatchEvent(new Event('change',{bubbles:true}));
     };
-    const trace=[];
+    const trace=globalThis.__frankPrior??[];
+    delete globalThis.__frankPrior;
     const role=e=>String(e.getAttribute('role')||e.type||e.tagName.toLowerCase()).slice(0,50);
     const state=e=>{
       const value={};
@@ -224,7 +251,7 @@ export function pageSurvey(steps:Step[]=[]) {
       }
     }
     async function* interact() {
-    for(const s of steps){
+    for(const s of steps.slice(trace.length)){
       const before=text();
       const prior=stateMap();
       const row={...s,ok:false};
@@ -236,7 +263,45 @@ export function pageSurvey(steps:Step[]=[]) {
           row.ok=true;
           continue;
         }
-        if(s.act==='wait')await sleep(s.ms);
+        if(s.act==='reopen'){
+          row.ok=true;
+          yield {act:'reopen',trace};
+          throw Error('window was not replaced');
+        }
+        if(s.act==='motion'){
+          const e=find(s.target);
+          const region=()=>{
+            if(!e||find(s.target)!==e||!shown(e)||guarded(e,restricted)||e.querySelector(restricted))
+              throw Error('motion region unavailable');
+            const r=e.getBoundingClientRect();
+            if(r.width<16||r.height<16||r.x<0||r.y<0||r.right>innerWidth||r.bottom>innerHeight)
+              throw Error('motion region outside viewport');
+            for(const x of [.1,.5,.9])for(const y of [.1,.5,.9]){
+              const hit=document.elementFromPoint(r.x+r.width*x,r.y+r.height*y);
+              if(!hit||!e.contains(hit))throw Error('motion region obscured');
+            }
+            return [r.x/innerWidth,r.y/innerHeight,r.right/innerWidth,r.bottom/innerHeight];
+          };
+          const box=region();
+          row.motion=yield {act:'motion',box,ms:s.ms};
+          if(JSON.stringify(box)!==JSON.stringify(region()))throw Error('motion region moved');
+          if(!row.motion?.frames)throw Error('no compositor frames observed');
+          if(row.motion.changes<s.minChanges)throw Error('insufficient regional updates');
+        }else if(s.act==='resize'){
+          yield {act:'resize',width:s.width,height:s.height};
+          await sleep(120);
+          if(innerWidth!==s.width||innerHeight!==s.height)throw Error('viewport size mismatch');
+        }else if(s.act==='assert'){
+          const e=find(s.target);
+          if(!e||guarded(e,restricted)||e.matches('script,style,iframe,object,embed,input[type="hidden"]'))
+            throw Error('unavailable assertion target');
+          if(s.field!=='visible'&&!shown(e))throw Error('target not visible');
+          const actual=s.field==='visible'?shown(e):s.field==='focused'?document.activeElement===e:
+            s.field==='checked'?e.checked:s.field==='text'?e.innerText?.trim():e.value;
+          if(!['boolean','string'].includes(typeof actual))throw Error('unavailable assertion property');
+          row.actual=typeof actual==='string'?actual.slice(0,340):actual;
+          if(actual!==s.equals)throw Error('observed value differs from expected');
+        }else if(s.act==='wait')await sleep(s.ms);
         else if(s.act==='importText')applyFixture(s.target,s,row);
         else if(s.act==='restoreExport')applyFixture(s.target,(yield {act:'restoreExport'}),row);
         else if(s.act==='key'){
@@ -405,8 +470,8 @@ export function describeWalk({flow,evidence}:WalkAttempt) {
     const {evalResult,readout}=JSON.parse(evidence.log);
     const survey=evalResult as Survey|undefined;
     if(!Array.isArray(survey?.trace))return result;
-    const observations=survey.trace.map(({ok,hit,visibleFraction,keyHit,keyRelease,heldMs,release,inputTrusted,format,bytes,notice,change,states})=>
-      ({ok,hit,visibleFraction,keyHit,keyRelease,heldMs,release,inputTrusted,format,bytes,notice,change,states}));
+    const observations=survey.trace.map(({ok,hit,visibleFraction,keyHit,keyRelease,heldMs,release,inputTrusted,format,bytes,notice,change,states,motion})=>
+      ({ok,hit,visibleFraction,keyHit,keyRelease,heldMs,release,inputTrusted,format,bytes,notice,change,states,motion}));
     return {...result,observations,readout};
   }catch{return result;}
 }
@@ -445,7 +510,7 @@ export function flowReport(probe:import('./headlessInspect').WebpageInspectResul
   const observed=evalResult as Survey|undefined;
   if(!observed?.controls)return JSON.stringify(facts);
   const {controls,body,omittedControls=0,omittedText=0,...survey}=observed;
-  const info={mode:facts.mode,readout:facts.readout,moments:moments?.map(({step,image})=>({step,image})),loaded:facts.loaded,exports:facts.exports,
+  const info={mode:facts.mode,accessibility:facts.accessibility,network:facts.network,readout:facts.readout,moments:moments?.map(({step,image})=>({step,image})),loaded:facts.loaded,exports:facts.exports,
     viewport:facts.viewport,image:facts.image,visualCheck:facts.visualCheck,evalError:facts.evalError,
     consoleErrors:facts.consoleErrors,consoleWarnings:facts.consoleWarnings,loadErrors:facts.loadErrors,
     pageErrors:facts.pageErrors,notFoundPaths:facts.notFoundPaths};

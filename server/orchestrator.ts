@@ -1,3 +1,7 @@
+import { watchControls } from './runControls';
+import type { SteeringInput } from '../src/types/runtime';
+import { hasChanges, inheritSteering, pendingChanges } from './steering';
+import { freeModel, FreeSession } from './freeChannel';
 import { nativeReading, networkScopeRepair, originInstruction, permissionRepair } from './projectIntake';
 import type { ResponseForm } from './protocol';
 import {publicReplay} from './replayChecks';
@@ -23,10 +27,12 @@ import {
     ALL_ACTION_SKILLS, requiredSkillsFor
 } from './scoring';
 import { propose, freezeRequirement, readingProtocol, inspectReading, readingRepairNote } from './alignment';
-import { explainIssues } from './contract';
+import { explainIssues, sameCheck } from './contract';
 import { requirementIntegrityOk } from './requirementHistory';
 import { isTerminal, newBoard, closePending } from './lifecycle';
 import { checkResume, interrupt, type ResumeRequest } from './recovery';
+import {applyProfile,validateProfile} from './runProfile';
+import {singleScope} from './singleControl';
 import { configuration as runtimeConfiguration } from './configuration';
 import { workspaceRevision } from './snapshots';
 import { randomUUID } from 'node:crypto';
@@ -40,21 +46,57 @@ import { planTask } from './planning';
 import { digest, type EventEntry } from './runStore';
 export type { PermissionResolution } from './routing';
 
+type TurnRequest={policy?:PermissionTierId;recovery?:ResumeRequest;upgrade?:boolean;coordinatorModelId?:string;confirm?:(error?:string)=>void};
+
 export class FrankensteinOrchestrator extends AgentRuntime {
   // Fixed-call evaluations can measure first-pass quality without retries.
   allowReadingRepair = true;
 
-  public async runTaskTurn(
-    taskId: string,
-    rawContent: string | TaskDecision,
-    request: { policy?: PermissionTierId; recovery?: ResumeRequest; upgrade?: boolean; coordinatorModelId?: string; confirm?: (error?: string) => void } = {},
-  ): Promise<TaskRecord | null> {
+  steerTask(taskId:string,change:SteeringInput) {
+    return this.db.runs.enqueue(taskId,change);
+  }
+
+  public async runTaskTurn(taskId:string, rawContent:string|TaskDecision, request:TurnRequest={}):Promise<TaskRecord|null> {
+    const saved=request.recovery && this.db.getTask(taskId);
+    let task:TaskRecord|null;
+    let admission=request.confirm;
+    if(saved?.runtime?.superseded && request.recovery){
+      const {seq,runId,turnCount,additionalCny,additionalMs,additionalTokens}=request.recovery;
+      if (!saved.runtime.recovery || saved.runtime.seq!==seq || saved.runtime.runId!==runId ||
+          saved.turnCount!==turnCount || additionalCny || additionalMs || additionalTokens){
+        admission?.('需求切换检查点已失效或包含额外预算');
+        return null;
+      }
+      task=saved;
+    }else{
+      task=await this.runVersion(taskId,rawContent,request);
+      admission=undefined;
+    }
+    while(task?.runtime?.superseded && task.runtime.recovery){
+      const changes=pendingChanges(this.db.runs,task.runtime.runId);
+      if(!changes.length)break;
+      const next=await this.runVersion(taskId,changes.at(-1)!.content,{
+        policy:task.runtime.policyOverride,coordinatorModelId:task.runtime.coordinatorId,confirm:admission
+      },changes);
+      if(!next||next.runtime?.runId===task.runtime.runId) return admission?null:task;
+      admission=undefined;
+      task=next;
+    }
+    return task;
+  }
+
+  private async runVersion(taskId:string,rawContent:string|TaskDecision,request:TurnRequest,changes?:SteeringInput[]):Promise<TaskRecord|null> {
     if (this.isTaskRunning(taskId)) return null;
     const task = this.db.getTask(taskId);
     if (!task || task.running) return null;
     task.workflowVersion = 2;
     const resume = request.recovery;
-    if (task.runtime?.recovery && !resume) {
+    if (changes && (!task.runtime?.superseded || !task.runtime.recovery || task.runtime.runId!==changes[0].runId ||
+        digest(changes)!==digest(pendingChanges(this.db.runs,task.runtime.runId)) || this.db.runs.unknown(task.runtime.runId).length)) {
+      request.confirm?.('补充指令或运行状态已变更，请重新核对');
+      return null;
+    }
+    if (task.runtime?.recovery && !resume && !changes) {
       request.confirm?.('请先核对并恢复或停止中断的任务');
       return null;
     }
@@ -75,9 +117,19 @@ export class FrankensteinOrchestrator extends AgentRuntime {
       return null;
     }
 
-    const requestedId = resume ? task.runtime?.coordinatorId || task.coordinatorModelId || undefined :
+    const freeOnly = this.engineOptions.channel==='hy4-free';
+    if (freeOnly) {
+      if (request.coordinatorModelId && request.coordinatorModelId!==freeModel ||
+          (resume||confirming) && task.runtime?.coordinatorId!==freeModel) {
+        request.confirm?.('仅允许 HY4 Flash 免费版，不能更换已开始试次的渠道');
+        return null;
+      }
+      task.coordinatorModelId=freeModel;
+      task.pendingCoordinatorModelId=null;
+    }
+    const requestedId = freeOnly ? freeModel : resume ? task.runtime?.coordinatorId || task.coordinatorModelId || undefined :
       request.coordinatorModelId ?? task.pendingCoordinatorModelId;
-    const chatModels = this.db.getModels().filter(isChatModel);
+    const chatModels = this.db.getModels().filter(m=>isChatModel(m)&&(!freeOnly||m.id===freeModel));
     if (requestedId != null) {
       const selected = chatModels.find(m => m.id === requestedId);
       const provider = selected && this.db.getProviders().find(p => p.id === selected.providerId);
@@ -100,7 +152,7 @@ export class FrankensteinOrchestrator extends AgentRuntime {
 
 
     const ts = nowTimeStr();
-    const nextTurn = task.turnCount + (resume ? 0 : 1);
+    const nextTurn = task.turnCount + (resume ? 0 : changes?.length??1);
     const settings = this.db.getSettings();
     if (request.policy !== undefined) {
       if (!isPermissionTier(request.policy)) {
@@ -115,8 +167,9 @@ export class FrankensteinOrchestrator extends AgentRuntime {
     const runs = this.db.runs;
     let restoredMemory: ReturnType<typeof this.db.knowledge.recallEntries> | undefined;
     const independent = task.runtime?.state === 'Completed' && independentRequest(content);
-    const previous = pending && !pending.confirmed && pending.workspace === workspacePath ? pending.request : '';
-    const spec = resume ? content : previous ? previous + clarificationBoundary + content : content;
+    const previous = !changes && pending && !pending.confirmed && pending.workspace === workspacePath ? pending.request : '';
+    const spec = changes ? [task.runtime!.originalRequest,...changes.map(c=>c.content)].join(clarificationBoundary)
+      : resume ? content : previous ? previous + clarificationBoundary + content : content;
     const confirmedRequest = confirming && pending ? pending.request : spec;
     const inventory = new WorkspaceInventory();
     try {
@@ -124,8 +177,14 @@ export class FrankensteinOrchestrator extends AgentRuntime {
           settings.activePermissionTier !== task.runtime.policyOverride)
         throw new RunFailure('requirement', '本次命令行权限为 ' + task.runtime.policyOverride + '，请先将工作台调为相同级别再确认或恢复');
       const revision = workspaceRevision(workspacePath, inventory.record);
-      const profile = this.projectStrategy(workspacePath,chatModels);
-      const configuration = () => runtimeConfiguration(this.db, task, undefined, profile);
+      const experiment=validateProfile(this.engineOptions.profile);
+      if((resume||changes||confirming)&&digest(task.runtime?.profile??null)!==digest(experiment??null))
+        throw new RunFailure('conflict','运行组已变更，不能沿用原检查点');
+      const profile = applyProfile(experiment,this.projectStrategy(workspacePath,chatModels));
+      const configuration = () => runtimeConfiguration(this.db, task, this.getRigSlots(), profile);
+      if(changes && (task.runtime?.configuration!==configuration() || task.runtime?.workspace!==workspacePath ||
+         task.runtime.workspaceRevision!==revision || task.runtime.tier!==settings.activePermissionTier))
+        throw new RunFailure('conflict','需求换版前模型、权限或工作区发生变化，保留检查点');
       if (resume) {
         if (task.runtime?.requirement) restoredMemory = this.db.knowledge.restoreRecall(task, runs);
         const board = task.runtime!;
@@ -177,11 +236,13 @@ export class FrankensteinOrchestrator extends AgentRuntime {
         task.runtime!.workspaceRevision = revision;
         task.runtime!.startedAt = new Date().toISOString();
       } else {
-        if (task.runtime && !isTerminal(task.runtime.state))
+        if (!changes && task.runtime && !isTerminal(task.runtime.state))
           runs.record(task, 'RequirementInvalidated', '用户更新需求，旧候选及证据失效', { next: 'Cancelled' });
         const prior = task.runtime?.workspace === workspacePath
           ? task.runtime?.requirement?.version ?? task.runtime?.basedOnVersion : undefined;
+        const superseded=task.runtime;
         task.runtime = newBoard(task, spec, workspacePath, revision);
+        if(changes&&superseded)inheritSteering(runs,task.runtime,superseded,changes);
         task.runtime.basedOnVersion = prior;
         task.alignment = undefined;
         task.delivery = undefined;
@@ -190,9 +251,10 @@ export class FrankensteinOrchestrator extends AgentRuntime {
         task.brief.openQuestions = [];
       }
       if (!resume && (!confirming || request.policy)) task.runtime!.policyOverride = request.policy;
+      task.runtime!.profile=experiment;
       task.runtime!.strategyProfile = profile;
       task.runtime!.configuration = configuration();
-      task.runtime!.coordinatorId = requestedId || task.coordinatorModelId || this.db.getRigSlots().head.modelId || undefined;
+      task.runtime!.coordinatorId = requestedId || task.coordinatorModelId || this.getRigSlots().head.modelId || undefined;
       task.runtime!.tier = settings.activePermissionTier;
     } catch (err) {
       request.confirm?.(this.vault.redact(String(err)));
@@ -212,7 +274,10 @@ export class FrankensteinOrchestrator extends AgentRuntime {
     task.turnCount = nextTurn;
     task.running = true;
 
-    if (!resume) task.stream = [
+    if(changes){
+      for(const c of changes) task.stream.push({id:'steer-'+c.runId+'-'+c.key,seq:task.stream.length+1,kind:'user',
+        timestamp:ts,content:c.content});
+    } else if (!resume) task.stream = [
       ...task.stream,
       {
         id: `m-user-${Date.now()}`,
@@ -233,9 +298,13 @@ export class FrankensteinOrchestrator extends AgentRuntime {
         runs.record(updated, 'StateChanged', '继续执行', { next: board.resumeState });
       this.persistAndPushTask(updated);
     });
+    run.checkInstructions=()=>{
+      if(hasChanges(runs,task.runtime!.runId))throw new RunFailure('conflict','已接收用户补充，需要切换需求版本');
+    };
     run.rules = structuredClone(this.db.getPolicyRules());
     const { signal } = run.controller;
     this.activeRuns.set(taskId, run);
+    const unwatch=watchControls(runs,run);
     try {
       if (!resume && confirming && pending) {
         pending.confirmed = true;
@@ -255,7 +324,12 @@ export class FrankensteinOrchestrator extends AgentRuntime {
 
       const head = this.getSlotModelAndProvider('head', requestedId ?? task.coordinatorModelId, task);
       if (head.provider.protocol==='local-cli') throw new RunFailure('model', '隔离流程需要 API 主控，请在模型配置中调整。');
-      const originalSlots = structuredClone(this.db.getRigSlots());
+      if(freeOnly) {
+        const binding=task.runtime!.channel??={model:freeModel,endpoint:head.provider.baseUrl.replace(/\/$/,''),receipts:[]};
+        run.free=new FreeSession(head.provider,binding,()=>this.vault.getSecret(head.provider.apiKeyRef),
+          this.engineOptions.transport,()=>runs.lastUnconfirmedModel(freeModel));
+      }
+      const originalSlots = structuredClone(this.getRigSlots());
       const sharedModel = pinnedSingleModel(originalSlots,head.model.id);
       const providers = this.db.getProviders();
       const rawScores = this.routingScores(task);
@@ -415,12 +489,17 @@ export class FrankensteinOrchestrator extends AgentRuntime {
       const entryKey='entry/initial';
       const firstText=!confirming&&!switching&&!previous&&(
         resume ? runs.get<string>(runId,entryKey)===digest(spec) :
-        typeof rawContent==='string'&&(!prior||independent));
+        typeof rawContent==='string'&&(!prior||independent||!!changes));
       if (firstText&&!resume) runs.put(runId,entryKey,digest(spec));
       const firstWorkspaceTurn=firstText&&!board.executionPath&&
         !this.competitionObjective?.(task)&&!prefersTimedCompetition(spec)&&
         head.model.capabilities.toolCalls;
-      if (firstWorkspaceTurn) {
+      if(board.profile?.arm==='single'&&!board.executionPath){
+        if(!firstWorkspaceTurn||!board.profile.scope||changes||!executorCandidatePool.some(m=>m.id===head.model.id)||
+           !sharedModel||task.mode!=='frankenstein'||this.isolatedCommand?.projectCheck)
+          throw new RunFailure('requirement','单会话组仅接受固定模型、公开测试和初始任务');
+        startSolo(this,task,singleScope(board.profile.scope,spec,workspacePath),[]);
+      }else if (firstWorkspaceTurn) {
         const soloEligible=(!isSlotPinned(task, originalSlots.right_arm)||sharedModel)&&
           executorCandidatePool.some(m=>m.id===head.model.id);
         const deferReads=requiresReadChoice(spec);
@@ -458,7 +537,7 @@ export class FrankensteinOrchestrator extends AgentRuntime {
           runs.put(runId,'workspaceAction',choice);
         }
         if (scope) {
-          if (board.configuration!==runtimeConfiguration(this.db,task,undefined,board.strategyProfile))
+          if (board.configuration!==runtimeConfiguration(this.db,task,this.getRigSlots(),board.strategyProfile))
             throw new RunFailure('conflict','执行配置已变更，请重新核对权限和分工');
           memory = scope.targets.length ? this.db.knowledge.recallEntries(workspacePath,task) : [];
           startSolo(this,task,scope,memory);
@@ -620,18 +699,21 @@ export class FrankensteinOrchestrator extends AgentRuntime {
         propose(proposal,spec,normalized?prepared:drafts,nowTimeStr(),selection,registeredOutputs);
         // Reconciliation merges complementary details, but a union of
         // conflicting edit scopes does not constitute dual approval.
-        const writeSets=(normalized?prepared:drafts).map(text=>{
+        const checkedRows=(normalized?prepared:drafts).map(text=>{
           const check=inspectReading(text,workspacePath);
-          if(!check.ok)return;
-          return [...new Set(check.reading.acceptance.flatMap(row=>
-            row.checks.flatMap(k=>k.kind==='diff'?[k.target+'#'+(k.operation??'change')]:[])))].sort();
+          return check.ok?check.reading.acceptance.flatMap(row=>row.checks):undefined;
         });
+        const writeSets=checkedRows.map(rows=>rows&&[...new Set(rows.flatMap(k=>
+          k.kind==='diff'?[k.target+'#'+(k.operation??'change')]:[]))].sort());
+        // Compare full probe values independently of the merged criterion
+        // text. Two readers may describe one goal but propose different tests.
+        const agreedProbes=checkedRows[0]?.filter(c=>c.kind==='assertion'&&checkedRows[1]?.some(other=>sameCheck(c,other)));
         const targetsForProject=writeSets.map(set=>set?.map(item=>item.slice(0,item.lastIndexOf('#'))));
-        const authorizedProject=project&&(!choice||choice.action==='project'||choice.action==='edit')&&firstText&&!prior&&
+        const authorizedProject=project&&(!choice||choice.action==='project'||choice.action==='edit')&&firstText&&(!prior||!!changes)&&
           (assistant.model.modelId!==head.model.modelId||sharedModel)&&!!targetsForProject[0]&&!!targetsForProject[1]&&
           digest(targetsForProject[0])===digest(targetsForProject[1])&&
           (!mixed||digest(writeSets[0])===digest(writeSets[1]))&&
-          automaticProject(proposal,inventory.rules,targetsForProject[0],checkVersion,local.complete?local.files:[],fromGuide,choice);
+          automaticProject(proposal,inventory.rules,targetsForProject[0],checkVersion,local.complete?local.files:[],fromGuide,choice,agreedProbes);
         const editProject=authorizedProject&&!mixed&&targetsForProject[0]!.every(file=>local.files.includes(file));
         const freshProject=authorizedProject&&!mixed&&!editProject;
         const proceed=authorizedProject || automatic && digest(writeSets[0])===digest(writeSets[1]) &&
@@ -652,7 +734,7 @@ export class FrankensteinOrchestrator extends AgentRuntime {
           this.persistAndPushTask(task);
           return task;
         }
-        if (board.configuration !== runtimeConfiguration(this.db,task,undefined,board.strategyProfile))
+        if (board.configuration !== runtimeConfiguration(this.db,task,this.getRigSlots(),board.strategyProfile))
           throw new RunFailure('conflict','执行配置已变更，请重新核对权限和分工');
         const targets = [...new Set(task.brief.acceptanceCriteria.flatMap(c =>
           c.checks?.flatMap(k=>k.kind==='diff'?[k.target]:[]) ?? []))];
@@ -723,6 +805,15 @@ export class FrankensteinOrchestrator extends AgentRuntime {
       });
     } catch (err) {
       if (signal.aborted) return task;
+      const superseded=task.runtime!;
+      if(hasChanges(runs,superseded.runId)&&!runs.unknown(superseded.runId).length&&!isTerminal(superseded.state)){
+        closePending(task,'收到需求更新');
+        superseded.superseded=true;
+        superseded.recovery={reason:'已收到需求补充，保留已接收的工作，等待切换到新版本',unresolved:[],previousState:superseded.state};
+        runs.record(task,'RequirementInvalidated','收到补充，停止旧版本发布并保留已接收补丁',{next:'Paused'});
+        this.persistAndPushTask(task);
+        return task;
+      }
       const msg = this.vault.redact(err instanceof Error ? err.message : String(err));
       request.confirm?.(msg);
       for (const item of task.stream) {
@@ -772,6 +863,7 @@ export class FrankensteinOrchestrator extends AgentRuntime {
       } finally {
         this.taskApprovedCommands.delete(taskId);
         this.activeRuns.delete(taskId);
+        unwatch();
         run.finish();
         if (!this.hasRunningTasks()) this.resetRigIdle();
       }

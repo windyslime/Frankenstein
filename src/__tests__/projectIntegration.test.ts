@@ -201,3 +201,103 @@ it('can start with a verified failure of these exact bytes and still checks all 
     expect(read(result)).toBe('v1');
   }
 });
+
+it.each([
+  ['no observable gain',['save'],undefined,'v0'],
+  ['drops a working path',['reload'],throughput(50),'v0'],
+  ['keeps the previous path and adds a verified assertion',['save','reload'],undefined,'v1'],
+] as const)('preserves the best usable tree if an optional change %s',async(_why,second,measurement,expected)=>{
+  const {options}=fixture();
+  const decisions:{selected:boolean;reason:string}[]=[];
+  const best=await refineBuild({...options,rounds:1,observe:async (_candidate,i)=>({
+    failures:0,blocking:0,reviewed:true,feedback:i?'':'check persistence',
+    observations:i?[...second]:['save'],measurement:i?measurement:measurement&&throughput(10),
+  }),decide:row=>decisions.push(row)});
+  expect(read(best)).toBe(expected);
+  expect(decisions.at(-1)?.selected).toBe(expected==='v1');
+  expect(decisions.at(-1)?.reason).toBeTruthy();
+});
+
+it('keeps the usable version when a later review sees less but reports fewer issues',async()=>{
+  const {options}=fixture();
+  const result=await refineBuild({...options,rounds:1,observe:async (_c,i)=>({
+    failures:0,blocking:0,reviewed:!i,feedback:'test an option',
+    observations:i?['saved']:['saved','restored']
+  })});
+  expect(read(result)).toBe('v0');
+});
+
+it('requires complete state observations and a controlled measurement before counting a gain',async()=>{
+  const {gainEvidence,firstUse}=await import('../../server/refinementEvidence');
+  const {measureSeries}=await import('../../server/performanceSeries');
+  const {digest}=await import('../../server/runStore');
+  const {createHash}=await import('node:crypto');
+  const p={file:'app.js',kind:'performance' as const,command:'node app.js',maxMs:50,expectedOutput:'yes',
+    statistic:'median' as const,samples:3,warmups:1};
+  const result=await measureSeries(p,async i=>({exitCode:0,elapsed:[5,18,7,12][i],rss:10000,
+    output:createHash('sha256').update('yes').digest('hex')}));
+  const run={id:'E1',...result};
+  const row={id:'E2',kind:'browser' as const,ok:true,entry:'main.html',label:'open',log:'The saved value',
+    observation:{flowComplete:true,assertions:[{scenario:digest('save'),step:3,expected:'2',actual:'2',passed:true}]}};
+  const material=[row,run,{...row,id:'E3',kind:'diff' as const,log:'internal source'}];
+  const gain=gainEvidence(material,[p]);
+  expect(gain.observations).toEqual([digest('save')]);
+  expect(gain.measurement).toMatchObject({samples:3,direction:'min',value:12});
+  expect(gainEvidence([run],[{...p,expectedOutput:'no'}]).measurement).toBeUndefined();
+  expect(gainEvidence([{...row,observation:{...row.observation,flowComplete:false}}],[]).observations).toEqual([]);
+  expect(firstUse(material).map(r=>r.id)).toEqual(['E2','E1']);
+});
+
+it('requires an exact observed transition in the same command and installation',async()=>{
+  const {recheckOutputs}=await import('../../server/refinementEvidence');
+  const probe=recheckOutputs();
+  const issue={files:['one.js'],level:'important' as const,evidence:'negative value',action:'normalize',test:'verify',
+    recheck:{command:'node --test',before:'count=-2',after:'count=0'}};
+  const a={id:'E2',kind:'command' as const,command:'node --test',install:'locked',exitCode:0,ok:true,label:'checks',log:'count=-2'};
+  const b={...a,log:'count=0'};
+  expect(probe([b],[])).toEqual([]);
+  expect(probe([a],[issue])).toEqual([]);
+  for(const fake of [{...b,truncated:true},{...b,blocked:true},{...b,log:'count=02'},
+    {...b,log:'count=0\ncount=-2'},{...b,install:'changed'},{...b,command:'node one.js'},{...b,ok:false}])
+    expect(probe([fake],[])).toEqual([]);
+  expect(probe([b],[])).toHaveLength(1);
+  expect(probe([a],[])).toEqual([]);
+  expect(readFindings(JSON.stringify({issues:[issue]}),['one.js'])).toEqual([issue]);
+});
+
+it('keeps repairing a merged project while real failed requirements fall and finish time is reserved',async()=>{
+  const {options,inspected}=fixture();
+  const result=await refineBuild({...options,rounds:undefined,observe:async(c,i)=>{
+    inspected.push(read(c));
+    return {failures:Math.max(0,7-i),feedback:i<7?'new failing behavior':'',blocking:0};
+  }});
+  expect(inspected).toEqual(Array.from({length:8},(_,i)=>'v'+i));
+  expect(read(result)).toBe('v7');
+  const cutoff=await refineBuild({...options,rounds:undefined,
+    admit:(_stage,i)=>i<=3,observe:async(_c,i)=>({failures:10-i,blocking:0,feedback:'next confirmed failure'})});
+  expect(read(cutoff)).toBe('v3');
+});
+
+it('does not spend remaining time changing bytes for the same failure or for an unmeasured preference',async()=>{
+  for(const failures of [0,1]){
+    const {options,inspected}=fixture();
+    const result=await refineBuild({...options,rounds:undefined,admit:(_stage,i)=>i<=10,
+      observe:async(c,i)=>{
+        inspected.push(read(c));
+        return {failures,feedback:'new wording '+i,blocking:0,reviewed:true};
+      }});
+    expect(inspected).toEqual(failures?['v0','v1','v2']:['v0','v1']);
+    expect(read(result)).toBe('v0');
+  }
+});
+
+it('takes newly exposed failures to their owning module but does not chase changing line numbers',async()=>{
+  const {options,inspected}=fixture();
+  const result=await refineBuild({...options,rounds:undefined,admit:(_stage,i)=>i<=12,
+    observe:async(c,i)=>{
+      inspected.push(read(c));
+      return {failures:1,feedback:'changed trace at '+i,blocking:0,sites:[i<2?'first.js':'next.js']};
+    }});
+  expect(inspected).toEqual(['v0','v1','v2','v3','v4']);
+  expect(read(result)).toBe('v0');
+});

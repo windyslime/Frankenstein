@@ -17,7 +17,7 @@ export const CONSTRAINT_VALUES = ['permitted', 'forbidden', 'unknown'] as const;
 export const READING_FIELDS = ['schemaVersion', 'what', 'why', 'how', 'restrictions', 'preferences', 'constraints', 'routing', 'acceptance', 'remember', 'question', 'note'] as const;
 export const ROUTING_FIELDS = ['providerId', 'excludedExecutorIds', 'assignments', 'requiredSkills', 'mode', 'highRisk', 'continuation'] as const;
 export const CHECK_KINDS = ['diff', 'document', 'workflow', 'history', 'command', 'browser', 'replay', 'assertion'] as const;
-export const PROBE_KINDS = ['json', 'data', 'spatial', 'api', 'performance', 'viewport', 'interaction', 'desktop'] as const;
+export const PROBE_KINDS = ['json', 'data', 'spatial', 'api', 'fullstack', 'performance', 'viewport', 'interaction', 'desktop'] as const;
 export const DIFF_OPERATIONS = ['create', 'modify', 'change'] as const;
 export const API_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
 export const PROBE_RELATIONS = ['above', 'separated', 'contains'] as const;
@@ -53,8 +53,9 @@ export const PROBE_FIELDS: Record<ProbeKind, readonly string[]> = {
   json: [],
   data: ['pointer', 'expected'],
   spatial: ['left', 'right', 'relation'],
-  api: ['method', 'url', 'body', 'status', 'pointer', 'expected', 'maxMs', 'comparison'],
-  performance: ['command', 'maxMs', 'comparison'],
+  api: ['next','method', 'url', 'body', 'status', 'pointer', 'expected', 'maxMs', 'comparison'],
+  fullstack: ['width','height','handler','url','input','click','target','value','beforeText','text','pointer','status'],
+  performance: ['command', 'maxMs', 'comparison','samples','warmups','statistic','maxRssMiB','expectedOutput'],
   viewport: ['width', 'height', 'target', 'click', 'input', 'value', 'text', 'beforeText', 'repeatText', 'separateFrom'],
   interaction: ['width', 'height', 'target', 'click', 'input', 'value', 'text', 'beforeText', 'repeatText', 'separateFrom'],
   desktop: ['width', 'height', 'target', 'click', 'input', 'value', 'text', 'beforeText', 'repeatText', 'separateFrom'],
@@ -84,9 +85,37 @@ export type Bounds3D = { min: [number,number,number]; max: [number,number,number
 export const VIEWPORT_LIMITS = { minWidth: 320, maxWidth: 3840, minHeight: 240, maxHeight: 2160 } as const;
 export const validPlaybackRate = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
 type Dimensions = { width: number; height: number };
+export interface ApiRequest {
+  method:ApiMethod;
+  url:string;
+  status:number;
+  body?:string;
+  pointer?:string;
+  expected?:JsonValue;
+  maxMs?:number;
+  comparison?:TimingComparison;
+  restart?:true;
+  concurrent?:true;
+}
+export type ApiObservation={stage:number;status:number;actualMs:number;actual?:JsonValue};
+export interface ProcessSeries {
+  samples:number[];
+  rssBytes:number[];
+  warmups:number;
+  median:number;
+  p95:number;
+  outputDigest:string;
+  hardware:string;
+  method:'darwin-process-v1';
+}
 export interface Observation {
+  roundTrip?:{post?:number;reload?:number;sent:boolean;readBack:boolean;changedRead:boolean};
+  series?:ProcessSeries;
+  responses?:ApiObservation[];
   /** Operation dispatch only. A completed path does not certify the outcome. */
   flowComplete?:boolean;
+  assertions?:{step:number;passed:boolean;expected:string|boolean;actual?:string|boolean;scenario?:string}[];
+  negativeControl?:{kind:'clearStorage'|'wrongResult';detected:boolean;scenario:string;failedAt?:number;observation:string};
   publicExamples?:number;
   jsonValid?: boolean;
   left?: Bounds3D;
@@ -110,9 +139,12 @@ export type ProbeSpec = { file: string } & (
   | { kind: 'json' }
   | { kind: 'data'; pointer: string; expected: JsonValue }
   | { kind: 'spatial'; left: string; right: string; relation: ProbeRelation }
-  | { kind: 'api'; url: string; method: ApiMethod;
+  | { kind: 'api'; next?:ApiRequest[]; url: string; method: ApiMethod;
       body?: string; status: number; pointer?: string; expected?: JsonValue; maxMs?: number; comparison?: TimingComparison }
-  | { kind: 'performance'; command: string; maxMs: number; comparison?: TimingComparison }
+  | { kind:'fullstack'; width:number; height:number; handler:string; url:string;
+      input:string; click:string; target:string; value:string; beforeText:string; text:string; pointer:string; status:number }
+  | { kind: 'performance'; command: string; maxMs: number; comparison?: TimingComparison;
+      samples?:number; warmups?:number; statistic?:'median'|'p95'; maxRssMiB?:number; expectedOutput?:string }
   | { kind: 'viewport' | 'interaction' | 'desktop'; width: number; height: number; target: string;
       click?: string; input?: string; value?: string; text?: string; beforeText?: string;
       repeatText?: string; separateFrom?: string }

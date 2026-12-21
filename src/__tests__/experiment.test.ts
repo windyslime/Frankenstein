@@ -12,6 +12,7 @@ import { controlReads, grade } from '../../scripts/evaluation/grader';
 import { metrics } from '../../scripts/evaluation/report';
 import { diagnostics } from '../../scripts/evaluation/cases';
 import { fingerprint } from '../../scripts/evaluation/integrity';
+import * as legacy from '../../scripts/legacyModels';
 
 const pack: Pack = {
   cases:[{id:'simple',domain:'requirements',request:'将 x 设为 45 并保存为 answer.json 文件。',
@@ -54,12 +55,23 @@ beforeEach(async()=>{
     });
   });
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  // Exercise the historical grader with this test's own HTTP fixture only.
+  // There is no environment flag to re-enable the retired production runner.
+  const chat='http://127.0.0.1:'+(server.address() as AddressInfo).port+'/v1/chat/completions';
+  const send=globalThis.fetch;
+  vi.stubGlobal('fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
+    if(String(input)!==chat||!String(init?.body).includes('"model":"unit-'))throw Error('non-fixture request');
+    return send(input,{...init,redirect:'error'});
+  });
+  vi.spyOn(legacy,'retiredDispatch').mockImplementation(()=>{});
   const pin=(id:string):Pin=>({id,model:'unit-'+id,provider:'lab',version:'v1',protocol:'openai-compatible',
     baseUrl:'http://127.0.0.1:'+(server.address() as AddressInfo).port+'/v1',env:'FRANK_EVAL_KEY_TEST',context:65536,
     concurrency:2,prices:[1,1,3],vision:false});
   config={tracks:['A'],conditions:{'same-cost':budget},models:[pin('first')],repeats:1,roles:{primary:'first'},memory:[]};
 });
 afterEach(async()=>{
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   await new Promise<void>(resolve=>server.close(()=>resolve()));
   fs.rmSync(root,{recursive:true,force:true});

@@ -268,3 +268,39 @@ it('uses a short review cycle only for a closed, small, non-visual change with o
   checks.push({kind:'browser',target:'index.html'});
   expect(shortProject(project,base,refs,false)).toBe(false);
 });
+
+it('admits two bounded same-model seats only with headroom left after previous calls',()=>{
+  const {task}=fixture();
+  const a={...INITIAL_MODELS[0],maxConcurrency:4,inputPricePer1M:0,outputPricePer1M:0,cachedInputPricePer1M:0,
+    maxOutputTokens:64000};
+  task.preferences={tokenLimit:100000};
+  task.ledger=[{type:'usage',tokens:7000,estimatedInput:6500} as TaskRecord['ledger'][number]];
+  expect(graphCapacity(task,a,a).workers).toBe(2);
+  expect(graphCapacity(task,a,a,1).workers).toBe(1);
+  expect(graphCapacity(task,a,{...a,maxConcurrency:1}).workers).toBe(1);
+  expect(graphCapacity(task,a,{...a,outputPricePer1M:1}).workers).toBe(1);
+  task.ledger[0].tokens=50000;
+  expect(graphCapacity(task,a,a).workers).toBe(1);
+});
+
+it('auto-admits only independent identical assertions over agreed outputs and matching permissions',()=>{
+  const {task}=fixture();
+  const row=task.brief.acceptanceCriteria[0];
+  const probe={kind:'fullstack',file:'index.html',width:800,height:560,handler:'save.mjs',url:'/api/entry',
+    input:'#draft',click:'#commit',target:'#out',value:'SK71',beforeText:'Nothing',text:'Stored SK71',pointer:'/name',status:201} as const;
+  const check={kind:'assertion' as const,probe};
+  row.checks!.push({...check,id:'K3'},{kind:'diff',target:probe.handler,id:'K4',operation:'create'});
+  const entries=[probe.file,probe.handler];
+  const approved=()=>automaticProject(task,[],entries,undefined,[],false,undefined,[check]);
+  expect(approved()).toBe(false);
+  task.alignment!.constraints!.commands='permitted';
+  expect(approved()).toBe(true);
+  expect(automaticProject(task,[],entries)).toBe(false);
+  expect(automaticProject(task,[],entries,undefined,[],false,undefined,[{...check,probe:{...probe,status:202}}])).toBe(false);
+  task.alignment!.constraints!.browser='forbidden';
+  expect(approved()).toBe(false);
+  task.alignment!.constraints!.browser='permitted';
+  row.checks!.pop();
+  entries.pop();
+  expect(approved()).toBe(false);
+});

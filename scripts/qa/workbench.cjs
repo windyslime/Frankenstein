@@ -7,7 +7,7 @@ if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error('Expected test ser
 app.setPath('userData', process.argv[3]);
 app.commandLine.appendSwitch('disable-background-networking');
 
-async function interact(phase) {
+async function interact(phase,endpoint) {
   const findText = (selector, value) => [...document.querySelectorAll(selector)].find(node => node.textContent.includes(value));
   const find = selector => document.querySelector(selector);
   const waitFor = async (condition, description) => {
@@ -52,7 +52,46 @@ async function interact(phase) {
     if (local && (!verdict.includes('工作区未改动') || /已选用|已保留选中版本|仅预览|已保存候选/.test(verdict)))
       throw new Error('Local test run should not claim a delivery');
   };
-  if (phase === 'autonomy') {
+  const enter=async(selector,text)=>{
+    const el=await waitFor(()=>find(selector),selector);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,text);
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  if(phase==='onboard'){
+    if(!/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(endpoint))throw Error('Expected a local fixture');
+    await waitFor(()=>findText('main','HY4 Flash'),'pinned welcome');
+    await click('main button','添加服务商');
+    await enter('#np-url',endpoint);
+    if(find('#np-name').value!=='WorkBuddy')throw Error('missing pinned gateway');
+    await click('button[type=submit]','保存');
+    await click('button','设置密钥');
+    await enter('input[aria-label="输入 WorkBuddy API Key"]','cli-synthetic-fixture-only');
+    await click('button[type=submit]','保存');
+    await waitFor(()=>findText('button','更新密钥'),'saved local secret');
+    await click('button','核对免费条件');
+    await waitFor(()=>document.body.innerText.includes('本地免费条件通过'),'local billing snapshot');
+    await click('button','同步模型');
+    await waitFor(()=>document.body.innerText.includes('hy4flash-free'),'only the free catalog entry');
+    const budget=find('input[aria-label="hy4flash-free角色上下文预算"]');
+    if(!budget||budget.value!=='300000'||budget.max!=='300000'||!budget.validity.valid)
+      throw Error('Role context was not bounded to the active gateway window');
+    if(document.body.innerText.includes('not-allowed'))throw Error('Unexpected model in the catalog');
+  }else if(phase==='publish'){
+    await click('button[aria-label="会话"]');
+    await click('button[aria-label="新建会话"]');
+    await enter('input[aria-label="新会话标题"]','配置核对');
+    await click('form.session-create-form button[type=submit]');
+    await waitFor(()=>findText('h1','配置核对'),'new conversation');
+    await sendTask('把 ui.json 里的 tabs 从 2 改为 4，保留其他字段。');
+    await waitFor(()=>findText('[aria-label="验收证据"]','ui.json')?.textContent.includes('已选用'),'delivered');
+    await click('button[aria-label="任务详情与记录"]');
+    await click('[role="tab"]','需求');
+    await click('summary','逐项验收');
+    await click('summary','已验证通过');
+    await waitFor(()=>findText('[aria-label="运行概况"]','ui.json'),'requirement and evidence');
+    await waitFor(()=>findText('[aria-label="运行概况"]','已核实 1 次零扣费'),'billing receipt');
+    if(/预计剩余|预算 ¥/.test(document.body.innerText))throw Error('Free channel still offers paid credit');
+  }else if (phase === 'autonomy') {
     await click('button', '暂时跳过');
     await click('button[aria-label="会话"]');
     await waitFor(() => findText('h1', '本地规则验收'), 'execution session');
@@ -119,15 +158,17 @@ app.whenReady().then(async () => {
   wc.session.webRequest.onBeforeRequest((request, done) => done({ cancel: !request.url.startsWith(url + '/') && !request.url.startsWith('data:') }));
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   await win.loadURL(url);
-  const phases = process.argv[5] === 'autonomy' ? ['autonomy', 'rerun'] : ['startup', 'compact'];
+  const phases = process.argv[5] === 'onboard' ? ['onboard','publish'] :
+    process.argv[5] === 'autonomy' ? ['autonomy', 'rerun'] : ['startup', 'compact'];
   for (const phase of phases) {
     if (phase === 'compact') win.setContentSize(864, 660);
-    console.log(JSON.stringify(await wc.executeJavaScript('(' + interact.toString() + ')(' + JSON.stringify(phase) + ')')));
+    console.log(JSON.stringify(await wc.executeJavaScript('(' + interact.toString() + ')(...'+JSON.stringify([phase,process.argv[6]])+')')));
     if (process.argv[4]) {
       // The DOM can already contain the verdict while capturePage still sees
       // the previous compositor frame from the running task.
       await wc.executeJavaScript('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
-      fs.writeFileSync(path.join(process.argv[4], phase + '.png'), (await wc.capturePage()).toPNG());
+      fs.mkdirSync(process.argv[4],{recursive:true});
+      fs.writeFileSync(path.join(process.argv[4], phase + '.png'), (await wc.capturePage()).toPNG(),{flag:'wx'});
     }
   }
   win.destroy();

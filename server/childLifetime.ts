@@ -1,4 +1,13 @@
 import { execFileSync, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
+
+// dyld resolves Electron Framework from a sibling directory of MacOS.
+// Do not grant access to Resources, profiles or the containing project.
+export function runtimeLibraries(executable:string) {
+  const bin=path.dirname(executable);
+  return process.platform==='darwin'&&process.versions.electron&&path.basename(bin)==='MacOS'
+    ? [path.join(path.dirname(bin),'Frameworks')] : [];
+}
 
 // On POSIX each executor gets a separate process group so that stopping the
 // shell also stops the command it launched. Callers await 'close' for exit.

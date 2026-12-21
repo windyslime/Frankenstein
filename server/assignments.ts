@@ -41,7 +41,7 @@ export function applySlotAssignmentList(this: AgentRuntime,
   // Only a frozen user choice can change the shared rig. Planner suggestions
   // are task-scoped even if their reason mentions a global change.
   const confirmed = task.runtime?.requirement?.routing?.assignments ?? [];
-  const slots = this.db.getRigSlots();
+  const slots = this.getRigSlots();
   const models = this.db.getModels();
   const rawScores = this.routingScores(task);
   const resolvedChanges: {

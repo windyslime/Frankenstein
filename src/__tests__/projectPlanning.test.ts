@@ -125,3 +125,48 @@ it('still stops on an unresolved hazard in the approved plan and does not overwr
   expect(f.saved.get('corrected-brief')).toBe(before);
   expect(f.saved.get('review-after-failure')).toBeUndefined();
 });
+
+it('reviews split assignments before dispatch, restores the approved shape, preserves unaffected work and can merge it back',async()=>{
+  const f=fixture([]);
+  const original=f.nodes()[0];
+  const seed={...original,files:['app.js','view.js']};
+  const a={...original,id:'data',budgetCny:1,contract:'open(event)'};
+  const b={...original,id:'view',budgetCny:1,files:['view.js'],dependencies:['data']};
+  const responses=[concern,{instruction:'separate the two existing files',replacement:[a,b]},ok];
+  const use=fixture(responses);
+  use.board.nodes=[seed];
+  await use.review();
+  expect(use.board.nodes.map(n=>n.id)).toEqual(['data','view']);
+  use.board.nodes=[seed];
+  await use.review();
+  expect(use.board.nodes.map(n=>n.id)).toEqual(['data','view']);
+  expect(use.issued).toHaveLength(3);
+  const {reshapeGraph}=await import('../../server/graphChange');
+  const stationary={...original,id:'fixed',files:['cfg.js'],status:'done' as const};
+  const merged=reshapeGraph([...use.board.nodes,stationary],[seed,stationary],process.cwd(),['C1']);
+  expect(merged.retired).toEqual(['data','view']);
+  expect(merged.reopened).toEqual(['alpha']);
+  expect(merged.nodes[1].status).toBe('done');
+  for(const bad of [[],[a,{...b,files:['oops.js']}],[a,{...b,budgetCny:8}],[a,{...b,timeoutMs:99999}],
+    [a,{...b,owner:'left_arm'}],[a,{...b,retries:2}]])
+    expect(()=>reshapeGraph([seed],bad,process.cwd(),['C1'])).toThrow();
+  expect(()=>reshapeGraph([{...seed,status:'running'}],[a,b],process.cwd(),['C1'])).toThrow(/运行/);
+});
+
+it('schedules a scoped reopening at a wave boundary and replays the exact original planning facts after a crash',async()=>{
+  const {admitGraphChange,planGraphChange}=await import('../../server/graphChange');
+  const f=fixture([]);
+  const board=f.input.task.runtime!;
+  board.nodes=[...board.nodes,{...board.nodes[0],id:'entry',files:['index.js'],dependencies:['alpha']}];
+  const journal={get:(_:string,k:string)=>structuredClone(f.saved.get(k)),
+    put:(_:string,k:string,v:unknown)=>f.saved.set(k,structuredClone(v))} as unknown as RunStore;
+  const before=planGraphChange(board,journal,2);
+  const update={reopen:['alpha'],instruction:'dependency failed a regression'};
+  admitGraphChange(board,journal,2,update);
+  expect(board.graphChanges?.[0].reopened).toEqual(['alpha','entry']);
+  board.nodes[0].status='done';
+  expect(planGraphChange(board,journal,2)).toEqual(before);
+  admitGraphChange(board,journal,2,update);
+  expect(board.graphChanges).toHaveLength(1);
+  expect(()=>admitGraphChange(board,journal,3,{...update,action:'observe'})).toThrow();
+});

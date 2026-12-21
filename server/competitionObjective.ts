@@ -1,6 +1,8 @@
 import type { AcceptanceCheck, CandidateReport, CompetitionMeasurement, Evidence } from '../src/types/domain';
 import { RunFailure } from './failures';
 import { successful } from './proof';
+import {hardwareDigest,validSeries} from './performanceSeries';
+import {digest} from './runStore';
 
 /** A fixed dataset + metric owned by the host. Never derive this from an agent's
  * response, command output, preferences, or files supplied by a candidate. */
@@ -22,6 +24,7 @@ export interface CompetitionObjective {
   patience?: number;
   maxWaves?: number;
   canStartNext?(wave: number): boolean;
+  acceptsMeasurement?(command:Evidence):boolean;
   measure(input: { dir: string; revision: string; signal: AbortSignal; durationMs?: number }): Promise<
     Pick<CompetitionMeasurement,'id' | 'samples' | 'value' | 'feedback'> & { revision: string }
   >;
@@ -45,14 +48,18 @@ export function timedCompetition(request: string, criteria: AcceptanceCheck[]): 
   const timing = criteria.flatMap(c => c.checks?.flatMap(k =>
     k.kind === 'assertion' && !k.anyOf && k.probe.kind === 'performance' ? [k.probe] : []) ?? []);
   if (timing.length !== 1) return;
-  const {command, maxMs} = timing[0];
-  const id = 'verified-command-time-v1';
+  const {command, maxMs,samples=1,statistic} = timing[0];
+  const hardware=statistic?hardwareDigest():undefined;
+  const id = statistic?'verified-command-'+statistic+'-v1-'+digest([timing[0],hardware]):'verified-command-time-v1';
   return {
-    id, command, label:'统一验证耗时（毫秒）', direction:'min', samples:1, target:maxMs,
+    id, command, label:'统一验证耗时（毫秒）'+(statistic??''), direction:'min', samples, target:maxMs,
+    ...(statistic&&{acceptsMeasurement:(e:Evidence)=>e.observation?.series?.hardware===hardware&&
+      validSeries(timing[0],e.observation?.series,e.durationMs)}),
     measure:async ({revision,durationMs}) => {
       if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0)
         throw new RunFailure('environment','缺少实际计时记录');
-      return {id,revision,samples:1,value:durationMs,feedback:'同一条命令的单次计时，包含启动开销。'};
+      return {id,revision,samples,value:durationMs,feedback:statistic?
+        '核对输出后取 '+samples+' 次独立进程的 '+statistic+'，包含启动开销。':'同一条命令的单次计时，包含启动开销。'};
     },
   };
 }
@@ -77,7 +84,7 @@ export async function measureObjective(o: CompetitionObjective, evidence: Eviden
   const rows = evidence.filter(e => e.kind === 'command' && e.command === o.command);
   if (rows.length !== 1) throw new RunFailure('environment','未找到唯一的登记评测命令');
   const command = rows[0];
-  if (!successful(command) || command.exitCode !== 0) return;
+  if (!successful(command) || command.exitCode !== 0 || o.acceptsMeasurement?.(command)===false) return;
   const measured = await o.measure({ dir, revision, signal, durationMs:command.durationMs });
   signal.throwIfAborted();
   if (!measured || measured.revision !== revision || !comparable(o, measured))

@@ -330,7 +330,7 @@ function canonicalDraft(c: DraftCheck): DraftCheck {
   return copy;
 }
 
-function sameCheck(a: DraftCheck, b: DraftCheck) {
+export function sameCheck(a: DraftCheck, b: DraftCheck) {
   return isDeepStrictEqual(canonicalDraft(a), canonicalDraft(b));
 }
 
@@ -642,4 +642,4 @@ function browserCovers(strong: DraftCheck, weak: DraftCheck, sameCriterion: bool
 export const usesBrowser = (c: CheckSpec) => c.kind === 'browser' || c.kind === 'replay' ||
   (c.kind === 'assertion' && 'width' in c.probe);
 export const usesCommand = (c: CheckSpec) => c.kind === 'command' ||
-  (c.kind === 'assertion' && (c.probe.kind === 'api' || c.probe.kind === 'performance'));
+  (c.kind === 'assertion' && ['api','performance','fullstack'].includes(c.probe.kind));

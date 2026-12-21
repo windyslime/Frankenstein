@@ -17,7 +17,9 @@ import { ModelIdField } from '../../components/ui/ModelIdField';
 import { ModelPriceFields, validatePrices } from '../../components/ui/ModelPriceFields';
 import { formatCny, priceLabel, rate } from '../../services/pricing';
 import { ProviderBrandIcon } from '../../components/ui/ProviderBrandIcon';
-import { isWorkBuddy, workBuddyConfigError } from '../../services/workbuddy';
+import {billingReasons} from '../../services/freeBilling';
+import {localBillingStatus} from '../../services/localApi';
+import { roleCeiling, isWorkBuddy, workBuddyConfigError,freeGatewayId,freeEndpoint } from '../../services/workbuddy';
 import { useAppStore } from '../../store/useAppStore';
 import type { ModelConfig, ProviderConfig, ProviderProtocol } from '../../types/domain';
 
@@ -130,7 +132,7 @@ function ContextBudgetInput({
     setDraft(String(model.effectiveContextTokens));
   }, [model.effectiveContextTokens]);
 
-  const minCtx = Math.min(8000, model.maxContextTokens);
+  const ceiling=roleCeiling(model),minCtx=Math.min(8000,ceiling);
 
   const commit = () => {
     const trimmed = draft.trim();
@@ -139,7 +141,7 @@ function ContextBudgetInput({
       setDraft(String(model.effectiveContextTokens));
       return;
     }
-    const clamped = Math.round(Math.max(minCtx, Math.min(model.maxContextTokens, parsed)));
+    const clamped = Math.round(Math.max(minCtx, Math.min(ceiling, parsed)));
     if (clamped !== model.effectiveContextTokens) onCommit(clamped);
     setDraft(String(clamped));
   };
@@ -150,8 +152,9 @@ function ContextBudgetInput({
       aria-label={`${model.name}角色上下文预算`}
       disabled={disabled}
       min={minCtx}
-      max={model.maxContextTokens}
-      step={8000}
+      max={ceiling}
+      title={model.defaultContextTokens?'本通道可用上限 '+ceiling.toLocaleString()+' token':undefined}
+      step={model.defaultContextTokens?1:8000}
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
@@ -170,8 +173,29 @@ function ContextBudgetInput({
   );
 }
 
+function BillingCheck(){
+  const [feedback,update]=useState('仅读取本地计费记录，不发送模型请求。');
+  const [checking,setChecking]=useState(false);
+  async function inspect(){
+    setChecking(true);
+    try{
+      const s=await localBillingStatus();
+      const valid=s?.scope==='local-billing'&&s.requests===0&&Object.hasOwn(billingReasons,s.reason)&&
+        Number.isSafeInteger(s.checkedAt)&&s.eligible===(s.reason==='verified');
+      update(valid?new Date(s.checkedAt).toLocaleTimeString()+' · '+billingReasons[s.reason]:
+        '无法读取本地计费状态，免费条件待核实。');
+    }finally{setChecking(false)}
+  }
+  return <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+    <button type="button" className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 disabled:opacity-50"
+      disabled={checking} onClick={()=>void inspect()}>{checking?'正在核对…':'核对免费条件'}</button>
+    <span role="status">{feedback}</span>
+  </div>;
+}
+
 export function ProvidersPage({ startAdding = false }: { startAdding?: boolean } = {}) {
   const providers = useAppStore((s) => s.providers);
+  const pinned=useAppStore(s=>s.executionChannel==='hy4-free');
   const models = useAppStore((s) => s.models);
   const testProviderConnection = useAppStore((s) => s.testProviderConnection);
   const syncProviderModels = useAppStore((s) => s.syncProviderModels);
@@ -247,9 +271,12 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
   }, [activeProvider?.id]);
 
   const openAddProvider = useCallback(() => {
-    setPName('');
+    const state=useAppStore.getState();
+    const local=state.executionChannel==='hy4-free'&&!state.providers.some(p=>p.id===freeGatewayId);
+    setWorkBuddy(local);
+    setPName(local?'WorkBuddy':'');
     setPProtocol('openai-compatible');
-    setPBaseUrl(isBeta ? '' : 'https://api.example.com/v1');
+    setPBaseUrl(local||isBeta ? '' : 'https://api.example.com/v1');
     setPKeyRef(generateUniqueKeyRef(useAppStore.getState().providers));
     setPError('');
     setAddProviderOpen(true);
@@ -317,8 +344,10 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
     return { keepAliveOnce, coldStart, netSaving };
   }, [cacheHitTokensK, newTokensK, outputTokensK, wakeIntervalMin, providerModels]);
 
-  const gateway = workBuddy ? 'workbuddy' : undefined;
-  const configError = providerConfigError({ name: pName, baseUrl: pBaseUrl, protocol: pProtocol }) || workBuddyConfigError({ gateway, baseUrl: pBaseUrl, protocol: pProtocol });
+  const gateway = workBuddy ? 'workbuddy' as const : undefined;
+  const endpoint={gateway,baseUrl:pBaseUrl.trim(),protocol:pProtocol};
+  const configError = providerConfigError({ name: pName, baseUrl: pBaseUrl, protocol: pProtocol }) ||
+    workBuddyConfigError(endpoint)||(pinned&&workBuddy&&!freeEndpoint(endpoint)?'请填写本机 WorkBuddy 网关的 /v1 地址。':null);
   const keyRefError = useMemo(() => {
     if (!addProviderOpen) return null;
     const trimmed = pKeyRef.trim();
@@ -348,16 +377,18 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
       setPError(keyRefError);
       return;
     }
-    const created = addProvider({
-      name: pName.trim(),
-      gateway,
-      protocol: pProtocol,
-      baseUrl: pBaseUrl.trim(),
-      apiKeyRef: pKeyRef.trim(),
-      accentColor: '#98a0ae',
-    });
-    setSelectedId(created.id);
-    closeAddProvider();
+    try {
+      const created = addProvider({
+        name: pName.trim(),
+        ...endpoint,
+        apiKeyRef: pKeyRef.trim(),
+        accentColor: '#98a0ae',
+      });
+      setSelectedId(created.id);
+      closeAddProvider();
+    } catch(error) {
+      setPError(error instanceof Error?error.message:'添加服务商失败。');
+    }
   };
 
   const handleCreateModel = (e: React.FormEvent<HTMLFormElement>) => {
@@ -655,6 +686,7 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                 </div>
               </div>
 
+              {pinned&&activeProvider.id===freeGatewayId&&<BillingCheck key={activeProvider.baseUrl}/>}
               <div className="provider-meta">
                 <div className="provider-field">
                   <div className="text-[11px] text-[var(--text-muted)]">接入协议</div>
@@ -678,8 +710,22 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                         content="密钥保存在本机，服务商配置只保留引用名。"
                       />
                     </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      className="font-mono-num mt-1 break-all text-[11px] font-medium"
+                      style={{
+                        color: activeProvider.hasSecret
+                          ? 'var(--tone-ok-text)'
+                          : 'var(--text-secondary)',
+                      }}
+                    >
+                      {isBeta ? (activeProvider.hasSecret ? activeProvider.secretPreview : '尚未设置') : activeProvider.hasSecret
+                        ? `${activeProvider.apiKeyRef}（已存入 ${activeProvider.secretPreview}）`
+                        : activeProvider.apiKeyRef}
+                    </div>
                     {activeProvider.protocol !== 'local-cli' && (
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 whitespace-nowrap">
                         {activeProvider.hasSecret && (
                           <button
                             type="button"
@@ -703,18 +749,6 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                         </button>
                       </div>
                     )}
-                  </div>
-                  <div
-                    className="font-mono-num mt-1 break-all text-[11px] font-medium"
-                    style={{
-                      color: activeProvider.hasSecret
-                        ? 'var(--tone-ok-text)'
-                        : 'var(--text-secondary)',
-                    }}
-                  >
-                    {isBeta ? (activeProvider.hasSecret ? activeProvider.secretPreview : '尚未设置') : activeProvider.hasSecret
-                      ? `${activeProvider.apiKeyRef}（已存入 ${activeProvider.secretPreview}）`
-                      : activeProvider.apiKeyRef}
                   </div>
                   {editingSecret && (
                     <form
@@ -1109,9 +1143,12 @@ export function ProvidersPage({ startAdding = false }: { startAdding?: boolean }
                 </div>
               </div>
               <label className="flex items-center gap-2 text-[var(--text-secondary)]">
-                <input type="checkbox" checked={workBuddy} onChange={e => setWorkBuddy(e.target.checked)} />
+                <input type="checkbox" checked={workBuddy} onChange={e => {setWorkBuddy(e.target.checked);setPError('')}} />
                 WorkBuddy 网关
               </label>
+              {pinned&&<p className="text-xs text-[var(--text-secondary)]">
+                当前仅使用本机 WorkBuddy 的 HY4 Flash 免费版。保存后设置密钥并同步模型。费用无法核实时暂停，不切换服务商。
+              </p>}
               <div>
                 <label htmlFor="np-url" className="mb-1 block text-[var(--text-secondary)]">
                   Base URL

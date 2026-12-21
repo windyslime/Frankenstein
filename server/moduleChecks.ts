@@ -130,13 +130,14 @@ export function validBaseline(sample: ExampleBaseline, cases:ModuleCase[], revis
     sample.kinds.length===cases.length && sample.kinds.every(kind=>valueKinds.includes(kind));
 }
 
-function suite(cases: ModuleCase[], marker: string, baseline: boolean) {
+function suite(cases: ModuleCase[], marker: string, baseline: boolean, bridge=false) {
   if(cases[0]?.file.endsWith('.py'))return pythonSuite(cases,marker,baseline);
   return [
     "const test = require('node:test'), assert = require('node:assert/strict');",
     'const rows = JSON.parse(' + JSON.stringify(JSON.stringify(cases)) + ');',
     "test('independent module examples', async () => {",
     '  const kinds=[], failures=[];',
+    ...(bridge?['  let produced;']:[]),
     '  for (const [i,row] of rows.entries()) {',
     '    console.log(' +
       JSON.stringify(marker + '-case-') +
@@ -144,9 +145,11 @@ function suite(cases: ModuleCase[], marker: string, baseline: boolean) {
     "    const mod = await import('./'+row.file);",
     '    const owner = Object.hasOwn(mod,row.fn) ? mod : mod.default;',
     "    assert.ok(owner && Object.hasOwn(owner,row.fn) && typeof owner[row.fn]==='function', 'missing export '+row.fn);",
+    ...(bridge?['    if(i===1)row.args[0]=produced;']:[]),
     '    const call = async () => owner[row.fn](...row.args);',
     '    const before = row.unchangedInputs ? structuredClone(row.args) : undefined;',
     '    const actual = row.throws ? undefined : await call();',
+    ...(bridge?['    if(i===0)produced=actual;']:[]),
     '    kinds.push(Array.isArray(actual) ? "array" : actual === null ? "null" : ["string","number","boolean","object"].includes(typeof actual) ? typeof actual : "other");',
     '    try {',
     '      if (row.throws) await assert.rejects(call,{name:row.throws});',
@@ -206,7 +209,7 @@ export async function runModuleCases(
   pool: Snapshots,
   dir: string | undefined,
   ctx: ToolExecutionContext,
-  documented: boolean|'derived'|'baseline' = false,
+  documented: boolean|'derived'|'baseline'|'bridge' = false,
 ): Promise<Omit<Evidence, 'id'> & {baseline?: ExampleBaseline}> {
   ctx.signal.throwIfAborted();
   const copy = pool.fork(dir);
@@ -227,7 +230,7 @@ export async function runModuleCases(
   }
   const marker = 'passed-' + randomUUID();
   const file = documented||py ? exampleFile(cases) : 'frank-examples-' + randomUUID() + '.test.cjs';
-  fs.writeFileSync(path.join(copy, file), suite(cases, marker, observe), { flag: 'wx' });
+  fs.writeFileSync(path.join(copy, file), suite(cases, marker, observe,documented==='bridge'), { flag: 'wx' });
   const command = (py?'python3 -m unittest ':'node --test ') + file;
   const result = await isolatedCheck(command, copy, { ...ctx, onCommandResult: undefined });
   const output = result.commandResult;

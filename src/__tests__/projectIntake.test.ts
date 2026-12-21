@@ -195,3 +195,21 @@ it('keeps pointer views separate from playback and rejects invalid renderer para
     {...visual,fps:30}, {...visual,width:3841}, {...visual,height:2161},
   ]) expect(read({requirements:[row]}).ok).toBe(false);
 });
+
+it('keeps typed end-to-end, API sequence and measured checks in the ordinary project form',()=>{
+  const save={method:'POST',url:'/api/entries',status:200,pointer:'/total',expected:1};
+  const probes=[
+    {kind:'fullstack',file:'index.html',width:800,height:560,handler:'service.mjs',url:'/api/entry',
+      input:'#draft',click:'#commit',target:'#out',value:'SK71',beforeText:'Nothing',text:'Stored SK71',pointer:'/name',status:201},
+    {kind:'api',file:'service.mjs',...save,next:[{...save,concurrent:true},{...save,method:'GET',restart:true}]},
+    {kind:'performance',file:'speed.js',command:'node speed.js',maxMs:5000,samples:5,warmups:1,statistic:'p95',
+      maxRssMiB:1024,expectedOutput:'0,4,-3'},
+  ];
+  const requirements=probes.map(probe=>({kind:'assertion',text:'Inspect '+probe.kind,probe}));
+  const valid=read({requirements,constraints:{...constraints,commands:'permitted'}});
+  expect(valid).toMatchObject({ok:true,reading:{acceptance:probes.map(probe=>({checks:[{kind:'assertion',probe}]}))}});
+  for(const probe of [{...probes[0],handler:'../different.mjs'},{...probes[1],url:'https://wrong.invalid'},
+      {...probes[1],next:[{...save,expected:[1]}]},{...probes[2],samples:1},{...probes[2],range:'custom'}]){
+    expect(read({requirements:[{text:'Invalid',kind:'assertion',probe}]})).toMatchObject({ok:false,bans:['commands','network']});
+  }
+});

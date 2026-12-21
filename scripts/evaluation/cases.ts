@@ -10,7 +10,7 @@ export type Criterion = { label: string; file: string } & (
   | { kind: 'finding'; pointer: string; expected: boolean }
   | { kind: 'unchanged' }
   | { kind: 'read' }
-  | { kind: 'probe'; params: Omit<Extract<Probe, { width: number }>, 'criterion' | 'file'> |
+  | { kind: 'probe'; params: Omit<Exclude<Extract<Probe, { width: number }>, { kind:'fullstack' }>, 'criterion' | 'file'> |
       Omit<Extract<Probe, { kind: 'spatial' }>, 'criterion' | 'file'> }
 );
 export interface SuiteCase {

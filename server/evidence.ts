@@ -1,3 +1,4 @@
+import { checkPackage } from './deliveryPackage';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { AcceptanceCheck, CandidateReport, Evidence } from '../src/types/domain';
@@ -85,6 +86,10 @@ export function qualifies(report: CandidateReport, criteria: AcceptanceCheck[], 
   const bound = (r: Partial<EvidenceBinding>) => r.candidateId === report.id && r.requirementVersion === version &&
     r.workspaceRevision === report.workspaceRevision && r.verifiedAt === report.verifiedAt;
   try {
+    const packageRows=report.evidence.filter(e=>e.package);
+    if(packageRows.length&&(packageRows.length!==1||!checkPackage(packageRows[0],report.workspaceRevision)||
+        !packageRows[0].package?.observations.every(id=>report.evidence.some(e=>e.id===id&&
+          ['command','browser','assertion'].includes(e.kind)))))return false;
     return !report.evidence.some(e => !bound(e) || e.digest !== fingerprint(e)) &&
       !blockingFailures(report.evidence, criteria, report.visualReview).length &&
       recordedChecksMatch(report, criteria, true);

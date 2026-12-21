@@ -149,7 +149,7 @@ export type ProjectMemory = Pick<MemoryEntry,'kind'|'id'|'text'|'role'>;
 export function projectPrompt(task: TaskRecord, role: AnatomicalSlotId, model: ModelConfig,
   journal: RunStore, rules: PolicyRuleItem[], extra: string[], entries: ProjectMemory[] = [],
   legacy: Record<string,string[]> = {},
-  dependencies: ReadonlyMap<string, {source:string; text:string}> = new Map()) {
+  dependencies: ReadonlyMap<string, {source:string; text:string}> = new Map(), teamFrame=false) {
   if (!['head', 'left_arm', 'right_arm', 'legs'].includes(role)) throw new RunFailure('permission', '角色不得访问项目上下文');
   const board = task.runtime!;
   const spec = board.requirement!;
@@ -159,7 +159,7 @@ export function projectPrompt(task: TaskRecord, role: AnatomicalSlotId, model: M
   assertProjectRevision(task);
   // A scoped edit already has full target files. Building a global index would
   // also send unrelated project symbols with every small request.
-  const solo = board.executionPath==='solo';
+  const solo = board.executionPath==='solo'&&board.profile?.arm!=='single';
   const access=journal.get<WorkspaceAction>(board.runId,'workspaceAction')?.access;
   let index = solo||access==='none'||access==='named'
     ? {revision:board.workspaceRevision,files:[],limited:false} : journal.get<Index>(board.runId, 'index');
@@ -202,7 +202,11 @@ export function projectPrompt(task: TaskRecord, role: AnatomicalSlotId, model: M
       '主机已读取初始项目索引，可见文件 '+index.files.length+' 个'+(index.limited?'（仅部分）':'')+
         '。下方 file/ 表示可见文件，tool/read_file/ 为实际读取内容，已给出的目录和完整资料无需重复列出。合并后的最新内容优先。'
     ] : []),
-    ...board.nodes.map(n => n.id + ' 接口 ' + n.contract),
+    ...board.nodes.flatMap(n=>n.focus?['首条关键流程由 '+n.id+' 集成，实验须遵守冻结权限，结论待验证 '+JSON.stringify(n.focus)]:[]),
+    ...(teamFrame?[]:board.nodes).map(n => {
+      const live=board.team?.requirement===spec.version ? board.team.tasks.find(t=>t.id===n.id) : undefined;
+      return n.id+' 接口 '+(live?'v'+live.version+' '+live.contract:n.contract);
+    }),
     ...extra,
   ];
   const result = fitContext(model, fixed, optional);

@@ -1,14 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {runRequests} from './apiChecks';
+import {verifyRoundTrip} from './fullStack';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Evidence } from '../src/types/domain';
 import { safePath } from './snapshots';
 import { commandBlocker, RunFailure } from './failures';
 import { meetsLimit, bounds, boxRelation } from './proof';
+import {validSeries} from './performanceSeries';
 export { boxRelation } from './proof';
 import { evaluateFilePolicy } from './policy';
-import { executeAgentTool, type ToolExecutionContext } from './tools';
+import type { ToolExecutionContext } from './tools';
 import { inspectWorkspaceWebpage, renderedPage } from './headlessInspect';
 import { API_METHODS, PROBE_FIELDS, PROBE_KINDS, PROBE_RELATIONS, TIMING_COMPARISONS, VIEWPORT_LIMITS } from '../src/types/verification';
 
@@ -23,7 +26,7 @@ const FILE_PATH = /^[a-zA-Z0-9_\u4e00-\u9fff][\w.\u4e00-\u9fff /-]*$/;
 // Return the first problem with one draft probe, or undefined when it is valid.
 // `contract.ts` reuses this to report a field-specific path for invalid draft
 // probes instead of a single opaque error.
-export function probeProblem(p: unknown, workspace: string, criteria?: string[]) {
+export function probeProblem(p: unknown, workspace: string, criteria?: string[]):{field:string;message:string}|undefined {
   const bad = (field: string, message: string) => ({ field, message });
   if (!p || typeof p !== 'object' || Array.isArray(p)) return bad('', 'probe 必须是对象');
   const raw = p as Record<string, unknown>;
@@ -54,6 +57,20 @@ export function probeProblem(p: unknown, workspace: string, criteria?: string[])
       }
       break;
     case 'api':
+      if('next' in raw){
+        if(!Array.isArray(raw.next)||!raw.next.length||raw.next.length>20)return bad('next','需要 1 至 20 个后续操作');
+        let parallel=1;
+        for(const [i,step] of raw.next.entries()){
+          if(!step||typeof step!=='object'||Array.isArray(step)||['criterion','file','kind','next'].some(k=>Object.hasOwn(step,k)))
+            return bad('next.'+i,'操作必须沿用同一处理器');
+          const {restart,concurrent,...request}=step;
+          parallel=concurrent?parallel+1:1;
+          if(('restart'in step&&restart!==true)||('concurrent'in step&&concurrent!==true)||restart&&concurrent||parallel>4)
+            return bad('next.'+i,'新进程和并发调用互斥，同组最多四个请求');
+          const issue=probeProblem({kind:'api',file:raw.file,...request},workspace);
+          if(issue)return bad('next.'+i+'.'+issue.field,issue.message);
+        }
+      }
       if (!/\.[cm]?js$/.test(raw.file)) return bad('file', '需要 .js/.mjs/.cjs 文件');
       if (!API_METHODS.some(m => m === raw.method)) return bad('method', '必须为 ' + API_METHODS.join('/'));
       if (!string(raw.url) || !/^\/(?!\/)[^\\\s]*$/.test(raw.url)) return bad('url', '需要以 / 开头的请求路径');
@@ -65,9 +82,40 @@ export function probeProblem(p: unknown, workspace: string, criteria?: string[])
         if (!scalar(raw.expected)) return bad('expected', '需要与 pointer 配对的 JSON 标量');
       }
       break;
+    case 'fullstack': {
+      const {minWidth,maxWidth,minHeight,maxHeight}=VIEWPORT_LIMITS;
+      if(!integer(raw.width,minWidth,maxWidth)||!integer(raw.height,minHeight,maxHeight))
+        return bad('width','需要支持的页面尺寸');
+      if(!/\.html?$/.test(raw.file))return bad('file','需要 HTML 入口');
+      if(!string(raw.handler)||!FILE_PATH.test(raw.handler)||!/\.[cm]?js$/.test(raw.handler)||
+        path.posix.normalize(raw.handler)!==raw.handler||!safePath(workspace,raw.handler))
+        return bad('handler','需要工程内的 JS 处理器');
+      if(!string(raw.url,140)||!/^\/api(?:\/[a-zA-Z0-9_-]+)+$/.test(raw.url))return bad('url','只支持本地 /api/ 路由');
+      if(!string(raw.pointer,140)||!/^((\/)[\w-]+)+$/.test(raw.pointer))
+        return bad('pointer','需要 JSON 字段路径');
+      if(!integer(raw.status,200,299))return bad('status','需要 POST 成功状态码');
+      const ids=[raw.input,raw.click,raw.target];
+      if(new Set(ids).size!==3||ids.some(id=>!string(id,120)||!/^#[\p{L}\d_-]+$/u.test(id)))
+        return bad('target','需要三个不同的 #id');
+      if(!string(raw.value,120)||!string(raw.text,260)||!string(raw.beforeText,260)||
+        raw.text.split(raw.value).length!==2||raw.beforeText.includes(raw.value))
+        return bad('text','操作前不应存在样本，结果文字应包含一次输入值');
+      break;
+    }
     case 'performance':
       if (!string(raw.command, 1000) || raw.command !== raw.command.trim()) return bad('command', '需要不含首尾空格的命令');
       if (!('maxMs' in raw)) return bad('maxMs', '需要耗时上限（毫秒）');
+      if(['samples','statistic','warmups','expectedOutput','maxRssMiB'].some(k=>k in raw)){
+        if(!integer(raw.samples,3,100))return bad('samples','独立进程采样需 3 至 100 次');
+        if(!integer(raw.warmups,0,10))return bad('warmups','需明确 0 至 10 次预热');
+        if(raw.statistic!=='median'&&raw.statistic!=='p95')return bad('statistic','选 median 或 p95');
+        if(!string(raw.expectedOutput,2000)||raw.expectedOutput.trimEnd()!==raw.expectedOutput)
+          return bad('expectedOutput','需预先指定可核对的非空输出，去掉末尾空白');
+        if('maxRssMiB' in raw&&(!Number.isFinite(raw.maxRssMiB)||Number(raw.maxRssMiB)<=0))
+          return bad('maxRssMiB','内存上限需大于零');
+        if(!raw.command.split(' ').includes(raw.file)||!/^([\p{L}\d_./-]+)( [\p{L}\d_./-]+)*$/u.test(raw.command)||
+           raw.command.includes('..'))return bad('command','重复测量只接受明确引用目标文件的单条本地命令');
+      }
       break;
     case 'viewport': case 'interaction': case 'desktop': {
       if (!/\.html?$/.test(raw.file)) return bad('file', '需要 HTML 文件');
@@ -113,7 +161,7 @@ export function atPointer(root:unknown,key:string):unknown {
 }
 
 type Observation = Omit<Evidence,'id'>;
-function pageScript(p:Extract<Probe,{width:number}>) {
+function pageScript(p:Exclude<Extract<Probe,{width:number}>,{kind:'fullstack'}>) {
   // Serialize selectors as data. The page's main JavaScript world cannot
   // replace the DOM functions used by this isolated observer.
   return 'const q='+JSON.stringify(p)+';\n'+[
@@ -138,7 +186,8 @@ function pageScript(p:Extract<Probe,{width:number}>) {
   ].join('\n');
 }
 
-export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,commands:Evidence[],noCommands:boolean):Promise<Observation> {
+export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,commands:Evidence[],noCommands:boolean,
+  fork?:()=>string):Promise<Observation> {
   const base={kind:'assertion' as const,validator:p.kind,criterion:p.criterion,label:p.criterion+' · '+p.kind+' · '+p.file};
   const finish = (ok: boolean, details: unknown, blockedBy?: Evidence['blockedBy']): Observation =>
     ({ ...base, ok: ok && !blockedBy, blocked: !!blockedBy, blockedBy, log: JSON.stringify(details) });
@@ -172,42 +221,35 @@ export async function runProbe(p:Probe,ctx:ToolExecutionContext,outDir:string,co
     if (p.kind==='performance') {
       const sample=commands.find(e=>e.kind==='command' && e.command===p.command);
       const blockedBy = noCommands ? 'permission' : sample?.blockedBy ?? commandBlocker(sample?.exitCode, sample?.blocked);
-      return { ...finish(!!sample?.ok && sample.exitCode===0 && meetsLimit(sample.durationMs, p.maxMs, p.comparison),
+      const series=sample?.observation?.series;
+      return { ...finish(!!sample?.ok && sample.exitCode===0 && validSeries(p,series,sample.durationMs) && meetsLimit(sample.durationMs, p.maxMs, p.comparison),
         {command:p.command,actualMs:sample?.durationMs,limitMs:p.maxMs},blockedBy),
-        observation: { actualMs: sample?.durationMs } };
+        observation: { actualMs: sample?.durationMs,...(series&&{series}) } };
+    }
+    if(p.kind==='fullstack'){
+      if(noCommands)return finish(false,'已禁止启动服务端处理器','permission');
+      if(!fork)return finish(false,'缺少隔离副本，未启动服务端','environment');
+      if(probeProblem(p,root))return finish(false,'服务端验证计划已失效');
+      const policy=evaluateFilePolicy(p.handler,'read',root,ctx.activeTier,ctx.rules,ctx.taskApprovedResources);
+      if(policy.verdict==='deny'||policy.verdict==='ask'&&!await ctx.requestPermission({
+        commandOrResource:'read_file '+p.handler,approvalKey:'read:'+p.handler,matchedRule:policy.matchedRule,
+        expectedSideEffect:'在独立副本中检查页面数据保存与重开',
+      }))return finish(false,'禁止读取处理器','permission');
+      fs.mkdirSync(outDir,{recursive:true,mode:0o700});
+      return {...base,...await verifyRoundTrip(p,ctx,outDir,fork)};
     }
     if (p.kind==='api') {
       if (noCommands) return finish(false,'禁止运行接口检查命令','permission');
-      const script='frank-api-'+randomUUID()+'.mjs';
-      const marker=randomUUID();
-      const content=[
-        'const now=process.hrtime.bigint, encode=JSON.stringify, log=console.log.bind(console);',
-        'const request=new Request('+JSON.stringify('https://offline.invalid'+p.url)+','+
-          JSON.stringify({method:p.method,body:p.body})+');',
-        'const {handle}=await import('+JSON.stringify('./'+p.file)+');',
-        'const start=now(), response=await handle(request);',
-        'if (!(response instanceof Response)) throw new Error("expected a Response");',
-        'const raw=await response.text(), actualMs=Number(now()-start)/1e6;',
-        'log('+JSON.stringify(marker)+'+encode({status:response.status,actualMs'+
-          (p.pointer===undefined?'':',json:JSON.parse(raw)')+'}));',
-      ].join('\n');
-      fs.writeFileSync(path.join(root,script),content,{flag:'wx'});
-      const command='node '+script;
-      const out=await executeAgentTool({id:randomUUID(),name:'run_command',arguments:{command}},
-        {...ctx,isolateCommand:true,originWorkspacePath:ctx.originWorkspacePath ?? ctx.workspacePath,
-          requestPermission:question=>ctx.requestPermission({...question,
-          expectedSideEffect:'在隔离副本调用 '+p.file+' 的 handle，使用本地 Request 对象 '+p.method+' '+p.url})});
-      if (out.status!=='done'||out.commandResult?.exitCode!==0)
-        return finish(false,out.outputForModel,commandBlocker(out.commandResult?.exitCode, out.status==='blocked'));
-      const lines=out.commandResult.lines.filter(line=>line.startsWith(marker));
-      if (lines.length!==1) return finish(false,'未收到唯一的接口响应');
-      const response=JSON.parse(lines[0].slice(marker.length));
-      const actual=p.pointer===undefined ? undefined : atPointer(response.json,p.pointer);
-      const ok = response.status === p.status && Number.isFinite(response.actualMs) && response.actualMs >= 0 &&
-        (p.maxMs === undefined || meetsLimit(response.actualMs,p.maxMs,p.comparison)) && isDeepStrictEqual(actual,p.expected);
-      return { ...finish(ok, {method:p.method,url:p.url,status:response.status,actualMs:response.actualMs,
-          pointer:p.pointer,actual,expected:p.expected,expectedStatus:p.status}),
-        observation: {status:response.status, actualMs:response.actualMs, actual:measured(actual,p.expected)} };
+      const requests=[p,...p.next??[]];
+      const {rows,error,blocked}=await runRequests(p.file,requests,ctx);
+      if(!rows)return finish(false,error,blocked);
+      const ok=rows.length===requests.length&&requests.every((q,i)=>rows[i].status===q.status&&
+        (q.maxMs===undefined||meetsLimit(rows[i].actualMs,q.maxMs,q.comparison))&&
+        (q.pointer===undefined||isDeepStrictEqual(rows[i].actual,q.expected)));
+      const {status,actualMs,actual}=rows[0];
+      const sequence=p.next?{responses:rows}:{};
+      return {...finish(ok,{method:p.method,url:p.url,status,actualMs,pointer:p.pointer,actual,expected:p.expected,
+        expectedStatus:p.status,...sequence}),observation:{status,actualMs,actual,...sequence}};
     }
     fs.mkdirSync(outDir,{recursive:true,mode:0o700});
     const probe=await inspectWorkspaceWebpage({workspacePath:root,entryPath:p.file,viewportWidth:p.width,

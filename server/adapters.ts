@@ -1,3 +1,4 @@
+import { verifiedFreeModel } from './freeChannel';
 import { execFileSync, spawn } from 'node:child_process';
 import { fitOutput, piProfile, positiveTokens, projectedInput } from './modelLimits';
 import fs from 'node:fs';
@@ -7,7 +8,7 @@ import path from 'node:path';
 import type { ModelConfig, ModelPrices, ProviderConfig } from '../src/types/domain';
 import { rate } from '../src/services/pricing';
 import { isDirectDeepSeek } from '../src/data/availableModels';
-import { isWorkBuddy, modelAllowed, workBuddyConfigError, workBuddyModelError } from '../src/services/workbuddy';
+import { freeGatewayId, freeUpstream, isWorkBuddy, modelAllowed, workBuddyConfigError, workBuddyModelError } from '../src/services/workbuddy';
 import { inferModelCapabilities } from './db';
 import type { SecretVault } from './keychain';
 import type { ModelToolCall, ToolDefinition } from './tools';
@@ -43,6 +44,7 @@ export interface ProviderTestResult {
 }
 
 export interface StreamCompletionOptions {
+  transport?: typeof fetch;
   provider: ProviderConfig;
   model: ModelConfig;
   systemPrompt: string;
@@ -68,6 +70,7 @@ export interface StreamCompletionResult {
   failureCause?: import('../src/types/runtime').FailureCause;
   outcomeUnknown?: boolean;
   responseModels?: string[];
+  verifiedRequestModel?: string;
   incompleteStream?: boolean;
   finishReason?: string;
   usedRealApi: boolean;
@@ -126,6 +129,7 @@ interface RemoteModel extends Partial<ModelPrices> {
   id: string;
   currency?: string;
   context_length?: number;
+  default_context_length?: number;
   max_context_tokens?: number;
   max_output_tokens?: number;
   max_completion_tokens?: number;
@@ -445,6 +449,9 @@ export async function syncModelsFromProviderEndpoint(
         positiveTokens(entry.max_tokens);
       const window = positiveTokens(entry.context_length) ?? positiveTokens(entry.max_context_tokens) ??
         positiveTokens(entry.contextWindow);
+      const routeWindow = provider.id===freeGatewayId&&modelId===freeUpstream?
+        positiveTokens(entry.default_context_length):undefined;
+      const activeWindow = routeWindow&&window&&routeWindow<=window ? routeWindow : undefined;
       const profile = piProfile({ providerId: provider.id, modelId });
       // A provider's unqualified pricing fields may be per token or in USD.
       const quote = entry.currency === 'CNY' ? entry : undefined;
@@ -462,7 +469,9 @@ export async function syncModelsFromProviderEndpoint(
           updated[idx] = {
             ...existing,
             ...(output && { maxOutputTokens: output }),
-            ...(window && { maxContextTokens: window, effectiveContextTokens: Math.min(window, existing.effectiveContextTokens) }),
+            ...(window && { maxContextTokens: window,
+              effectiveContextTokens: Math.min(activeWindow??existing.defaultContextTokens??window,window,existing.effectiveContextTokens) }),
+            ...(activeWindow&&{defaultContextTokens:activeWindow}),
             ...(!window && officialDeepSeek && existing.maxContextTokens === 128000 &&
               existing.effectiveContextTokens === profile?.[0] && { maxContextTokens: existing.effectiveContextTokens }),
             ...(refreshPrices && prices),
@@ -485,7 +494,8 @@ export async function syncModelsFromProviderEndpoint(
           accentColor: provider.accentColor,
           capabilities: inferred,
           maxContextTokens: ctx,
-          effectiveContextTokens: ctx,
+          effectiveContextTokens: activeWindow??ctx,
+          ...(activeWindow&&{defaultContextTokens:activeWindow}),
           ...(output && { maxOutputTokens: output }),
           maxConcurrency: 4,
           ...prices,
@@ -933,6 +943,7 @@ export async function streamModelCompletion(
     let finishReason: string | undefined;
     let stopReason: string | undefined;
     const responseModels = new Set<string>();
+    let response: Response|undefined;
     const sseIdleTimeoutMs = process.env.VITEST ? 30_000 : 120_000;
 
     try {
@@ -958,7 +969,7 @@ export async function streamModelCompletion(
         }
 
         transportPending = true;
-        const res = await fetch(`${base}/messages`, {
+        const res = await (opts.transport ?? fetch)(`${base}/messages`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -1114,7 +1125,7 @@ export async function streamModelCompletion(
         }
 
         transportPending = true;
-        const res = await fetch(`${base}/chat/completions`, {
+        const res = response = await (opts.transport ?? fetch)(`${base}/chat/completions`, {
           method: 'POST',
           redirect: isWorkBuddy(provider) ? 'error' : 'follow',
           headers: {
@@ -1289,7 +1300,7 @@ export async function streamModelCompletion(
               text: '', reasoning: '', toolCalls: [],
               tokens: (inputTokens ?? 0) + (outputTokens ?? 0),
               inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens,
-              responseModels: [...responseModels],
+              responseModels: [...responseModels], verifiedRequestModel: verifiedFreeModel(response),
               latencyMs: Date.now() - started,
               error: terminalFrame ? '空响应，未收到有效文本或工具调用。' : '对话流缺少结束帧',
               failureCause: terminalFrame ? 'model' : 'environment',
@@ -1319,7 +1330,7 @@ export async function streamModelCompletion(
             usedRealApi: true,
             source: 'cloud-api',
             text: finalText,
-            responseModels: [...responseModels],
+            responseModels: [...responseModels], verifiedRequestModel: verifiedFreeModel(response),
             incompleteStream: true,
             finishReason: abnormalReason,
             reasoning: fullReasoning,
@@ -1346,7 +1357,7 @@ export async function streamModelCompletion(
           usedRealApi: true,
           source: 'cloud-api',
           text: finalText,
-          responseModels: [...responseModels],
+          responseModels: [...responseModels], verifiedRequestModel: verifiedFreeModel(response),
           incompleteStream: !terminalFrame,
           reasoning: fullReasoning,
           toolCalls: invalidToolBatch ? [] : finalToolCalls,
@@ -1403,7 +1414,7 @@ export async function streamModelCompletion(
           error: vault.redact(err instanceof Error ? err.message : String(err)),
           failureCause: transportPending ? 'environment' : 'unknown',
           outcomeUnknown: transportPending,
-          responseModels: [...responseModels],
+          responseModels: [...responseModels], verifiedRequestModel: verifiedFreeModel(response),
           retryable: false,
         },
       };

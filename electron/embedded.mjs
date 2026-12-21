@@ -11,6 +11,7 @@ export async function startEmbeddedEngine(windowId, diagnostics) {
   fs.mkdirSync(defaultWorkspace, { recursive: true });
   const authToken = randomBytes(32).toString('hex');
   const engine = createFrankensteinServer({
+    channel: 'hy4-free',
     dataDir: path.join(profile, 'Engine'), defaultWorkspace,
     serveDist: true, allowedOrigins: [], authToken, secretStorage: safeStorage, diagnostics,
   });

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TaskRecord } from '../src/types/domain';
-import type { EventKind, FrozenRequirement, RunEvent, RunState } from '../src/types/runtime';
+import type { SteeringInput, EventKind, FrozenRequirement, RunEvent, RunState } from '../src/types/runtime';
 import { activeStates, advance, closePending, isTerminal, newBoard, transitions } from './lifecycle';
 
 export function digest(value: unknown) {
@@ -29,6 +29,26 @@ function processStart(pid: number): string | undefined {
   } catch { return; }
 }
 let started: string | undefined;
+type Owner={ownerPid?:number;ownerInstance?:string;ownerStart?:string};
+// Uncertainty is asymmetric. Don't take work away from a possibly live
+// process, and don't admit a new request on the strength of an uncertain bill.
+function ownership(sql:DatabaseSync,owner?:Owner):'live'|'absent'|'uncertain' {
+  const pid=owner?.ownerPid,instance=owner?.ownerInstance;
+  if(!pid||!Number.isSafeInteger(pid)||pid<1||
+    (instance&&!sql.prepare('SELECT 1 FROM run_owners WHERE instance=? AND pid=?').get(instance,pid)))return 'absent';
+  try {
+    process.kill(pid,0);
+    const previous=owner.ownerStart;
+    if(previous){
+      const current=pid===process.pid?(started??=processStart(pid)):processStart(pid);
+      if(!current)return 'uncertain';
+      if(previous!==current)return 'absent';
+    }
+    return instance?'live':'uncertain';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code==='ESRCH'?'absent':'uncertain';
+  }
+}
 export class RunStore {
   private readonly instance = randomUUID();
   private listeners = new Set<(event: RunEvent) => void>();
@@ -209,6 +229,9 @@ export class RunStore {
       .get(task.id) as { seq: number; run_id: string } | undefined;
     if ((latest?.seq ?? 0) !== board.seq || (type !== 'TaskCreated' && latest?.run_id !== board.runId))
       throw new RunFailure('conflict', '运行记录已变更，拒绝过期事件');
+    if (options.next && ['Completed','PartiallyCompleted','AwaitingConfirmation'].includes(options.next) &&
+        this.get<SteeringInput[]>(board.runId,'steering/inbox')?.length)
+      throw new RunFailure('conflict','用户已更新需求，不能再确认旧版成果');
     if (options.next) advance(task, options.next);
     this.claimOwnership(task, type);
     const at = new Date().toISOString();
@@ -264,19 +287,8 @@ export class RunStore {
     const rows = this.sql.prepare("SELECT id, record_json FROM tasks WHERE json_extract(record_json,'$.running') = 1").all() as TaskRow[];
     for (const row of rows) {
       const task = JSON.parse(row.record_json) as TaskRecord;
-      const pid = task.runtime?.ownerPid;
       const instance = task.runtime?.ownerInstance;
-      if (pid && Number.isSafeInteger(pid) && pid > 0 && (!instance ||
-          this.sql.prepare('SELECT 1 FROM run_owners WHERE instance=? AND pid=?').get(instance, pid))) {
-        try {
-          process.kill(pid, 0);
-          const previous = task.runtime?.ownerStart;
-          const current = previous && processStart(pid);
-          if (!previous || !current || previous === current) continue;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
-        }
-      }
+      if(ownership(this.sql,task.runtime)!=='absent')continue;
       if (instance) this.sql.prepare('DELETE FROM run_owners WHERE instance=?').run(instance);
       closePending(task, '进程中断，需核对操作状态');
       if (!task.runtime) {
@@ -315,6 +327,18 @@ export class RunStore {
     }
   }
 
+  // Synchronous, multi-connection read/modify/write. Additional puts in the
+  // callback (an immutable patch, for example) commit with the state change.
+  update<T, R>(runId:string, name:string, empty:()=>T, change:(state:T)=>R):R {
+    return this.transaction(()=>{
+      const state=this.get<T>(runId,name) ?? empty();
+      const result=change(state);
+      if(result instanceof Promise)throw new RunFailure('conflict','运行记录更新必须同步');
+      this.put(runId,name,state);
+      return result;
+    });
+  }
+
   put(runId: string, name: string, value: unknown) {
     this.sql.prepare('INSERT OR REPLACE INTO run_data VALUES (?,?,?)')
       .run(runId, name, gzipSync(JSON.stringify(value)));
@@ -323,6 +347,41 @@ export class RunStore {
   get<T>(runId: string, name: string): T | undefined {
     const row = this.sql.prepare('SELECT payload FROM run_data WHERE run_id=? AND name=?').get(runId, name);
     return row ? JSON.parse(gunzipSync(row.payload as Uint8Array, { maxOutputLength: 128 * 1024 * 1024 }).toString()) as T : undefined;
+  }
+
+  // The same SQLite writer lock is taken by publish admission. Exactly
+  // one of a steering receipt or the old version's publication can win.
+  enqueue(taskId:string,change:SteeringInput) {
+    if(!change||typeof change.runId!=='string'||!Number.isSafeInteger(change.version)||
+       typeof change.key!=='string'||!/^[a-zA-Z0-9._-]{1,120}$/.test(change.key)||
+       typeof change.content!=='string'||!change.content.trim()||change.content.length>100000)
+      throw new RunFailure('requirement','无效的补充指令');
+    const {runId,version,key,content}=change;
+    return this.update<SteeringInput[],{accepted:true;duplicate:boolean;version:number}>(runId,'steering/inbox',()=>[],queue=>{
+      if(!this.sql.prepare('SELECT 1 FROM run_events WHERE task_id=? AND run_id=? LIMIT 1').get(taskId,runId))
+        throw new RunFailure('conflict','补充指令不属于本会话');
+      const name='steering/receipt/'+digest([taskId,key]);
+      const prior=this.get<SteeringInput>('task-receipts',name);
+      if(prior && prior.runId!==runId){
+        if(prior.content!==content)throw new RunFailure('conflict','指令编号已用于其他要求');
+        return {accepted:true,duplicate:true,version:prior.version+1};
+      }
+      const found=queue.find(c=>c.key===key);
+      if(found){
+        if(found.content!==content||found.version!==version)throw new RunFailure('conflict','指令编号已用于不同内容');
+        return {accepted:true,duplicate:true,version:version+1};
+      }
+      const row=this.sql.prepare('SELECT record_json FROM tasks WHERE id=?').get(taskId);
+      const task=row&&JSON.parse(String(row.record_json)) as TaskRecord;
+      const b=task?.runtime;
+      if(!task?.running||b?.runId!==runId||b.requirementVersion!==version||b.publishedRevision||
+        this.sql.prepare("SELECT 1 FROM run_operations WHERE run_id=? AND op_key LIKE 'publish/%' AND state!='failed'").get(runId))
+        throw new RunFailure('conflict','本轮已结束、正在发布或版本已更新');
+      if(queue.length>=32)throw new RunFailure('requirement','补充指令队列已满');
+      queue.push({runId,version,key,content});
+      this.put('task-receipts',name,{runId,version,key,content});
+      return {accepted:true,duplicate:false,version:version+1};
+    });
   }
 
   operation<T>(runId: string, key: string) {
@@ -336,6 +395,10 @@ export class RunStore {
     if (row) throw new RunFailure('conflict', '操作中断待核对 ' + row.op_key);
   }
 
+  lastUnconfirmedModel(model:string) {
+    return lastUnconfirmedModel(this.sql,model);
+  }
+
   unknown(runId: string) {
     return this.sql.prepare("SELECT op_key FROM run_operations WHERE run_id=? AND state IN ('unknown','pending') ORDER BY op_key")
       .all(runId).map(row => String(row.op_key));
@@ -343,6 +406,8 @@ export class RunStore {
 
   begin<T>(runId: string, key: string, input: unknown): { replay: false } | { replay: true; result: T } {
     return this.transaction(() => {
+      if(key.startsWith('publish/')&&this.get<SteeringInput[]>(runId,'steering/inbox')?.length)
+        throw new RunFailure('conflict','用户已更新需求，旧版本不得发布');
       const hash = digest(input);
       const existing = this.sql.prepare('SELECT * FROM run_operations WHERE run_id=? AND op_key=?').get(runId, key) as unknown as Operation | undefined;
       if (existing) {
@@ -404,4 +469,28 @@ export class RunStore {
     return this.sql.prepare('SELECT payload FROM run_checkpoints WHERE run_id=? AND checkpoint_id=?')
       .get(runId, id)?.payload as Uint8Array | undefined;
   }
+}
+
+export function lastUnconfirmedModel(sql:DatabaseSync,model:string) {
+  // A CLI can die before interruptAbandoned changes pending to unknown.
+  // Project only ownership fields. The read-only preflight must not perform
+  // recovery, read the prompt or claim a running sibling's operation.
+  const rows=sql.prepare(`SELECT state,CASE WHEN state='pending' THEN run_id END AS owner,MAX(updated_at) AS at
+    FROM run_operations WHERE state IN ('pending','unknown') AND op_key GLOB 'model/*'
+    AND substr(op_key,-length(?))=? GROUP BY state,owner`).all('/'+model,'/'+model);
+  let latest=0;
+  for(const row of rows) {
+    if(row.state==='unknown'){
+      latest=Date.parse(String(row.at));
+      continue;
+    }
+    const owner=sql.prepare(`SELECT json_extract(record_json,'$.runtime.ownerPid') AS ownerPid,
+      json_extract(record_json,'$.runtime.ownerInstance') AS ownerInstance,
+      json_extract(record_json,'$.runtime.ownerStart') AS ownerStart
+      FROM tasks WHERE id=(SELECT task_id FROM run_events WHERE run_id=? LIMIT 1)
+      AND json_extract(record_json,'$.runtime.runId')=? AND json_extract(record_json,'$.running')=1`)
+      .get(row.owner,row.owner) as Owner|undefined;
+    if(ownership(sql,owner)!=='live')return Infinity;
+  }
+  return latest;
 }

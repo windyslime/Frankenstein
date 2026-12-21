@@ -1,3 +1,4 @@
+import { prepareCommand } from './cleanTools';
 import { applyTextEdits, textEdits } from './textEdits';
 import { type TextCursor, searchPageMatches, searchSnippet, terminalWindow, textPageBytes, textWindow } from './textWindow';
 import { safePath } from './snapshots';
@@ -61,6 +62,7 @@ export interface ToolExecutionContext {
   touchedFiles: Set<string>;
   independentFilesOnly?: boolean;
   isolateCommand?: boolean;
+  cleanPackage?:boolean;
   // The user-facing workspace path that a disposable snapshot was copied
   // from. Commands and tools inside that snapshot must confine absolute
   // references to the original workspace by resolving them into the copy.
@@ -69,6 +71,8 @@ export interface ToolExecutionContext {
   beforeWrite?: (target: string) => void;
   requestPermission: (input: PermissionPromptInput) => Promise<boolean>;
   onCommandResult?: (result: CommandExecutionResult) => void;
+  onTranscript?: (text:string,truncated:boolean)=>void;
+  measureProcess?:boolean;
   onDeliverableUpdated?: (markdown: string, target: string) => void;
   onRememberNote?: (kind: RoleMemoryEntry['kind'], content: string) => string;
   onRecallMemories?: (query: string, includeTeam: boolean) => string;
@@ -117,6 +121,9 @@ export function aliasWorkspaceCommand(
 }
 
 export interface ToolExecutionOutput {
+  emptySuite?:boolean;
+  /** Exit status only. Keep the unredacted process transcript out of the tool journal. */
+  previewExitCode?:number;
   outcomeUnknown?: boolean;
   status: 'done' | 'error' | 'blocked';
   label: string;
@@ -1128,12 +1135,16 @@ export async function executeAgentTool(
       // alias before execution so `cd /app` cannot leave the snapshot (and
       // pollute the original tree with caches or other artifacts).
       const executionCommand = aliasWorkspaceCommand(command, ctx.originWorkspacePath, absRoot);
+      const setup=ctx.isolateCommand?await prepareCommand(command,absRoot,ctx):{};
+      if(setup.error)return {status:'error',label:'独立运行环境',durationMs:Date.now()-started,
+        detail:setup.error,outputForModel:ctx.vault.redact(setup.error),
+        commandResult:{command,exitCode:127,lines:[ctx.vault.redact(setup.error)],durationMs:Date.now()-started}};
       const rawResult = ctx.isolateCommand && ctx.isolatedCommand
         ? await ctx.isolatedCommand(executionCommand, absRoot, timeoutMs, ctx.signal)
-        : await executeWorkspaceCommand(executionCommand, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand);
+        : await executeWorkspaceCommand(executionCommand, absRoot, ctx.vault, timeoutMs, ctx.signal, ctx.isolateCommand, ctx.onTranscript,ctx.measureProcess);
       const sanitized = rawResult.lines.map(line => ctx.vault.redact(line));
       const lines = rawResult.truncated ? sanitized : terminalWindow(sanitized);
-      const cmdRes = { ...rawResult, lines, ...(lines !== sanitized && {truncated:true}) };
+      const cmdRes = { ...rawResult, ...(setup.install&&{install:setup.install}), lines, ...(lines !== sanitized && {truncated:true}) };
       ctx.onCommandResult?.(cmdRes);
       const outputSummary = [
         ...(cmdRes.reused?['复用同一版本、同一检查环境的通过记录，耗时为原始测量。']:[]),

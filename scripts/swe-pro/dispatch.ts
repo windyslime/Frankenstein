@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -48,6 +49,7 @@ export function quarantineOutages(base: string, ids: string[]) {
 }
 
 async function dispatch() {
+  retiredDispatch();
   const { name, parallel, taskParallel } = dispatchOptions(process.argv.slice(2),
     process.env.FRANKENSTEIN_ALLOW_PAID, process.env.SWE_PRO_TASK_PARALLEL);
   const { ids, verify } = catalog();

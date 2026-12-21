@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,6 +61,7 @@ interface HostVerifiedAuth {
 }
 
 function loadHostVerifiedAuth(): HostVerifiedAuth {
+  retiredDispatch();
   const hostDataDir = process.env.FRANKENSTEIN_DATA_DIR || path.join(os.homedir(), '.frankenstein');
   const dbPath = path.join(hostDataDir, 'frankenstein.db');
   const db = new DatabaseSync(dbPath, { readOnly: true });

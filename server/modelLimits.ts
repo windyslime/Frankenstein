@@ -1,10 +1,16 @@
 import type { ModelConfig } from '../src/types/domain';
 import type { ChatMessage, StreamCompletionResult } from './adapters';
 import type { ToolDefinition } from './tools';
-import { piLimits } from './piLimits.generated';
+import { piLimits as developmentLimits } from './piLimits.generated';
+
+// The installed client discovers limits from its configured catalog. The
+// unfiltered research snapshot is used only by the development host.
+declare const __FRANKENSTEIN_BETA__: boolean;
+const piLimits:typeof developmentLimits =
+  typeof __FRANKENSTEIN_BETA__ !== 'undefined' && __FRANKENSTEIN_BETA__ ? {} : developmentLimits;
 
 type ModelRef = Pick<ModelConfig, 'providerId' | 'modelId'>;
-type Model = ModelRef & Partial<Pick<ModelConfig, 'maxContextTokens' | 'effectiveContextTokens' | 'maxOutputTokens'>>;
+type Model = ModelRef & Partial<Pick<ModelConfig, 'maxContextTokens' | 'effectiveContextTokens' | 'defaultContextTokens' | 'maxOutputTokens'>>;
 type Limits = readonly [number, number];
 
 // Custom gateways can expose a native model ID without the original provider.
@@ -45,7 +51,7 @@ export function modelContext(model: Model) {
   const stale = model.providerId === 'deepseek' && stored === 128_000 && known !== undefined &&
     known > stored && configured === known;
   const size = stale ? known : stored ?? known ?? configured ?? 128_000;
-  return Math.min(size, configured ?? size);
+  return Math.min(size,configured??size,positiveTokens(model.defaultContextTokens)??size);
 }
 
 // Pi 1.10 reserves 15% of the estimated input, with 4096 tokens of headroom.

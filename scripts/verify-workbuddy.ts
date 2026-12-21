@@ -1,4 +1,5 @@
-// pnpm exec tsx scripts/verify-workbuddy.ts [--live [--workflow]]
+import { retiredDispatch } from './legacyModels';
+// pnpm exec tsx scripts/verify-workbuddy.ts
 // Read the current daemon's provider metadata only. All writes go to a disposable instance.
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
@@ -36,11 +37,15 @@ async function getProvider() {
 }
 
 async function check() {
+  if(process.argv.includes('--live')) retiredDispatch();
+  if(process.argv.includes('--fixture') && (process.env.FRANKENSTEIN_DISABLE_KEYCHAIN!=='1' ||
+     process.env.WORKBUDDY_FIXTURE_KEY!=='workbuddy-fixture-only')) retiredDispatch();
   const provider = await getProvider();
+  if(process.argv.includes('--fixture') && provider.apiKeyRef!=='ENV://WORKBUDDY_FIXTURE_KEY') retiredDispatch();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workbuddy-check-'));
   const workspace = path.join(dir, 'workspace');
   fs.mkdirSync(workspace);
-  const factory = process.argv.includes('--live') && !process.argv.includes('--workflow')
+  const factory = process.argv.includes('--fixture') && !process.argv.includes('--workflow')
     ? createHistoricalReplayServer : createFrankensteinServer;
   const app = factory({
     dataDir: path.join(dir, 'db'), defaultWorkspace: workspace, workBuddyModelIds: provider.allowedModelIds,
@@ -76,7 +81,7 @@ async function check() {
       throw new Error('模型目录同步或持久化失败。');
     }
     console.log(sync.detail);
-    if (!process.argv.includes('--live')) return;
+    if (!process.argv.includes('--fixture')) return;
     const workflow = process.argv.includes('--workflow');
 
     function select(id: string): ModelConfig {

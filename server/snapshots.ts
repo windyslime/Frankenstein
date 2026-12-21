@@ -157,6 +157,24 @@ export class Snapshots {
     return dir;
   }
 
+  subset(from:string,paths:string[]) {
+    const dir=path.join(this.temp,randomUUID());
+    fs.mkdirSync(dir,{mode:0o700});
+    for(const name of new Set(paths)){
+      if(!safePath(from,name)||!safePath(dir,name)||name!==path.posix.normalize(name))
+        throw new RunFailure('permission','交付资源路径非法');
+      const source=path.join(from,name);
+      const stat=fs.lstatSync(source,{throwIfNoEntry:false});
+      if(!stat)continue;
+      if(!stat.isFile())throw new RunFailure('permission','交付资源必须是已授权的普通文件');
+      const target=path.join(dir,name);
+      fs.mkdirSync(path.dirname(target),{recursive:true});
+      fs.copyFileSync(source,target,fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(target,stat.mode & 0o777);
+    }
+    return dir;
+  }
+
   preserves(dir:string,name:string) {
     return safePath(this.base,name)&&safePath(dir,name)&&this.wasPresent(name)&&
       equal(path.join(this.base,name),path.join(dir,name));
@@ -180,8 +198,14 @@ export class Snapshots {
     });
   }
 
-  restore(files: ArchivedFile[], expected: string, staged: string[] = []) {
-    const dir = this.fork();
+  restore(files: ArchivedFile[], expected: string, staged: string[] = [], base = this.base) {
+    const dir=this.forkWithPatch(files,base,staged);
+    if (workspaceRevision(dir) !== expected) throw new RunFailure('conflict', '恢复后的候选版本不一致');
+    return dir;
+  }
+
+  forkWithPatch(files:ArchivedFile[],base=this.base,staged:string[]=[]) {
+    const dir = this.fork(base);
     for (const name of staged) {
       if (!safePath(dir,name)) throw new RunFailure('conflict', '临时发布路径无效');
       fs.unlinkSync(path.join(dir,name));
@@ -200,7 +224,6 @@ export class Snapshots {
       fs.writeFileSync(dest, bytes, { flag: 'wx' });
       fs.chmodSync(dest, entry.mode);
     }
-    if (workspaceRevision(dir) !== expected) throw new RunFailure('conflict', '恢复后的候选版本不一致');
     return dir;
   }
 

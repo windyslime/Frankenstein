@@ -10,6 +10,8 @@ import { usesBrowser, usesCommand } from './contract';
 
 type PageCheck = Extract<VerificationCheck, { entry: string }>;
 export interface TestPlan {
+  challengeTests?:boolean;
+  bridges?: {id:string;cases:[import('./moduleChecks').ModuleCase,import('./moduleChecks').ModuleCase]}[];
   publicMethods?: string[];
   protectedInputs?: {file:string;text:string}[];
   moduleCases?: import('./moduleChecks').ModuleCase[];
@@ -60,12 +62,31 @@ export function compileVerification(spec: FrozenRequirement,
   }
   if (!noCommands) for (const cmd of suggestions.verificationCommands ?? []) commands.add(cmd.trim());
   for (const probe of suggestions.probes ?? []) {
-    if ((noBrowser && 'width' in probe) ||
-        (noCommands && (probe.kind === 'performance' || probe.kind === 'api'))) continue;
+    const check={kind:'assertion' as const,probe};
+    if ((noBrowser && usesBrowser(check)) || (noCommands && usesCommand(check))) continue;
     if (!probes.some(p => isDeepStrictEqual(p, probe))) probes.push(probe);
   }
-  return { ...(apiOnly && { apiOnly: true as const }), obligations, pages, probes, commands: [...commands], noCommands, noBrowser,
+  const challengeTests=spec.routing?.highRisk&&obligations.some(({check})=>
+    check.kind==='diff'&&!check.anyOf&&check.target&&/(?:[.](?:spec|test)[.][cm]?js$|(?:^|\/)test_.*[.]py$|_test[.]py$)/.test(check.target));
+  return { ...(challengeTests&&{challengeTests:true}),...(apiOnly && { apiOnly: true as const }), obligations, pages, probes, commands: [...commands], noCommands, noBrowser,
     browser: pages.length > 0, replay: pages.some(p => p.kind === 'replay') };
+}
+
+// Suggestions and alternatives cannot confer permission to run a handler
+// or to bring a user interaction forward into the first integration trial.
+export function mandatoryProbe(plan:TestPlan,{criterion,...params}:Probe) {
+  return plan.obligations?.some(row=>row.criterion===criterion&&row.check.kind==='assertion'&&
+    !row.check.anyOf&&isDeepStrictEqual(row.check.probe,params))===true;
+}
+
+export function earlyProbe(plan:TestPlan,owner?:import('../src/types/runtime').CriticalWorkflow) {
+  if(!owner)return;
+  return plan.probes?.find(p=>{
+    if(p.criterion!==owner.criterion||p.kind==='performance'||!mandatoryProbe(plan,p))return false;
+    const check={kind:'assertion' as const,probe:p};
+    return !(plan.noBrowser&&usesBrowser(check))&&
+      !(plan.noCommands&&usesCommand(check)&&!(plan.apiOnly&&p.kind==='api'));
+  });
 }
 
 // Assign identifiers only to observations made against the declared target.

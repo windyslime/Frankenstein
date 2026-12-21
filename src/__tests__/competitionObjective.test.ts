@@ -196,3 +196,27 @@ it('recovers one unambiguous advice object after prose without accepting verific
   expect(experimentAdvice('prefix {"main":"a"} more prose')).toEqual({});
   expect(experimentAdvice('{"main":[],"instruction":1,"passed":true}')).toEqual({});
 });
+
+it('never attributes five performance samples to one successful command or to a different host',async()=>{
+  const {timedCompetition,measureObjective}=await import('../../server/competitionObjective');
+  const {measureSeries,hardwareDigest}=await import('../../server/performanceSeries');
+  const {createHash}=await import('node:crypto');
+  const p={kind:'performance' as const,command:'node perf.js',file:'perf.js',
+    maxMs:99,samples:5,warmups:1,expectedOutput:'170',statistic:'median' as const};
+  const objective=timedCompetition('选最快方案',[{id:'C',met:false,text:'验证耗时',
+    checks:[{id:'K1',kind:'assertion',probe:p}]}])!;
+  expect(objective.samples).toBe(5);
+  const evidence:Evidence={id:'E1',kind:'command',ok:true,command:p.command,exitCode:0,durationMs:1,label:'time',log:''};
+  const apply=(e:Evidence)=>measureObjective(objective,[e],'.','revision',new AbortController().signal);
+  await apply(evidence);
+  expect(evidence.measurement).toBeUndefined();
+  const sample=await measureSeries(p,async i=>({exitCode:0,elapsed:[500,4,3,1,7,2][i],rss:1024,
+    output:createHash('sha256').update('170').digest('hex')}));
+  const real={id:'E2',...sample} as Evidence;
+  const other=structuredClone(real);
+  other.observation!.series!.hardware=hardwareDigest().split('').reverse().join('');
+  await apply(other);
+  expect(other.measurement).toBeUndefined();
+  await apply(real);
+  expect(real.measurement).toMatchObject({value:3,samples:5});
+});

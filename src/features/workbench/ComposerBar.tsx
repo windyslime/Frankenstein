@@ -1,3 +1,4 @@
+import { freeBilling } from '../../services/freeBilling';
 import { ExecutionOptions, RecoveryControls } from './ExecutionControls';
 import { Archive, ArrowUp, Check, ChevronDown, FolderGit2, Shield, Square } from 'lucide-react';
 import { KeyboardEvent, useMemo, useRef, useState } from 'react';
@@ -40,9 +41,11 @@ export function ComposerBar({ task }: ComposerBarProps) {
   const connected = useAppStore(s => s.backendConnected);
   const setActiveNav = useAppStore(s => s.setActiveNav);
   const coordinator = models.find(m => m.id === selectedId);
-  const switching = coordinator && selectedId !== currentId;
+  const pinned = useAppStore(s=>s.executionChannel==='hy4-free');
+  const switching = !pinned && coordinator && selectedId !== currentId;
   const changing = useAppStore(s => s.changingRun[task.id]);
-  const canSend = connected && !changing && coordinator && !task.running && !task.runtime?.recovery && !send?.pending;
+  const canSend = connected && !changing && !task.runtime?.recovery && !send?.pending &&
+    (task.running ? task.runtime && !task.runtime.publishedRevision && control?.action !== 'abort' : coordinator);
 
   const handleSend = () => {
     if (!input.trim() || !canSend) return;
@@ -107,8 +110,8 @@ export function ComposerBar({ task }: ComposerBarProps) {
             </button>
           </div>
 
-          <span className="tabular-nums text-[11px] text-[var(--text-muted)]" title={costCoverage(estimate)}>
-            {formatCost(estimate)}　/　预算 ¥{task.budgetCny.toFixed(2)}
+          <span className="tabular-nums text-[11px] text-[var(--text-muted)]" title={pinned?'费用条件无法核实时暂停，禁止转入付费服务':costCoverage(estimate)}>
+            {pinned?(freeBilling(task)?.detail??'仅免费，逐次核费'):<>{formatCost(estimate)}　/　预算 ¥{task.budgetCny.toFixed(2)}</>}
           </span>
         </div>
 
@@ -122,6 +125,8 @@ export function ComposerBar({ task }: ComposerBarProps) {
         )}
         {switching && !send && <p className="composer-notice" role="status">已选 {coordinator.name}，下一条消息起生效</p>}
         {changing && <p className="composer-notice" role="status">正在等待执行设置确认…</p>}
+        {send?.queued && task.running && task.runtime && send.queued > task.runtime.requirementVersion &&
+          <p className="composer-notice" role="status">补充已接收，将在安全检查点切换到需求 v{send.queued}</p>}
         {send?.error && <p className="composer-notice" role="alert">发送失败，{send.error}</p>}
         <div className="composer-input">
           {runTier && runTier.id !== activeTier.id && (task.running || task.runtime?.recovery ||
@@ -137,7 +142,7 @@ export function ComposerBar({ task }: ComposerBarProps) {
             onChange={(e) => setDraft(task.id, e.target.value,task.workspacePath)}
             onKeyDown={handleKeyDown}
             placeholder={
-              mode === 'frankenstein'
+              task.running ? '补充要求或调整方向，保留未受影响的工作…' : mode === 'frankenstein'
                 ? '输入任务或追问…'
                 : '描述要调研或整理的内容…'
             }
@@ -189,19 +194,23 @@ export function ComposerBar({ task }: ComposerBarProps) {
             <div className="composer-send-controls">
               {send?.pending ? <span className="pending-switch">等待发送确认</span>
                 : switching && <span className="pending-switch">下轮生效</span>}
-              <label className="toolbar-select coordinator-select" title="切换主控模型，下一条消息起生效">
+              <label className="toolbar-select coordinator-select" title={pinned?'全角色固定 HY4 Flash，请求前核对免费条件，禁用回退':'切换主控模型，下一条消息起生效'}>
                 <select
                   aria-label="切换主控模型"
                   className="select-clean"
                   value={coordinator?.id ?? ''}
-                  disabled={!models.length || send?.pending}
+                  disabled={pinned || !models.length || send?.pending}
                   onChange={(event) => selectNextCoordinatorModel(task.id, event.target.value)}
                 >
                   {!coordinator && <option value="" disabled>{models.length ? '选择主控' : '暂无模型'}</option>}
-                  {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+                  {models.map((model) => <option key={model.id} value={model.id}>{pinned?'HY4 Flash · 仅免费':model.name}</option>)}
                 </select>
                 <ChevronDown size={13} aria-hidden="true" />
               </label>
+              {task.running && input.trim() && (
+                <button type="button" disabled={!canSend} onClick={handleSend} className="toolbar-select"
+                  title="在下一次安全检查点更新需求（⌘ / Ctrl + Enter）">补充要求</button>
+              )}
               {task.running ? (
                 <button
                   type="button"

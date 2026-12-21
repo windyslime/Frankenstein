@@ -3,6 +3,7 @@ import { loadWorkBuddyModelIds } from './localWorkBuddy';
 
 const port = Number(process.env.FRANKENSTEIN_PORT || 8787);
 const { server, db } = createFrankensteinServer({
+    channel: 'hy4-free',
   port,
   workBuddyModelIds: loadWorkBuddyModelIds(),
   serveDist: process.env.NODE_ENV === 'production',

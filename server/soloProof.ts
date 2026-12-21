@@ -1,6 +1,7 @@
+import {ranTests} from './testDiscovery';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
+import { isDeepStrictEqual } from 'node:util';
 import type { Evidence } from '../src/types/domain';
 import type { VerificationCheck } from '../src/types/verification';
 import type { ToolExecutionContext } from './tools';
@@ -101,24 +102,6 @@ export function soloGuard(checks: VerificationCheck[], request: string, examples
     existing: source.operation === 'modify',
     ...(test?.kind === 'diff' && { test: test.target }),
   };
-}
-
-// Some runners exit successfully when discovery found nothing. An unknown
-// reporter is sufficient for an explicit command, never for publishing code.
-function ranTests(log: string): boolean | undefined {
-  log = stripVTControlCharacters(log);
-  const node = log.match(/^(?:#|ℹ)?\s*pass\s+(\d+)\s*$/m);
-  if (node) return Number(node[1]) > 0;
-  const python = log.match(/^Ran (\d+) tests? in /m);
-  if (python) return Number(python[1]) > Number(log.match(/skipped=(\d+)/)?.[1] ?? 0);
-  const vitest = log.match(/^\s*Tests\s+(.+?)\s+\(\d+\)\s*$/m);
-  if (vitest) return Number(vitest[1].match(/\b(\d+) passed\b/)?.[1] ?? 0) > 0;
-  const pytest = log.match(
-    /^(?:=+\s*)?(\d+ (?:passed|skipped|xfailed|xpassed|deselected|warnings?)(?:, \d+ \w+)*?) in [\d.]+s(?:\s*=+)?\s*$/m,
-  );
-  if (pytest) return Number(pytest[1].match(/\b(\d+) passed\b/)?.[1] ?? 0) > 0;
-  if (/^(?:No tests? (?:found|ran|collected)\b|(?:#|ℹ)\s+tests\s+0\s*$)/im.test(log)) return false;
-  return undefined;
 }
 
 export function updatedJson(text: string, probe: Data) {
@@ -274,6 +257,8 @@ export async function checkSoloGuard(
         if (!witness.ok) return finish(false,'未确认测试实际加载 '+source+'。',witness.blockedBy);
       }
     }
+    if(guard.created?.length===guard.sources.length)
+      return finish(true,'逐个替换 '+guard.sources.length+' 个新模块都使测试失败，完整候选通过。');
     return finish(true,guard.created?'还原旧模块和替换新模块均使原测试失败，完整候选通过。':
       '已分别还原 '+guard.sources.length+' 个模块，原有测试逐项复现失败，完整候选通过。');
   }

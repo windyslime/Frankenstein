@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 import { proOptions } from './options';
 import { queue, withImage } from './series';
 import { report } from './report';
@@ -12,6 +13,7 @@ const save = (file: string, value: unknown) => writeFileSync(file, JSON.stringif
 
 async function main() {
   const { action, name, task, repetition } = proOptions(process.argv.slice(2), process.env.FRANKENSTEIN_ALLOW_PAID);
+  if (action === 'run' || action === 'series') retiredDispatch();
   const { ids, verify } = catalog();
   if (action === 'check') {
     ids.forEach(verify);

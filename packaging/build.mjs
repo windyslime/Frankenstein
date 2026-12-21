@@ -7,6 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeAssets } from './assets.mjs';
+import { checkMac } from './check.mjs';
+import { checkChannel } from './cli-smoke.mjs';
+import { checkDesktop } from './desktop-smoke.mjs';
+import { inventory } from './dependencies.mjs';
+import { checkDependencies } from './check-dependencies.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 process.chdir(root);
@@ -15,9 +20,16 @@ const { version } = readJSON('package.json');
 const electronVersion = readJSON('node_modules/electron/package.json').version;
 const name = 'Frankenstein Beta';
 const id = 'app.frankenstein.desktop.beta';
-const work = path.resolve('.release-work');
+const mode = process.argv[2] || 'release';
+if (!['release', '--stage-only', '--verify-mac'].includes(mode) || process.argv.length > 3)
+  throw Error('Usage: node packaging/build.mjs [--stage-only|--verify-mac]');
+const destination = path.resolve('release', version + '-beta');
+if (mode === 'release' && fs.existsSync(destination)) throw Error('Refusing to replace ' + destination);
+const cache = path.resolve('.release-work', 'cache');
+fs.mkdirSync(cache, { recursive: true });
+const work = fs.mkdtempSync(path.resolve('.release-work', 'beta-' + version + '-'));
+console.log('BUILD_DIR=' + path.relative(root, work));
 const staging = path.join(work, 'app');
-const cache = path.join(work, 'cache');
 const output = path.join(work, 'installers');
 const assets = path.join(work, 'assets');
 const run = (bin, args, opts = {}) => execFileSync(bin, args, { stdio: 'inherit', ...opts });
@@ -42,7 +54,6 @@ function runtime(target) {
 
 // Only copy files needed at runtime, never the project root or an existing dist.
 async function stage() {
-  fs.rmSync(staging, { recursive: true, force: true });
   fs.mkdirSync(path.join(staging, 'electron'), { recursive: true });
   fs.writeFileSync(path.join(staging, 'package.json'), JSON.stringify({
     name: 'frankenstein-beta', productName: name, version, type: 'module', main: 'electron/start.cjs',
@@ -50,17 +61,27 @@ async function stage() {
   for (const file of ['start.cjs', 'main.mjs', 'preload.cjs', 'windowGuards.mjs', 'embedded.mjs']) {
     fs.copyFileSync('electron/' + file, path.join(staging, 'electron', file));
   }
-  await bundle({
-    entryPoints: ['server/index.ts', 'server/diagnostics.ts'], outdir: path.join(staging, 'server'),
+  const host=await bundle({
+    metafile:true,
+    entryPoints: { index: 'server/index.ts', diagnostics: 'server/diagnostics.ts', cli: 'bin/frankenstein.ts' },
+    outdir: path.join(staging, 'server'),
     outExtension: { '.js': '.mjs' },
     platform: 'node', format: 'esm', target: 'node22', bundle: true,
     define: { ...define, 'process.env.NODE_ENV': '"production"' }, minifySyntax: true,
   });
+  fs.copyFileSync('server/piWorker.mjs', path.join(staging, 'server/piWorker.mjs'));
+  fs.copyFileSync('server/schemaMcp.mjs', path.join(staging, 'server/schemaMcp.mjs'));
+  const skill = 'server/skills/trace-contract/SKILL.md';
+  fs.mkdirSync(path.dirname(path.join(staging, skill)), { recursive: true });
+  fs.copyFileSync(skill, path.join(staging, skill));
   fs.copyFileSync('server/electronPageProbe.cjs', path.join(staging, 'server/electronPageProbe.cjs'));
-  await buildUI({
+  fs.copyFileSync('server/motionProbe.cjs', path.join(staging, 'server/motionProbe.cjs'));
+  const web=await buildUI({
     define, mode: 'beta', envFile: false, publicDir: false,
     build: { outDir: path.join(staging, 'dist'), sourcemap: false },
   });
+  inventory(staging,host,web);
+  console.log(JSON.stringify(checkDependencies(staging)));
   fs.copyFileSync('public/favicon.svg', path.join(staging, 'dist/favicon.svg'));
   fs.cpSync('public/model-credits', path.join(staging, 'dist/model-credits'), { recursive: true });
   for (const file of fs.readdirSync(staging, { recursive: true })) {
@@ -92,6 +113,11 @@ async function buildMac() {
   }
   run('codesign', ['--force', '--deep', '--sign', '-', app]);
   run('codesign', ['--verify', '--deep', '--strict', app]);
+  const executable = path.join(app, 'Contents/MacOS', name);
+  console.log(JSON.stringify(await checkMac(executable)));
+  console.log(JSON.stringify(await checkChannel(executable)));
+  run(process.execPath,['scripts/qa/interruptionCheck.mjs',executable],{timeout:90000});
+  if (mode === '--verify-mac') return;
   const component = path.join(work, 'desktop.pkg');
   run('pkgbuild', ['--component', app, '--install-location', '/Applications', '--identifier', id,
     '--version', version, component]);
@@ -115,16 +141,22 @@ async function buildWindows() {
     '-DVERSION=' + version, '-DOUTPUT=' + path.join(output, win), 'packaging/windows/setup.nsi']);
 }
 
-fs.mkdirSync(cache, { recursive: true });
 fs.mkdirSync(output, { recursive: true });
-makeAssets(assets);
 await stage();
-await buildMac();
-await buildWindows();
-fs.writeFileSync(path.join(output, 'SHA256SUMS.txt'),
-  [mac, win].map(file => digest(path.join(output, file)) + '  ' + file + '\n').join(''));
-
-fs.mkdirSync('release', { recursive: true });
-for (const file of [mac, win, 'SHA256SUMS.txt']) {
-  fs.renameSync(path.join(output, file), path.join('release', file));
+if (mode !== '--stage-only') {
+  console.log(JSON.stringify(await checkDesktop(staging)));
+  makeAssets(assets);
+  await buildMac();
+}
+if (mode === 'release') {
+  await buildWindows();
+  for (const file of ['dependencies.json','THIRD-PARTY-NOTICES.txt']) {
+    fs.copyFileSync(path.join(staging,file), path.join(output,file));
+  }
+  fs.copyFileSync('packaging/README.md',path.join(output,'README.md'));
+  fs.writeFileSync(path.join(output, 'SHA256SUMS.txt'),
+    [mac, win, 'dependencies.json', 'THIRD-PARTY-NOTICES.txt','README.md']
+      .map(file => digest(path.join(output, file)) + '  ' + file + '\n').join(''));
+  fs.mkdirSync('release', { recursive: true });
+  fs.renameSync(output, destination);
 }

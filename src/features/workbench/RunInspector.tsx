@@ -1,3 +1,5 @@
+import { freeBilling } from '../../services/freeBilling';
+import { RequirementTrace } from './RequirementTrace';
 import { describeCheck, describeConstraints, describeRouting } from '../../services/verificationLabels';
 import { useEffect, useState } from 'react';
 import { ANATOMICAL_SLOTS } from '../../data/anatomicalSlots';
@@ -43,6 +45,7 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
   const local=board.executionPath==='local';
   const solo=local||board.executionPath==='solo';
   const estimate = taskCosts([task]);
+  const billing=freeBilling(task);
   const tokenLimit = task.preferences?.tokenLimit;
   const timeoutMs = task.preferences?.timeoutMs;
   // Same accounting as Budget/recovery: settled usage events only, tool events carry 0.
@@ -73,9 +76,10 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
           {board.mode === 'compete' && task.delivery?.strategy && ' · ' + strategyNames[task.delivery.strategy]}</span>
       </div>
       <p>需求 v{board.requirementVersion} · {requirement ? '已确认' : '待确认'} · 操作 #{board.seq}</p>
+      {billing?<p title="以本轮完整回执为准。下次请求仍要重新检查额度和费用。">仅免费 · {billing.detail}</p>:
       <p title={costCoverage(estimate)}>费用 {formatCost(estimate)} · {estimate.excluded.length ? '剩余额度未知' :
         task.spentCny <= task.budgetCny ? '预计剩余 ' + formatCny(task.budgetCny - task.spentCny) :
-        '已超预算 ' + formatCny(task.spentCny - task.budgetCny)}</p>
+        '已超预算 ' + formatCny(task.spentCny - task.budgetCny)}</p>}
       <div className="tabular-nums" role="group" aria-label="资源用量"
         title="Token 用量来自账本 usage 事件；上限和单次时限来自执行选项。已用时间从本次运行开始计，单次时限在每次运行或恢复时重新计时。">
         <p>{tokenText} · {elapsedText} · {timeLimitText}</p>
@@ -86,6 +90,7 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
         <summary>运行提示 · {board.warnings.length}</summary>
         {board.warnings.map((warning, i) => <p key={i}>{warning}</p>)}
       </details>}
+      <RequirementTrace task={task}/>
       {!!nodes.length && <details open>
         <summary>任务进度 · {nodes.filter(n => n.status === 'done').length}/{nodes.length}</summary>
         {nodes.map(node => <details key={node.id}>
@@ -93,8 +98,8 @@ export function RuntimeSummary({ task }: { task: TaskRecord }) {
           <p>{node.owner === 'right_arm' ? '主执行' : '并行执行'} · 前置 {node.dependencies.join('、') || '无'} · 尝试 {node.attempts} 次</p>
           {node.reusedFromWave && <p>已复用第 {node.reusedFromWave} 轮通过的节点结果</p>}
           <p>输入 {node.input}</p><p>文件 {node.files.join('、')}</p>
-          <p>约定 {node.contract}</p><p>验收 {node.acceptance.join('、')}</p>
-          <p>{formatCny(node.budgetCny)} · {node.timeoutMs / 1000} 秒 · 最多重试 {node.retries} 次</p>
+          <p>约定 {board.team?.requirement===board.requirementVersion?board.team.tasks.find(t=>t.id===node.id)?.contract??node.contract:node.contract}</p><p>验收 {node.acceptance.join('、')}</p>
+          <p>{billing?'仅免费':formatCny(node.budgetCny)} · {node.timeoutMs / 1000} 秒 · 最多重试 {node.retries} 次</p>
           {node.error && <p className="text-[var(--tone-danger-text)]">{node.error}</p>}
         </details>)}
       </details>}

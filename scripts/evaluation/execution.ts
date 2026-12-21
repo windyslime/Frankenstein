@@ -1,3 +1,4 @@
+import { retiredDispatch } from '../legacyModels';
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -114,6 +115,7 @@ export interface Attempt {
 }
 
 export async function dispatch(dir: string, f: Freeze, key: Key, authorized: string): Promise<Attempt> {
+  retiredDispatch();
   if (authorized !== fingerprint(f) || key.profile !== authorized) throw new Error('未核准本次派发摘要');
   const c = f.cases.find(c=>c.id===key.id)!;
   const pins = f.experiment.models.filter(m => (key.arm === 'reference') === (m.id === f.experiment.roles.reference));

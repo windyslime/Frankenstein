@@ -73,6 +73,14 @@ const catalog = {
     },
   ],
 };
+function liveStatus(active=true, known=true) {
+  const updatedAt=Math.floor(Date.now()/1000);
+  const account={state:'paid_exhausted',quotaKnown:true,quotaRemaining:0,schedulingEnabled:true,
+    modelStates:{[model.modelId]:{costClass:known?'free':'unknown',observedAt:updatedAt}}};
+  return {updatedAt,accounts:[account,{...account,state:'disabled',
+    modelStates:{[model.modelId]:{costClass:'free',observedAt:updatedAt}}}],
+    models:[{id:model.modelId,cnMultiplier:'0.00x',cnFree:'是',enabled:active,availableAccounts:1}]};
+}
 const url = provider.baseUrl + '/chat/completions';
 const init = { method: 'POST', body: JSON.stringify({ model: 'hy4flash-free', stream: true, messages: [] }) };
 const sse = (data: object) =>
@@ -204,7 +212,7 @@ describe('free-only WorkBuddy trial', () => {
   });
   it('rechecks the live rate and trips permanently when it changes', async () => {
     const c = source(),
-      send = vi.fn(async () => sse({ model: model.modelId, usage: { credit: 0 } }));
+      send = vi.fn(async () => sse({ model: model.modelId, choices:[{finish_reason:'stop'}],usage: { credit: 0,total_tokens:30 } }));
     const audit = vi.fn();
     const transport = freeTransport(provider, send, () => freeRate(c, now), audit);
     await (await transport(url, init)).text();
@@ -262,9 +270,10 @@ it.each(['valid', 'metered', 'unavailable'] as const)(
       if (outcome === 'unavailable') return new Response('no quota', { status: 503 });
       return sse({
         model: model.modelId,
-        usage: { prompt_tokens: 10, completion_tokens: 20, credit: outcome === 'valid' ? 0 : 2 },
+        usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens:30, credit: outcome === 'valid' ? 0 : 2 },
         choices: [
           {
+            finish_reason: 'tool_calls',
             delta: {
               tool_calls: [
                 {
@@ -287,6 +296,7 @@ it.each(['valid', 'metered', 'unavailable'] as const)(
       const rateDir = path.join(root, 'workbuddy-gateway');
       fs.mkdirSync(rateDir);
       fs.writeFileSync(path.join(rateDir, 'wb-models-cache.json'), JSON.stringify(source(Date.now())));
+      fs.writeFileSync(path.join(rateDir,'workbuddy-status.json'),JSON.stringify(liveStatus()));
       fs.writeFileSync(path.join(ws, 'ui.json'), '{"tabs":2}\n');
       const db = new FrankensteinDatabase(dbDir, ws);
       try {
@@ -480,7 +490,7 @@ it.each(['disconnect', 'eof', 'cancel'] as const)(
     expect(send).toHaveBeenCalledTimes(1);
   },
 );
-it('allows chunked UTF-8 with a complete tool-call ending and records undisclosed billing as unknown', async () => {
+it('decodes chunked UTF-8 but stops when a complete tool call has undisclosed billing', async () => {
   const data = new TextEncoder().encode(
     'data: {"model":"hy4flash-free","choices":[{"delta":{"content":"配置"},"finish_reason":"tool_calls"}]}\r\n\r\n',
   );
@@ -498,6 +508,252 @@ it('allows chunked UTF-8 with a complete tool-call ending and records undisclose
   );
   const audit = vi.fn();
   const run = freeTransport(provider, send, () => freeRate(source(), now), audit);
-  expect(await (await run(url, init)).text()).toContain('配置');
+  await expect((await run(url, init)).text()).rejects.toThrow();
+  await expect(run(url,init)).rejects.toThrow();
   expect(audit).toHaveBeenCalledWith(expect.objectContaining({ responseCredit: null, observed: model.modelId }));
+});
+
+it.each(['ready','wire','old-invoice','quota-mismatch','unbilled','missing-quota','disabled','account-unknown','metered','other-model'] as const)('enforces the free host policy through the product orchestrator · %s',async outcome=>{
+  const {createFrankensteinServer}=await import('../../server/index');
+  const {INITIAL_TASKS}=await import('./initialTasks');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'frank-policy-'));
+  const ws=path.join(root,'work'), dataDir=path.join(root,'db');
+  const rateDir=path.join(root,'workbuddy-gateway');
+  fs.mkdirSync(ws); fs.mkdirSync(rateDir);
+  const input=path.join(ws,'ui.json');
+  fs.writeFileSync(input,'{"tabs":2}\n');
+  vi.spyOn(os,'homedir').mockReturnValue(root);
+  vi.stubEnv('FRANKENSTEIN_DISABLE_KEYCHAIN','1');
+  const live={...provider,apiKeyRef:'TEST_ONLY',status:'connected' as const};
+  const requests:string[]=[];
+  vi.stubGlobal('fetch',async (input:string,init?:RequestInit)=>{
+    if(input===provider.baseUrl+'/models')return Response.json(catalog);
+    if(input!==url||!init||typeof init.body!=='string')throw Error('wrong destination');
+    const body=JSON.parse(init.body);
+    requests.push(body.model);
+    const wire=['wire','quota-mismatch','missing-quota'].includes(outcome);
+    return sse({model:wire?'hy4-flash-free':outcome==='other-model'?'misrouted':model.modelId,
+      usage:{prompt_tokens:11,completion_tokens:20,total_tokens:31,original_credit:0.07,
+        quota:wire&&outcome!=='missing-quota'?{model:outcome==='wire'?model.modelId:'other'}:undefined,
+        credit:outcome==='metered'?1:outcome==='unbilled'?undefined:0},
+      choices:[{finish_reason:'tool_calls',delta:{tool_calls:[{id:'a',index:0,type:'function',function:{name:'write_file',
+        arguments:JSON.stringify({path:'ui.json',content:'{"tabs":4}\n'})}}]}}]});
+  });
+  const engine=createFrankensteinServer({dataDir,defaultWorkspace:ws,channel:'hy4-free'});
+  try {
+    const {db,vault,orchestrator}=engine;
+    vault.setSecret(live.apiKeyRef,'test-value');
+    db.saveSettings({mode:'frankenstein',activePermissionTier:'turbo'});
+    db.saveProviders([live]);
+    db.saveModels([{...INITIAL_MODELS[0],...model,providerName:live.name,name:'free',
+      inputPricePer1M:null,outputPricePer1M:null,cachedInputPricePer1M:null}]);
+    const before=db.getRigSlots();
+    fs.writeFileSync(path.join(rateDir,'wb-models-cache.json'),JSON.stringify(source(Date.now())));
+    fs.writeFileSync(path.join(rateDir,'workbuddy-status.json'),JSON.stringify(liveStatus(outcome!=='disabled',outcome!=='account-unknown')));
+    db.saveTask({...structuredClone(INITIAL_TASKS[0]),id:'host',workspacePath:ws,mode:'frankenstein',state:'新建',workflowVersion:2,
+      running:false,paused:false,turnCount:0,budgetCny:5,spentCny:0,stream:[],ledger:[],coordinatorModelId:'legacy-model',pendingCoordinatorModelId:null});
+    if (outcome==='old-invoice') {
+      const previous='model/interrupted/free/'+freeModel;
+      db.runs.begin('interrupted',previous,{});
+      db.runs.settle('interrupted',previous,'unknown');
+    }
+    const done=await orchestrator.runTaskTurn('host','把 ui.json 的 tabs 改为 4。');
+    expect(done?.runtime?.coordinatorId).toBe(freeModel);
+    expect(requests).toEqual(outcome==='disabled'||outcome==='account-unknown'||outcome==='old-invoice'?[]:[model.modelId]);
+    const passed=outcome==='ready'||outcome==='wire';
+    expect(fs.readFileSync(input,'utf8')).toBe(passed?'{"tabs":4}\n':'{"tabs":2}\n');
+    expect(db.getRigSlots()).toEqual(before);
+    expect(!!done?.delivery?.published).toBe(passed);
+    if(!passed){
+      expect(done?.runtime?.state).toBe('Paused');
+      expect(done?.delivery?.candidates??[]).toHaveLength(0);
+      expect(done?.runtime?.errors.at(-1)?.message).not.toMatch(/连续两轮/);
+    }
+    if(passed){
+      expect(done?.runtime?.channel?.receipts).toHaveLength(1);
+      expect(done?.runtime?.channel?.receipts[0]).toMatchObject({verified:true,responseCredit:0,observed:outcome==='wire'?'hy4-flash-free':model.modelId});
+      expect(done?.ledger.find(l=>l.type==='usage')?.identityUnconfirmed).toBe(false);
+      expect(done?.ledger.filter(l=>l.type==='usage').map(l=>l.modelId)).toEqual([freeModel]);
+    }
+  } finally {
+    await engine.close();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();vi.unstubAllEnvs();
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
+it('rejects old runner plans before reading configuration or creating an attempt', async () => {
+  const { firstRun } = await import('../../scripts/evaluation/coding');
+  const { openTeam } = await import('../../scripts/evaluation/decathlon/session');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'stopped-plans-'));
+  try {
+    fs.mkdirSync(path.join(root,'work'));
+    vi.stubEnv('FRANKENSTEIN_DATA_DIR',path.join(root,'absent'));
+    await expect(firstRun(root,path.join(root,'registered'),{
+      name:'unused',minutes:1,prompt:'unused',material:{},directOnly:true
+    })).rejects.toThrow('HY4 Flash');
+    expect(()=>openTeam({lab:root,output:root,tag:'retired',key:'old',protocol:'old',code:'retired'})).toThrow('HY4 Flash');
+    expect(fs.readdirSync(root)).toEqual(['work']);
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
+it('requires a current bill and the dated December extension for a refreshed gateway row without freeUntil',()=>{
+  const cache=source(now);
+  Reflect.deleteProperty(cache.rateUsage[key],'freeUntil');
+  expect(()=>freeRate(cache,now)).toThrow();
+  Object.assign(cache.catalogs.cn[0],{promoUntil:'2026-12-01T00:00:00+08:00',promoFrom:'2026-11-16T00:00:00+08:00'});
+  expect(freeRate(cache,now).freeUntil).toBe(Date.parse('2027-01-01T00:00:00+08:00'));
+  Object.assign(cache.catalogs.cn[0],{rateChangedAt:now-5*3600000});
+  cache.rateUsage[key].at=now-4*3600000;
+  expect(()=>freeRate(cache,now)).toThrow();
+});
+
+it.each(['paired','different','old','count','credit','conflict'] as const)(
+  'joins only the same new gateway bill to a zero-cost wire response without a quota model · %s',async state=>{
+    const c=source(now);
+    const trace='55555555-1111-4222-b333-444444444444';
+    const updated=structuredClone(c);
+    Object.assign(updated.rateUsage[key],{request:302,traceId:state==='different'?'other':trace,at:state==='old'?now-1000:now+10,
+      tokens:state==='count'?510:501});
+    let completed=false;
+    const audit=vi.fn();
+    const run=freeTransport(provider,async()=>{
+      const res=sse({model:'hy4-flash-free',usage:{credit:state==='credit'?0.1:0,total_tokens:501,
+        quota:state==='conflict'?{model:'different'}:undefined},choices:[{finish_reason:'stop'}]});
+      res.headers.set('x-trace-id',trace);completed=true;return res;
+    },()=>completed?freeRate(updated,now+20):freeRate(c,now),audit);
+    const result=(await run(url,init)).text();
+    if(state==='paired'){
+      expect(await result).toContain('hy4-flash-free');
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({gatewayRequest:302,responseCredit:0}));
+      expect(JSON.stringify(audit.mock.calls)).not.toContain(trace);
+    }else await expect(result).rejects.toThrow();
+  });
+
+it.each(['missing-stop','missing-eof','after-eof','ambiguous-usage','missing-tokens'])(
+  'requires a complete, unambiguous zero-credit receipt before accepting a stream · %s', async defect=>{
+    const frames=[
+      {model:model.modelId,choices:[{delta:{content:'done'},finish_reason:defect==='missing-stop'?null:'stop'}]},
+      {usage:{credit:0,total_tokens:defect==='missing-tokens'?undefined:17}},
+      ...(defect==='ambiguous-usage'?[{usage:{credit:0,total_tokens:21}}]:[]),
+    ];
+    const data=frames.map(f=>'data: '+JSON.stringify(f)+'\n\n').join('')+
+      (defect==='missing-eof'?'':'data: [DONE]\n\n')+
+      (defect==='after-eof'?'data: {"choices":[{"delta":{"content":"late"}}]}\n\n':'');
+    const send=vi.fn(async()=>new Response(data,{headers:{'content-type':'text/event-stream'}}));
+    const dispatch=freeTransport(provider,send,()=>freeRate(source(),now),()=>{});
+    await expect((await dispatch(url,init)).text()).rejects.toThrow();
+    await expect(dispatch(url,init)).rejects.toThrow();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+it.each(['incomplete','no-usage','no-bill','fresh','other','rolled','invalid'] as const)(
+  'does not reuse a stale successful invoice in a different task database · %s',async outcome=>{
+  const {activeFreeRate}=await import('../../server/freeChannel');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'rate-gap-'));
+  try{
+    vi.spyOn(os,'homedir').mockReturnValue(root);
+    const now=new Date(2026,11,20,0,0,5).getTime();
+    vi.spyOn(Date,'now').mockReturnValue(now);
+    const dir=path.join(root,'workbuddy-gateway'),logs=path.join(dir,'logs');
+    fs.mkdirSync(logs,{recursive:true});
+    fs.writeFileSync(path.join(dir,'wb-models-cache.json'),JSON.stringify(source(now)));
+    fs.writeFileSync(path.join(dir,'workbuddy-status.json'),JSON.stringify(liveStatus()));
+    const prior=outcome==='rolled'?'2026/12/19 23:59:58':outcome==='fresh'?'2026/12/19 23:59:50':'2026/12/20 00:00:01';
+    const label=outcome==='other'?'another':model.modelId;
+    const counts=outcome==='invalid'?'未知格式':'状态=200 完整='+(outcome!=='incomplete'&&outcome!=='fresh'&&outcome!=='other'&&outcome!=='rolled')+
+      ' 有Token='+(outcome!=='no-usage')+' 有积分='+(outcome!=='no-bill');
+    const name='gateway-'+prior.slice(0,10).replaceAll('/','-')+'.log';
+    fs.writeFileSync(path.join(logs,name),prior+' [请求统计] 账号=private-account 模型='+label+' '+counts+' 总耗时ms=55\n');
+    if(outcome==='fresh'||outcome==='other')expect(activeFreeRate().credit).toBe(0);
+    else expect(()=>activeFreeRate()).toThrow('未能核实 WorkBuddy');
+  }finally{
+    vi.restoreAllMocks();
+    fs.rmSync(root,{force:true,recursive:true});
+  }
+});
+
+it('uses exactly the live gate in the no-inference diagnosis and reveals only the failing stage',async()=>{
+  const {billingStatus}=await import('../../server/freeChannel');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'rate-stage-'));
+  try{
+    const noNetwork=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>{throw Error('unexpected dispatch')});
+    vi.spyOn(os,'homedir').mockReturnValue(root);
+    vi.spyOn(Date,'now').mockReturnValue(now);
+    const dir=path.join(root,'workbuddy-gateway'),logs=path.join(dir,'logs');
+    fs.mkdirSync(logs,{recursive:true});
+    expect(billingStatus().reason).toBe('rate');
+    fs.writeFileSync(path.join(dir,'wb-models-cache.json'),JSON.stringify(source(now)));
+    const state=path.join(dir,'workbuddy-status.json');
+    expect(billingStatus().reason).toBe('status');
+    fs.writeFileSync(state,JSON.stringify(liveStatus(true,false)));
+    expect(billingStatus().reason).toBe('account');
+    fs.writeFileSync(state,JSON.stringify(liveStatus()));
+    expect(billingStatus(()=>now)).toMatchObject({eligible:false,reason:'unresolved'});
+    expect(billingStatus()).toMatchObject({eligible:true,reason:'verified',requests:0,checkedAt:now});
+    const dt=new Date(now),d=[dt.getFullYear(),dt.getMonth()+1,dt.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
+    fs.writeFileSync(path.join(logs,'gateway-'+d+'.log'),'invalid [请求统计] 账号=private-account 模型='+model.modelId+' 完整=false\n');
+    expect(billingStatus().reason).toBe('gap');
+    expect(JSON.stringify(billingStatus())).not.toMatch(/private|trace|root|账号=|workbuddy-gateway\//);
+    expect(noNetwork).not.toHaveBeenCalled();
+  }finally{vi.restoreAllMocks();fs.rmSync(root,{force:true,recursive:true})}
+});
+
+it('uses the local catalog default window before authorization, never raising a lower role budget',async()=>{
+  const {syncModelsFromProviderEndpoint}=await import('../../server/adapters');
+  const {modelContext}=await import('../../server/modelLimits');
+  const {SecretVault}=await import('../../server/keychain');
+  const vault=new SecretVault(os.tmpdir());
+  try{
+    vi.spyOn(vault,'getSecret').mockReturnValue('fixture');
+    vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json(catalog));
+    const [entry]=(await syncModelsFromProviderEndpoint(provider,[],vault)).models;
+    expect(entry).toMatchObject({maxContextTokens:960000,effectiveContextTokens:300000,defaultContextTokens:300000});
+    const [resynced]=(await syncModelsFromProviderEndpoint(provider,[{...entry,effectiveContextTokens:960000}],vault)).models;
+    expect(resynced.effectiveContextTokens).toBe(300000);
+    const smaller={...entry,effectiveContextTokens:47200};
+    expect(freeChannel(provider,smaller,catalog).effectiveContextTokens).toBe(47200);
+    expect(modelContext({...entry,effectiveContextTokens:960000})).toBe(300000);
+    expect((await syncModelsFromProviderEndpoint(provider,[smaller],vault)).models[0].effectiveContextTokens).toBe(47200);
+  }finally{vi.restoreAllMocks()}
+});
+
+it('separates live parallel requests from abandoned dispatches before reopening or cancelling a task',async()=>{
+  const {FrankensteinDatabase,readUnconfirmed}=await import('../../server/db');
+  const {newBoard}=await import('../../server/lifecycle');
+  const {INITIAL_TASKS}=await import('./initialTasks');
+  const {freeBilling}=await import('../services/freeBilling');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'channel-ownership-'));
+  let db=new FrankensteinDatabase(root,root);
+  try{
+    const task={...structuredClone(INITIAL_TASKS[0]),id:'exclusive-qa',ledger:[],running:true,paused:false};
+    const b=task.runtime=newBoard(task,'change file',root,'snapshot');
+    b.channel={model:freeModel,endpoint:'http://localhost/v1',receipts:[]};
+    db.runs.record(task,'TaskCreated','begin');
+    db.runs.record(task,'StateChanged','reading',{next:'Understanding'});
+    const op='model/review/1/'+freeModel;
+    db.runs.begin(b.runId,op,{});
+    expect(readUnconfirmed(freeModel,root)).toBe(0);
+    expect(db.runs.lastUnconfirmedModel(freeModel)).toBe(0);
+    db.close();
+    // A read-only preflight must notice the closed owner before any migration
+    // has a chance to turn pending into unknown, even with a newer rate.
+    const preflight=readUnconfirmed(freeModel,root);
+    db=new FrankensteinDatabase(root,root);
+    expect(preflight).toBeGreaterThan(Date.now());
+    const paused=db.getTask(task.id)!;
+    expect(freeBilling(paused)?.state).toBe('unknown');
+    paused.runtime!.recovery=undefined;
+    db.runs.record(paused,'TaskCancelled','user cancelled',{next:'Cancelled'});
+    expect(freeBilling(paused)?.state).toBe('unknown');
+    expect(freeBilling(db.getTasks().find(t=>t.id===task.id)!)?.state).toBe('unknown');
+    const restored=db.getTask(task.id)!;
+    expect(freeBilling(restored)?.state).toBe('unknown');
+    expect(db.runs.unknown(b.runId)).toEqual([op]);
+    expect(readUnconfirmed('unrelated',root)).toBe(0);
+  }finally{db.close();fs.rmSync(root,{force:true,recursive:true})}
 });

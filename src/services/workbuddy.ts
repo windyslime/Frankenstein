@@ -3,8 +3,21 @@ import { permittedModelId } from '../data/availableModels';
 
 type Endpoint = Pick<ProviderConfig, 'gateway' | 'protocol' | 'baseUrl'> & { id?: string };
 
+export const freeGatewayId='workbuddy-gateway';
+export const freeUpstream='hy4flash-free';
+export function freeCatalog(allowed?:readonly string[]){
+  return allowed===undefined||allowed.includes(freeUpstream)?[freeUpstream]:[];
+}
+export const freeEndpoint=(p:Endpoint)=>p.protocol==='openai-compatible'&&
+  /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/v1\/?$/.test(p.baseUrl)&&!workBuddyConfigError(p);
+
+export function roleCeiling(model:{maxContextTokens:number;defaultContextTokens?:number}){
+  const n=model.defaultContextTokens;
+  return n&&Number.isSafeInteger(n)&&n>0?Math.min(n,model.maxContextTokens):model.maxContextTokens;
+}
+
 export function isWorkBuddy(provider: Pick<Endpoint, 'gateway' | 'id'>): boolean {
-  return provider.id === 'workbuddy-gateway' || provider.gateway === 'workbuddy';
+  return provider.id === freeGatewayId || provider.gateway === 'workbuddy';
 }
 
 export function modelAllowed(provider: ProviderConfig | undefined, modelId: string): boolean {

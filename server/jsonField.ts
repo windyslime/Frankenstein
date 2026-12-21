@@ -61,3 +61,17 @@ export function citesField(
   }
   return found;
 }
+
+// This parser only nominates an operand. Authorization, repository rules,
+// the old value and the complete resulting document are checked separately.
+const scalar = String.raw`("(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)`;
+const fileField = String.raw`([\p{L}\p{N}_.\/-]+\.json)\s*(?:中|里)?的?\s*([a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)*)`;
+const fieldRequest = new RegExp(
+  String.raw`^(?:请)?(?:把|将|修改|更新)?\s*` + fileField +
+  String.raw`\s*(?:从\s*` + scalar + String.raw`\s*)?(?:改成|改为|修改为|更新为|调整为)\s*` + scalar +
+  String.raw`\s*(?:[，,]\s*(?:保留(?:其他|其余)字段|(?:其他|其余)字段(?:保持原值|(?:保持)?不变)))?[。.]?$`, 'u',
+);
+export function parseFieldEdit(request:string) {
+  const match=fieldRequest.exec(request);
+  if(match)return {file:match[1],field:match[2],before:match[3],after:match[4]};
+}

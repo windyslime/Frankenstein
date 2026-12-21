@@ -1,3 +1,4 @@
+import { checkPackage,patchDigest } from './deliveryPackage';
 import { RunFailure, failure } from './failures';
 import { hasVerificationTargets } from '../src/types/verification';
 import { requirementIntegrityOk } from './requirementHistory';
@@ -97,6 +98,25 @@ export function checkResume(task: TaskRecord, runs: RunStore, input: ResumeReque
   return { additional, preferences };
 }
 
+type CheckpointReader=Pick<RunStore,'readCheckpoint'>;
+function readPayload(board:RunBoard,runs:CheckpointReader,cp:Checkpoint) {
+  const value=runs.readCheckpoint(board.runId,cp.id);
+  if(!value)throw new RunFailure('conflict','检查点缺失，禁止盲目重放');
+  const payload:Payload=JSON.parse(gunzipSync(value,{maxOutputLength:128*1024*1024}).toString());
+  if(digest(payload)!==cp.digest||payload.base!==board.workspaceRevision||
+    board.requirementVersion!==cp.requirementVersion||payload.requirement!==board.requirement?.digest)
+    throw new RunFailure('conflict','检查点与当前需求不一致');
+  return payload;
+}
+
+export function archivedCandidate(board:RunBoard,runs:CheckpointReader,pool:Snapshots,id:string) {
+  const cp=board.checkpoints.find(c=>c.candidateId===id&&c.stage==='executed');
+  if(!cp)throw new RunFailure('conflict','缺少指定候选的原始执行检查点');
+  const record=readPayload(board,runs,cp);
+  if(!record.changes||pool.revision!==record.base)throw new RunFailure('conflict','候选基线与登记版本不符');
+  return {dir:pool.restore(record.changes,cp.workspaceRevision),tools:record.candidate.toolRecords??[]};
+}
+
 export class Recovery {
   private readonly board: RunBoard;
   constructor(private readonly task: TaskRecord, private readonly runs: RunStore) {
@@ -186,23 +206,13 @@ export class Recovery {
   }
 
   private read(cp: Checkpoint) {
-    const value = this.runs.readCheckpoint(this.board.runId, cp.id);
-    if (!value) throw new RunFailure('conflict', '检查点缺失，禁止盲目重放');
-    const payload: Payload = JSON.parse(gunzipSync(value, { maxOutputLength: 128 * 1024 * 1024 }).toString());
-    if (digest(payload) !== cp.digest || payload.base !== this.board.workspaceRevision ||
-        this.board.requirementVersion !== cp.requirementVersion ||
-        payload.requirement !== this.board.requirement?.digest) throw new RunFailure('conflict', '检查点与当前需求不一致');
-    return payload;
+    return readPayload(this.board,this.runs,cp);
   }
 
   // Read-only materialization for independent scoring. Never toggle recovery
   // or publish a checkpoint to the user's workspace to inspect an attempt.
   artifact(pool: Snapshots, id: string) {
-    const cp = this.board.checkpoints.find(c => c.candidateId === id && c.stage === 'executed');
-    if (!cp) throw new RunFailure('conflict', '缺少指定候选的原始执行检查点');
-    const record = this.read(cp);
-    if (!record.changes || pool.revision !== record.base) throw new RunFailure('conflict', '候选基线与登记版本不符');
-    return { dir: pool.restore(record.changes, cp.workspaceRevision), tools: record.candidate.toolRecords ?? [] };
+    return archivedCandidate(this.board,this.runs,pool,id);
   }
 
   nodeOutput(pool:Snapshots,wave:number,lane:string,nodeInput:string) {
@@ -273,6 +283,8 @@ export class Recovery {
         !qualifies(report,board.requirement.acceptance,board.requirementVersion))
       throw new RunFailure('conflict', '待恢复发布的候选摘要不一致');
     const archive=this.read(origin).changes;
+    if(board.packageProtocol&&archive?.length&&!report.evidence.some(e=>checkPackage(e,reviewed.workspaceRevision)&&
+        e.package?.patch===patchDigest(archive)))throw new RunFailure('conflict','待发布文件与干净目录复验补丁不符');
     runs.reconcilePublication(task, id, reviewed.workspaceRevision, () => {
       if (workspaceRevision(board.workspace)===reviewed.workspaceRevision) return;
       if (!plan || plan.revision!==reviewed.workspaceRevision || !archive ||
@@ -288,6 +300,12 @@ export class Recovery {
     if (!board.requirement || !qualifies(report, board.requirement.acceptance, board.requirementVersion))
       throw new RunFailure('conflict', '候选未通过全部必验项，不能写入工作区');
     if (workspaceRevision(dir) !== report.workspaceRevision) throw new RunFailure('conflict', '候选版本不一致');
+    if(board.packageProtocol&&best.files.length){
+      const origin=board.checkpoints.find(cp=>cp.stage==='executed'&&cp.candidateId===report.id);
+      const changes=origin&&this.read(origin).changes;
+      if(!changes||!report.evidence.some(e=>checkPackage(e,report.workspaceRevision!)&&e.package?.patch===patchDigest(changes)))
+        throw new RunFailure('conflict','缺少当前发布补丁的干净目录复验');
+    }
     const key = 'publish/' + report.id;
     const plan=pool.publicationPlan(dir);
     if (!runs.operation(board.runId,key)) {

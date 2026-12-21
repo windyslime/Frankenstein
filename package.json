@@ -1,6 +1,6 @@
 {
   "name": "frankenstein-desktop",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,6 +11,9 @@
     "swe-pro": "tsx scripts/swe-pro/cli.ts",
     "eval": "tsx scripts/evaluation/cli.ts",
     "eval:autonomy": "tsx scripts/autonomy/compare.ts",
+    "study": "tsx scripts/evaluation/paired/cli.ts",
+    "study:kit": "node packaging/study.mjs",
+    "eval:native": "tsx scripts/evaluation/nativeControls.ts",
     "migrate": "tsx scripts/qa/migrate.ts",
     "cli": "tsx bin/frankenstein.ts",
     "build": "tsc -b && vite build",

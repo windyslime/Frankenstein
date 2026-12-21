@@ -415,7 +415,7 @@ it('checks only GLM and MiniMax on an isolated gateway and detects local fallbac
     });
   };
   const run = () => promisify(execFile)(process.execPath, [
-    '--import', 'tsx', 'scripts/verify-workbuddy.ts', '--live',
+    '--import', 'tsx', 'scripts/verify-workbuddy.ts', '--fixture',
   ], {
     env: {
       PATH: process.env.PATH, HOME: root, FRANKENSTEIN_DISABLE_KEYCHAIN: '1',
@@ -464,4 +464,31 @@ it('offers a locked Flash team only on the direct channel and leaves the three-m
     expect(slot).toMatchObject({modelId:direct.id,backupModelId:null,locked:true});
   expect(availablePresets([{...direct,providerId:'proxy',id:'proxy:deepseek-flash'}])).toEqual([]);
   expect(DEFAULT_RIG.assignments.torso.modelId).toBe('workbuddy-gateway:glm-5.4');
+});
+
+it('narrows packaged WorkBuddy discovery to the free channel and keeps old configuration for rollback', async()=>{
+  const old={...INITIAL_MODELS[0],id:'saved',providerId,modelId:'old-entry',effectiveContextTokens:42000};
+  app.db.saveModels([old]);
+  await app.close();
+  app=createFrankensteinServer({dataDir:path.join(root,'db'),defaultWorkspace:root,serveDist:true,channel:'hy4-free'});
+  url=await listen(app.server);
+  const initial=await (await fetch(url+'/api/bootstrap')).json();
+  expect(initial.models).toEqual([]);
+  expect(initial.workBuddyModelIds).toEqual(['hy4flash-free']);
+  reply=(_req,res)=>res.end(JSON.stringify({data:[{id:'hy4flash-free'},{id:'hy4flash'},{id:'not-allowed'}]}));
+  const synced=await (await post('sync-models')).json();
+  expect(synced.models.map((m:{modelId:string})=>m.modelId)).toEqual(['hy4flash-free']);
+  const after=await (await fetch(url+'/api/bootstrap')).json();
+  expect(after.models).toHaveLength(1);
+  expect(after.models[0].modelId).toBe('hy4flash-free');
+  await restart();
+  expect(app.db.getModels()).toEqual(expect.arrayContaining([old,...synced.models]));
+});
+
+it('does not override an explicitly narrower development gateway list',async()=>{
+  await app.close();
+  app=createFrankensteinServer({dataDir:path.join(root,'db'),defaultWorkspace:root,channel:'hy4-free',
+    workBuddyModelIds:['different-entry']});
+  url=await listen(app.server);
+  expect(app.db.getProviders()[0].allowedModelIds).toEqual([]);
 });

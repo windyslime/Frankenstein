@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DesktopTitlebar } from '../components/layout/DesktopTitlebar';
 import { expect, it, vi } from 'vitest';
 import { INITIAL_PROVIDERS } from '../data/initialProviders';
@@ -47,4 +47,32 @@ it('can export diagnostics before setup and from the workbench, with only one di
     expect(exportDiagnostics).toHaveBeenCalledTimes(2);
     expect(exportDiagnostics).toHaveBeenCalledWith();
   } finally { vi.unstubAllGlobals(); }
+});
+
+it('shows a usable pinned setup path on an empty packaged profile',()=>{
+  const original=useAppStore.getState();
+  useAppStore.setState({providers:[],models:[],backendConnected:true,executionChannel:'hy4-free'});
+  try{
+    render(<OnboardingPage onFinish={()=>{}}/>);
+    expect(screen.getByText(/HY4 Flash/)).toBeInTheDocument();
+    expect(screen.getByText(/计费|费用/)).toBeInTheDocument();
+    expect(screen.queryByText(/指定主控模型/)).toBeNull();
+  }finally{act(()=>useAppStore.setState(original,true))}
+});
+
+it('distinguishes local billing gaps from a successful directory sync without calling a model',async()=>{
+  const prev=useAppStore.getState();
+  const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({reason:'gap',scope:'local-billing',
+    eligible:false,checkedAt:Date.now(),requests:0})));
+  vi.stubGlobal('fetch',fetcher);
+  try{
+    useAppStore.setState({backendConnected:true,executionChannel:'hy4-free',models:[],providers:[{
+      id:'workbuddy-gateway',gateway:'workbuddy',protocol:'openai-compatible',name:'Local',baseUrl:'http://localhost:8357/v1',
+      status:'connected',apiKeyRef:'dummy',hasSecret:true,accentColor:'#111111',
+      cacheProfile:{verifiedDate:'',sessionContinuity:'',responseIdTtl:'',cacheType:'stateless',cacheTtl:'',notes:''}}]});
+    render(<ProvidersPage/>);
+    fireEvent.click(screen.getByRole('button',{name:'核对免费条件'}));
+    expect(await screen.findByText(/有请求缺失完整计费回执/)).toBeTruthy();
+    expect(fetcher.mock.calls.map(row=>row[0])).toEqual(['/api/channel/status']);
+  }finally{vi.unstubAllGlobals();act(()=>useAppStore.setState(prev,true))}
 });

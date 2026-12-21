@@ -77,3 +77,16 @@ it('discards cancelled questions and denies outstanding requests on EOF',async()
   await batch.update([request('batch')]);
   expect(batch.decisions).toEqual(['batch/rejected']);
 });
+
+it('applies the same explicit token and wall limits to any CLI lane',()=>{
+  expect(parseRun(['do','--tokens=170000','--timeout-ms','300000'])).toMatchObject({tokenLimit:170000,timeoutMs:300000});
+  for(const opt of [['--tokens','0'],['--tokens','1e20'],['--timeout-ms=99'],['--timeout-ms=86400001'],['--tokens=1024','--tokens','1024']])
+    expect(()=>parseRun(['do',...opt])).toThrow();
+});
+
+it('enrolls an explicit local CLI gateway under the locked free-channel key only',()=>{
+  const local=parseProviderAdd(['本地','http://localhost:8317/v1','--workbuddy']);
+  expect(local.id).toBe('workbuddy-gateway');
+  expect(()=>parseProviderAdd(['远端','https://example.org/v1','--workbuddy'])).toThrow(/本机/);
+  expect(parseProviderAdd(['WorkBuddy','http://localhost:8317/v1']).id).not.toBe(local.id);
+});

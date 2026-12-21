@@ -11,6 +11,9 @@ function deferred<T>() {
 // One live turn. A pause is acknowledged only when the executor reaches
 // a checkpoint, or is already parked waiting for a permission decision.
 export class TaskRun {
+  free?: import('./freeChannel').FreeSession;
+  checkControls?:()=>void;
+  checkInstructions?:()=>void;
   readonly controller = new AbortController();
   private readonly finished = deferred<boolean>();
   private pause?: { acknowledged: ReturnType<typeof deferred<boolean>>; resume: ReturnType<typeof deferred<void>> };
@@ -41,7 +44,7 @@ export class TaskRun {
 
   constructor(readonly task: TaskRecord, private readonly publish: (task: TaskRecord) => void) {
     this.budget = new Budget(task);
-    const ttl = task.preferences?.timeoutMs;
+    const ttl = task.preferences?.timeoutMs && Math.max(1, this.budget.timeLeft());
     if (ttl) {
       this.timer = setTimeout(() => this.expire(), ttl);
       this.timer.unref?.();
@@ -71,6 +74,7 @@ export class TaskRun {
   }
 
   async checkpoint() {
+    this.checkControls?.();
     if (this.budget.timeLeft() <= 0) this.expire();
     this.controller.signal.throwIfAborted();
     while (this.pause) {
@@ -79,6 +83,7 @@ export class TaskRun {
       if (this.budget.timeLeft() <= 0) this.expire();
       this.controller.signal.throwIfAborted();
     }
+    this.checkInstructions?.();
   }
 
   resume(): boolean {

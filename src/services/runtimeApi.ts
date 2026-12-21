@@ -58,8 +58,11 @@ export async function changeRun(current: TaskRecord, { action, ...fields }: RunC
     previous: action === 'preferences' ? current.preferences ?? null : undefined,
     optionsVersion: action === 'preferences' ? current.optionsVersion ?? 0 : undefined,
   }, action === 'preferences' ? AbortSignal.timeout(15000) : undefined);
-  if (!ok || task?.id !== id || task.turnCount !== turnCount || isStaleTask(current, task) ||
-      (action !== 'preferences' && (!runtime || task.runtime?.runId !== runtime.runId || task.runtime.seq <= runtime.seq)))
+  const advanced = action === 'recover' && runtime?.superseded && task?.runtime?.steering?.from === runtime.runId &&
+    task.runtime.requirementVersion === runtime.requirementVersion + 1 && task.turnCount === turnCount + task.runtime.steering.changes.length &&
+    task.runtime.seq > runtime.seq;
+  if (!ok || task?.id !== id || isStaleTask(current, task) || !advanced && (task.turnCount !== turnCount ||
+      (action !== 'preferences' && (!runtime || task.runtime?.runId !== runtime.runId || task.runtime.seq <= runtime.seq))))
     throw new Error('操作结果未确认，请刷新后核对');
   if (action==='preferences' && 'preferences' in fields && (
     (fields.budgetCny !== undefined && task.budgetCny !== fields.budgetCny) ||

@@ -514,3 +514,72 @@ it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE==='1')('uses only the expo
     expect(await visit([{act:'click',target:'#color'}])).toMatchObject({complete:false,trace:[{ok:false,notice:expect.stringContaining('native picker requires fill')}]});
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 },30000);
+
+it('limits the reopen and state assertions to the registered document and observable, typed fields',()=>{
+  const flows=(steps:object[])=>readFlows(JSON.stringify({flows:[{goal:'persist a change',steps}]}));
+  const save={act:'click',target:'Save'};
+  const check={act:'assert',target:'#result',field:'text',equals:'delta'};
+  expect(flows([save,{act:'reopen'},check])).toHaveLength(1);
+  for(const step of [{act:'reopen',url:'https://example.invalid'},{act:'assert',field:'cookie',target:'#result',equals:'abc'},
+    {act:'resize',width:20,height:900},{...check,extra:'script'},{...check,equals:''}]){
+    expect(flows([save,step])).toEqual([]);
+  }
+  expect(flows([save,{act:'reopen'}])).toEqual([]);
+});
+
+it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE==='1')('checks focus and saved values in a fresh window and catches a session-only mutant on the same path',async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'frank-reopen-'));
+  try {
+    const steps=readFlows(JSON.stringify({flows:[{goal:'store a value for next time',steps:[
+      {act:'key',value:'Tab'},{act:'assert',target:'#memo',field:'focused',equals:true},
+      {act:'fill',target:'#memo',value:'delta'},{act:'click',target:'Save'},
+      {act:'assert',target:'#saved',field:'text',equals:'delta'},{act:'reopen'},
+      {act:'resize',width:412,height:820},{act:'assert',target:'#saved',field:'text',equals:'delta'},
+    ]}]}))[0].steps;
+    for(const storage of ['localStorage','sessionStorage']){
+      fs.writeFileSync(path.join(root,'index.html'),'<style>body{background:linear-gradient(blue,white);min-height:95vh}button{padding:12px}</style>'+
+        '<input id="memo" aria-label="Memo"><button>Save</button><output id="saved"></output><script>'+
+        'const out=document.querySelector("output");out.textContent='+storage+'.value||"empty";'+
+        'document.querySelector("button").onclick=()=>{out.textContent='+storage+'.value=document.querySelector("input").value}</script>');
+      const result=await inspectWorkspaceWebpage({workspacePath:root,signal:new AbortController().signal,
+        waitMs:240,isolatedWorld:true,driveInput:true,screenshotAbsPath:path.join(root,storage+'.png'),evalScript:pageSurvey(steps)});
+      expect(renderedPage(result),JSON.stringify(result)).toBe(true);
+      expect(result.accessibility?.some(n=>n.role==='button'&&n.name==='Save')).toBe(true);
+      expect(result.viewport).toEqual({width:412,height:820});
+      expect(result.evalResult,JSON.stringify(result.evalResult)).toMatchObject({complete:storage==='localStorage'});
+      const trace=(result.evalResult as {trace:{ok:boolean;actual?:unknown}[]}).trace;
+      expect(trace).toHaveLength(8);
+      expect(trace[4].ok).toBe(true);
+      expect(trace[7].actual).toBe(storage==='localStorage'?'delta':'empty');
+    }
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+},30000);
+
+it.runIf(process.env.FRANKENSTEIN_REAL_ELECTRON_PROBE==='1')('binds a persistence counterexample to the final walk and rejects a convincing default without touching the candidate',async()=>{
+  const {Snapshots,workspaceRevision}=await import('../../server/snapshots');
+  const {collectEvidence}=await import('../../server/verification');
+  const {SecretVault}=await import('../../server/keychain');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'frank-control-'));
+  const pool=new Snapshots(root);
+  try{
+    const dir=pool.fork();
+    const ctx={workspacePath:root,mode:'frankenstein' as const,roleTitle:'QA',modelName:'test',activeTier:'turbo' as const,
+      rules:[],taskApprovedResources:new Set<string>(),touchedFiles:new Set<string>(),vault:new SecretVault(root),
+      signal:new AbortController().signal,requestPermission:async()=>false,cleanPackage:true};
+    const page={kind:'browser' as const,id:'K1',entry:'index.html',visualReview:true};
+    const plan={commands:[],noCommands:true,browser:true,replay:false,pages:[page],obligations:[{criterion:'C1',check:page}]};
+    const walk:WalkPage=async()=>[{goal:'keep the choice',steps:[{act:'fill',target:'#title',value:'Winter'},
+      {act:'click',target:'Save'},{act:'reopen'},{act:'assert',target:'#title',field:'value',equals:'Winter'}]}];
+    for (const initial of ['','Winter']){
+      fs.writeFileSync(path.join(dir,'index.html'),'<body style="background:linear-gradient(#eee,#345)"><input id="title">'+
+        '<button>Save</button><script>const titleBox=document.querySelector("input");titleBox.value=localStorage.entry||'+
+        JSON.stringify(initial)+';document.querySelector("button").onclick=()=>localStorage.entry=titleBox.value</script>');
+      const before=workspaceRevision(dir);
+      const rows=await collectEvidence(pool,dir,undefined,pool.diff(dir),plan,ctx,root,async()=>{},undefined,undefined,walk);
+      const record=rows.find(r=>r.observation?.flowComplete);
+      expect(record?.observation?.negativeControl).toMatchObject({detected:!initial,kind:'clearStorage'});
+      expect(record?.ok).toBe(!initial);
+      expect(workspaceRevision(dir)).toBe(before);
+    }
+  }finally{pool.close();fs.rmSync(root,{force:true,recursive:true});}
+},60000);

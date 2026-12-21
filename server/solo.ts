@@ -23,7 +23,7 @@ import { safePath, Snapshots } from './snapshots';
 import { availableChecks, isolatedCheck } from './agentChecks';
 import type { ToolExecutionContext } from './tools';
 import { boundSubstitution, literalChange, substituteOnce, updatedJson } from './soloProof';
-import { citesField, fieldDocument } from './jsonField';
+import { citesField, fieldDocument, parseFieldEdit } from './jsonField';
 import { findJointEdit } from './jointEdit';
 import { computeReference, prepareReference, verifyInferredValues, type ReferenceDraft } from './exampleReview';
 import { functionNames, immutableArgument, planUnitExamples, productConstraints, recheckReturns, resultConflict } from './unitContract';
@@ -211,7 +211,9 @@ async function diagnoseUnit(
       (p) => p.replaceAll('\\', '/') + '/',
     );
     const prefix = prefixes.find((p) => match[1].startsWith(p));
-    const failedTest = prefix ? match[1].slice(prefix.length) : match[1];
+    // Local isolated commands rewrite the exact sandbox root to "./".
+    // Strip only that prefix and still require an exact inventory match.
+    const failedTest = prefix ? match[1].slice(prefix.length) : match[1].replace(/^\.\//,'');
     if (!inventory.includes(failedTest) || !testPath.test(failedTest)) return;
     const matches = sources.filter((source) => pairedTests(source).includes(failedTest));
     if (matches.length !== 1) return;
@@ -225,15 +227,11 @@ async function diagnoseUnit(
 // Exact scalar edits are independently checkable, including that every
 // unrelated field remains unchanged. No project script or package is needed.
 async function jsonScope(runtime: AgentRuntime, run: TaskRun, request: string): Promise<Scope | undefined> {
-  const match =
-    /^(?:请)?(?:把|将|修改|更新)?\s*([\w./-]+\.json)\s*(?:中|里)?的?\s*([a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)*)\s*(?:改成|改为|修改为|更新为)\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)\s*(?:[，,]\s*其他字段保持不变)?[。.]?$/.exec(
-      request,
-    );
-  if (!match) return;
-  return checkJsonField(runtime,run,request,match[1],match[2],match[3]);
+  const input=parseFieldEdit(request);
+  if(input)return checkJsonField(runtime,run,request,input.file,input.field,input.after,undefined,input.before);
 }
 
-async function checkJsonField(runtime:AgentRuntime,run:TaskRun,request:string,file:string,field:string,literal:string,evidence?:string):Promise<Scope|undefined>{
+async function checkJsonField(runtime:AgentRuntime,run:TaskRun,request:string,file:string,field:string,literal:string,evidence?:string,before?:string):Promise<Scope|undefined>{
   if(!/^[a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)*$/.test(field))return;
   if (
     !/^(?:[\p{L}\p{N}\p{M}_-]+\/)*[\p{L}\p{N}\p{M}_-]+\.json$/u.test(file) ||
@@ -256,6 +254,13 @@ async function checkJsonField(runtime:AgentRuntime,run:TaskRun,request:string,fi
     if (evidence !== undefined && !citesField(request,evidence,file,field,literal,keys)) return;
     if (expected!==null&&typeof expected==='object'||typeof expected==='number'&&!Number.isFinite(expected))return;
     const probe = { kind: 'data' as const, file, pointer: '/' + field.replaceAll('.', '/'), expected };
+    if(field.includes('.')&&keys.has(field))return;
+    if(before!==undefined&&digest(updatedJson(text,{...probe,expected:fieldDocument(before).value}))!==digest(original)){
+      const board=run.task.runtime!;
+      board.warnings.push('用户指定的原值与工作区不同，未修改 '+file+' 中的 '+field);
+      runtime.db.runs.put(board.runId,'unitPermissionConflict',true);
+      return;
+    }
     if (digest(updatedJson(text, probe)) === digest(original)) return;
     return {
       inputs: [input],
@@ -741,7 +746,7 @@ export function startSolo(runtime: AgentRuntime, task: TaskRecord, scope: Scope,
           if (scope.examples) runs.put(board.runId, 'documentedCases', scope.examples);
           if(scope.inferred)runs.put(board.runId,'inferredExamples',true);
           if(scope.baseline)runs.put(board.runId,'exampleBaseline',scope.baseline);
-          if (scope.targets.length) runs.put(board.runId, 'quickEdit', true);
+          if (scope.targets.length&&board.profile?.arm!=='single') runs.put(board.runId, 'quickEdit', true);
           runs.put(board.runId, 'referenceFiles', references);
         },
       },
